@@ -12,7 +12,6 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 PLUGIN_NAME="swift-pr-reviewer"
 PLUGINS_PARENT="${HOME}/.gemini/config/plugins"
 PLUGIN_DEST="${PLUGINS_PARENT}/${PLUGIN_NAME}"
-CACHE_ROOT="${HOME}/Library/Caches/agy-pr-reviewer"
 CONFIG_DIR="${HOME}/.config/swift-pr-reviewer"
 CONFIG_ENV="${CONFIG_DIR}/config.env"
 PLIST_TEMPLATE="${REPO_ROOT}/launchd/com.sahinraj.swift-pr-reviewer.plist.template"
@@ -88,6 +87,16 @@ if [ "$SRC_REAL" = "$DEST_REAL" ] || [[ "$SRC_REAL" == "${DEST_REAL}/"* ]]; then
   exit 1
 fi
 
+# Honor custom CACHE_ROOT from env -> config.env -> Antigravity config.json.
+CACHE_ROOT="$(
+  python3 - "$REPO_ROOT/sidecars/pr-watcher" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import notify
+print(notify.resolve_cache_root())
+PY
+)"
+
 if [ "$DRY_RUN" = true ]; then
   echo "==> Dry run complete. Would install plugin to: $PLUGIN_DEST"
   echo "    Would create cache directories under: $CACHE_ROOT"
@@ -121,6 +130,16 @@ rm -rf \
 if [ "$WITH_SWIFT_MASTER" = true ]; then
   echo "==> Syncing Swift Master skills"
   bash "$STAGE_DIR/scripts/sync-swift-master-skills.sh"
+elif [ -d "$PLUGIN_DEST/skills" ]; then
+  # Preserve previously synced external skills (e.g. ios-swift-master) across reinstalls.
+  for existing_skill in "$PLUGIN_DEST/skills"/*; do
+    [ -d "$existing_skill" ] || continue
+    skill_name="$(basename "$existing_skill")"
+    if [ ! -d "$STAGE_DIR/skills/$skill_name" ]; then
+      cp -R "$existing_skill" "$STAGE_DIR/skills/$skill_name"
+      echo "  [kept] synced skill: $skill_name"
+    fi
+  done
 fi
 
 # Inject the user's actual cache workspace URI and resolved plugin path into sidecar.json.
@@ -200,25 +219,17 @@ EOF
 
   # Only load launchd if WATCHED_REPOS is actually configured (ignore empty or v1.0.0 placeholders).
   CONFIGURED_REPOS="$(
-    python3 - "$CONFIG_ENV" <<'PY'
+    python3 - "$REPO_ROOT/sidecars/pr-watcher" "$CONFIG_ENV" <<'PY'
 import sys
 from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import notify
 
 PLACEHOLDERS = {"owner/repo-one", "owner/repo-two"}
-path = Path(sys.argv[1])
-if path.is_file():
-    for raw in path.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith("export "):
-            line = line[len("export "):].strip()
-        if line.startswith("WATCHED_REPOS="):
-            value = line.split("=", 1)[1].strip().strip('"').strip("'")
-            repos = [r.strip() for r in value.split(",") if r.strip()]
-            if repos and not set(repos).issubset(PLACEHOLDERS):
-                print(",".join(repos))
-            break
+value = notify._parse_env_file(Path(sys.argv[2])).get("WATCHED_REPOS", "")
+repos = [r.strip() for r in value.split(",") if r.strip()]
+if repos and not set(repos).issubset(PLACEHOLDERS):
+    print(",".join(repos))
 PY
   )"
   if [ -n "$CONFIGURED_REPOS" ]; then

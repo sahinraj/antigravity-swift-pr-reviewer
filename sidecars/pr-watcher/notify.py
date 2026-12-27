@@ -21,6 +21,28 @@ from typing import Any
 
 CONFIG_ENV_PATH = Path.home() / ".config" / "swift-pr-reviewer" / "config.env"
 AGY_CONFIG_PATH = Path.home() / ".gemini" / "config" / "config.json"
+CACHE_DIR_NAME = "agy-pr-reviewer"
+
+
+def _strip_inline_comment(value: str) -> str:
+    """Strip an unquoted trailing `# comment` while keeping `#` inside quotes."""
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(value):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_double:
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double and (idx == 0 or value[idx - 1].isspace()):
+            return value[:idx].rstrip()
+    return value.strip()
 
 
 def _parse_env_file(path: Path) -> dict[str, str]:
@@ -34,10 +56,16 @@ def _parse_env_file(path: Path) -> dict[str, str]:
         return values
     for raw_line in content.splitlines():
         line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        if "=" not in line:
             continue
         key, val = line.split("=", 1)
-        val = val.strip().strip('"').strip("'")
+        val = _strip_inline_comment(val.strip())
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
         values[key.strip()] = val
     return values
 
@@ -62,7 +90,7 @@ def _load_agy_sidecar_args(path: Path) -> dict[str, str]:
 
 
 def load_setting(key: str, default: str = "") -> str:
-    """Resolve a setting: environment -> config.env -> Antigravity config.json."""
+    """Resolve a setting: environment -> config.env -> Antigravity config.json (skipping empty values)."""
     if key in os.environ and os.environ[key] != "":
         return os.environ[key]
     env_vals = _parse_env_file(CONFIG_ENV_PATH)
@@ -72,6 +100,39 @@ def load_setting(key: str, default: str = "") -> str:
     if key in agy_vals and agy_vals[key] != "":
         return agy_vals[key]
     return default
+
+
+def load_setting_preserve_empty(key: str, default: str = "") -> str:
+    """Resolve a setting while respecting an explicitly empty string (e.g. COMMENT_FOOTER='')."""
+    if key in os.environ:
+        return os.environ[key]
+    env_vals = _parse_env_file(CONFIG_ENV_PATH)
+    if key in env_vals:
+        return env_vals[key]
+    agy_vals = _load_agy_sidecar_args(AGY_CONFIG_PATH)
+    if key in agy_vals:
+        return agy_vals[key]
+    return default
+
+
+def _setting_path(key: str, default: Path) -> Path:
+    # Joining keeps absolute paths as they are and anchors relative ones to the home folder.
+    return Path.home() / Path(load_setting(key, str(default)).strip()).expanduser()
+
+
+def resolve_cache_root() -> Path:
+    """Return the cache folder, which is always a dedicated `agy-pr-reviewer` directory.
+
+    CACHE_ROOT may point at a folder that holds other files. `uninstall.sh --purge-cache` deletes
+    the whole cache folder, so a custom location gets its own subfolder.
+    """
+    root = _setting_path("CACHE_ROOT", Path.home() / "Library" / "Caches" / CACHE_DIR_NAME)
+    return root if root.name == CACHE_DIR_NAME else root / CACHE_DIR_NAME
+
+
+def resolve_state_dir() -> Path:
+    """Return the state folder shared by App and headless modes."""
+    return _setting_path("STATE_DIR", Path.home() / ".local" / "state" / "swift-pr-reviewer")
 
 
 def escape_applescript_string(text: str) -> str:

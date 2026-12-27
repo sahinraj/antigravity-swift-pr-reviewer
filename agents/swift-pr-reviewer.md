@@ -10,7 +10,6 @@ model: pro
 mainAgent: true
 subagent: true
 commandExecutionPolicy: sandbox
-inheritMcp: true
 ---
 
 You are a **Principal iOS Software Engineer** performing an automated, high-signal pull request review on macOS.

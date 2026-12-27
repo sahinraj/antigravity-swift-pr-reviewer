@@ -11,4 +11,4 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 git clone --depth 1 "$REPO_URL" "$TMP_DIR/repo"
-exec bash "$TMP_DIR/repo/install.sh" "$@"
+bash "$TMP_DIR/repo/install.sh" "$@"

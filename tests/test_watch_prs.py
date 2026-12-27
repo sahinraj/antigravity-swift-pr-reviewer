@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -64,6 +64,92 @@ class NotifyTests(unittest.TestCase):
             self.assertEqual(notify._load_agy_sidecar_args(bad_utf8), {})
 
         self.assertFalse(notify.post_webhook("https://bad host:notaport/hook", {"text": "hi"}))
+
+    def test_env_parsing_export_inline_comments_and_empty_comment_footer(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / "config.env"
+            env_file.write_text(
+                "\n".join(
+                    [
+                        "export WATCHED_REPOS=org/app # inline comment",
+                        'COMMENT_FOOTER="" # cleared explicitly',
+                        'CUSTOM_TAG="value # keep hash"',
+                        "CACHE_ROOT=/tmp/build#1",
+                        "ALT_FOOTER=Review#42 # trailing comment",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            parsed = notify._parse_env_file(env_file)
+            self.assertEqual(parsed["WATCHED_REPOS"], "org/app")
+            self.assertEqual(parsed["COMMENT_FOOTER"], "")
+            self.assertEqual(parsed["CUSTOM_TAG"], "value # keep hash")
+            self.assertEqual(parsed["CACHE_ROOT"], "/tmp/build#1")
+            self.assertEqual(parsed["ALT_FOOTER"], "Review#42")
+
+            with mock.patch.object(notify, "CONFIG_ENV_PATH", env_file), mock.patch.dict(
+                os.environ, {}, clear=False
+            ):
+                os.environ.pop("COMMENT_FOOTER", None)
+                self.assertEqual(notify.load_setting_preserve_empty("COMMENT_FOOTER", "fallback"), "")
+
+    def test_cache_and_state_dirs_resolve_from_config_env(self) -> None:
+        home = Path.home()
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / "config.env"
+            with mock.patch.object(notify, "CONFIG_ENV_PATH", env_file), mock.patch.object(
+                notify, "AGY_CONFIG_PATH", Path(tmp) / "none.json"
+            ), mock.patch.dict(os.environ):
+                os.environ.pop("CACHE_ROOT", None)
+                os.environ.pop("STATE_DIR", None)
+                self.assertEqual(notify.resolve_cache_root(), home / "Library" / "Caches" / "agy-pr-reviewer")
+                self.assertEqual(notify.resolve_state_dir(), home / ".local" / "state" / "swift-pr-reviewer")
+
+                # Even a home-folder or relative CACHE_ROOT resolves to a dedicated subfolder.
+                for raw, expected in (
+                    ("~", home / "agy-pr-reviewer"),
+                    ("Builds", home / "Builds" / "agy-pr-reviewer"),
+                    ("/opt/x/agy-pr-reviewer/", Path("/opt/x/agy-pr-reviewer")),
+                ):
+                    env_file.write_text(f'CACHE_ROOT="{raw}"\nSTATE_DIR="~/st"\n', encoding="utf-8")
+                    self.assertEqual(notify.resolve_cache_root(), expected)
+                    # The App reads config.env itself, so it must agree with headless mode.
+                    self.assertEqual(watch_prs.default_data_dir(), home / "st")
+
+    def test_webhook_http_delivery_success_and_error(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+
+        received: list[dict[str, object]] = []
+        status_code = [202]
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length).decode("utf-8")
+                received.append(json.loads(body))
+                self.send_response(status_code[0])
+                self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{port}/hook"
+            payload = notify.build_teams_payload("Ready", "All passed", "https://github.com/a/b/pull/1", "clean")
+            self.assertTrue(notify.post_webhook(url, payload))
+            self.assertEqual(received[0]["type"], "message")
+
+            status_code[0] = 500
+            self.assertFalse(notify.post_webhook(url, payload))
+        finally:
+            server.shutdown()
+            server.server_close()
 
     def test_dispatch_dry_run(self) -> None:
         res = notify.dispatch(
@@ -224,6 +310,7 @@ class WatchPrsTests(unittest.TestCase):
             rc = watch_prs.invoke_headless_agent(
                 "review prompt",
                 github_host="github.enterprise.local",
+                cache_root=self.cache_root,
                 timeout_minutes=30,
             )
             self.assertEqual(rc, 0)
@@ -232,6 +319,7 @@ class WatchPrsTests(unittest.TestCase):
             self.assertIn("--print-timeout", cmd)
             self.assertIn("30m", cmd)
             self.assertTrue(kwargs["start_new_session"])
+            self.assertEqual(kwargs["env"]["CACHE_ROOT"], str(self.cache_root))
             self.assertEqual(kwargs["env"]["GH_HOST"], "github.enterprise.local")
             fake_proc.wait.assert_called_once_with(
                 timeout=30 * 60 + watch_prs.HEADLESS_SUBPROCESS_GRACE_SECONDS
@@ -742,6 +830,53 @@ wait
         state = json.loads((self.data_dir / "state.json").read_text(encoding="utf-8"))
         for key in pr_keys:
             self.assertEqual(state[key]["status"], "clean")
+
+    def test_warns_when_cache_root_is_not_in_installed_permissions(self) -> None:
+        plugin_dir = Path(self.tmp.name) / "plugin"
+        sidecar = plugin_dir / "sidecars" / "pr-watcher" / "sidecar.json"
+        sidecar.parent.mkdir(parents=True)
+        cfg = watch_prs.Config(**{**self.cfg.__dict__, "plugin_dir": plugin_dir})
+        for uri, warns in ((self.cache_root.resolve().as_uri(), False), ("file:///somewhere/else", True)):
+            sidecar.write_text(json.dumps({"agent_permissions": {"workspace_uris": [uri]}}), encoding="utf-8")
+            err = io.StringIO()
+            with mock.patch.object(watch_prs, "fetch_review_requests", return_value=[]), redirect_stderr(err):
+                watch_prs.poll_once(cfg, mode="sidecar", dry_run=True)
+            self.assertEqual("Run install.sh again" in err.getvalue(), warns)
+
+    def test_migrate_legacy_data_dir_merges_state_meta_and_active_lock(self) -> None:
+        legacy_dir = Path(self.tmp.name) / "legacy"
+        legacy_dir.mkdir(parents=True)
+        now = int(time.time())
+        watch_prs.save_state(
+            legacy_dir / "state.json",
+            {
+                "acme/ios-app#1": {"head_sha": "old", "status": "issues", "updated_at": now - 10},
+                "acme/ios-app#2": {"head_sha": "leg2", "status": "clean", "updated_at": now},
+            },
+        )
+        watch_prs.save_meta(legacy_dir / "meta.json", {"poll_error_notified_at": now - 5})
+        watch_prs.acquire_lock(legacy_dir / "review.lock", stale_seconds=3600, owner="legacy-owner")
+
+        # Existing newer entry in target_dir must win over older legacy entry.
+        watch_prs.save_state(
+            self.data_dir / "state.json",
+            {"acme/ios-app#1": {"head_sha": "new", "status": "clean", "updated_at": now}},
+        )
+
+        watch_prs.migrate_legacy_data_dir(self.data_dir, legacy_dir=legacy_dir)
+
+        merged = json.loads((self.data_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(merged["acme/ios-app#1"]["head_sha"], "new")
+        self.assertEqual(merged["acme/ios-app#2"]["head_sha"], "leg2")
+        self.assertFalse((legacy_dir / "state.json").exists())
+        self.assertTrue(list(legacy_dir.glob("state.json.migrated.*")))
+
+        meta = json.loads((self.data_dir / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["poll_error_notified_at"], now - 5)
+
+        lock_info = json.loads((self.data_dir / "review.lock").read_text(encoding="utf-8"))
+        self.assertEqual(lock_info["owner"], "legacy-owner")
+        self.assertFalse((legacy_dir / "review.lock").exists())
 
 
 if __name__ == "__main__":

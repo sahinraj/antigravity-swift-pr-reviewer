@@ -11,7 +11,7 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 echo "Syncing skills from https://github.com/${UPSTREAM_REPO} ..."
-git clone --depth 1 "https://github.com/${UPSTREAM_REPO}.git" "$TMP_DIR/upstream" >/dev/null 2>&1
+git clone --depth 1 "https://github.com/${UPSTREAM_REPO}.git" "$TMP_DIR/upstream"
 
 if [ ! -d "$TMP_DIR/upstream/skills" ]; then
   echo "Error: upstream skills/ directory not found in ${UPSTREAM_REPO}." >&2
