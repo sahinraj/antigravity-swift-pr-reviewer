@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -93,6 +93,29 @@ class NotifyTests(unittest.TestCase):
             ):
                 os.environ.pop("COMMENT_FOOTER", None)
                 self.assertEqual(notify.load_setting_preserve_empty("COMMENT_FOOTER", "fallback"), "")
+
+    def test_cache_and_state_dirs_resolve_from_config_env(self) -> None:
+        home = Path.home()
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / "config.env"
+            with mock.patch.object(notify, "CONFIG_ENV_PATH", env_file), mock.patch.object(
+                notify, "AGY_CONFIG_PATH", Path(tmp) / "none.json"
+            ), mock.patch.dict(os.environ):
+                os.environ.pop("CACHE_ROOT", None)
+                os.environ.pop("STATE_DIR", None)
+                self.assertEqual(notify.resolve_cache_root(), home / "Library" / "Caches" / "agy-pr-reviewer")
+                self.assertEqual(notify.resolve_state_dir(), home / ".local" / "state" / "swift-pr-reviewer")
+
+                # Even a home-folder or relative CACHE_ROOT resolves to a dedicated subfolder.
+                for raw, expected in (
+                    ("~", home / "agy-pr-reviewer"),
+                    ("Builds", home / "Builds" / "agy-pr-reviewer"),
+                    ("/opt/x/agy-pr-reviewer/", Path("/opt/x/agy-pr-reviewer")),
+                ):
+                    env_file.write_text(f'CACHE_ROOT="{raw}"\nSTATE_DIR="~/st"\n', encoding="utf-8")
+                    self.assertEqual(notify.resolve_cache_root(), expected)
+                    # The App reads config.env itself, so it must agree with headless mode.
+                    self.assertEqual(watch_prs.default_data_dir(), home / "st")
 
     def test_webhook_http_delivery_success_and_error(self) -> None:
         from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -287,6 +310,7 @@ class WatchPrsTests(unittest.TestCase):
             rc = watch_prs.invoke_headless_agent(
                 "review prompt",
                 github_host="github.enterprise.local",
+                cache_root=self.cache_root,
                 timeout_minutes=30,
             )
             self.assertEqual(rc, 0)
@@ -295,6 +319,7 @@ class WatchPrsTests(unittest.TestCase):
             self.assertIn("--print-timeout", cmd)
             self.assertIn("30m", cmd)
             self.assertTrue(kwargs["start_new_session"])
+            self.assertEqual(kwargs["env"]["CACHE_ROOT"], str(self.cache_root))
             self.assertEqual(kwargs["env"]["GH_HOST"], "github.enterprise.local")
             fake_proc.wait.assert_called_once_with(
                 timeout=30 * 60 + watch_prs.HEADLESS_SUBPROCESS_GRACE_SECONDS
@@ -805,6 +830,18 @@ wait
         state = json.loads((self.data_dir / "state.json").read_text(encoding="utf-8"))
         for key in pr_keys:
             self.assertEqual(state[key]["status"], "clean")
+
+    def test_warns_when_cache_root_is_not_in_installed_permissions(self) -> None:
+        plugin_dir = Path(self.tmp.name) / "plugin"
+        sidecar = plugin_dir / "sidecars" / "pr-watcher" / "sidecar.json"
+        sidecar.parent.mkdir(parents=True)
+        cfg = watch_prs.Config(**{**self.cfg.__dict__, "plugin_dir": plugin_dir})
+        for uri, warns in ((self.cache_root.resolve().as_uri(), False), ("file:///somewhere/else", True)):
+            sidecar.write_text(json.dumps({"agent_permissions": {"workspace_uris": [uri]}}), encoding="utf-8")
+            err = io.StringIO()
+            with mock.patch.object(watch_prs, "fetch_review_requests", return_value=[]), redirect_stderr(err):
+                watch_prs.poll_once(cfg, mode="sidecar", dry_run=True)
+            self.assertEqual("Run install.sh again" in err.getvalue(), warns)
 
     def test_migrate_legacy_data_dir_merges_state_meta_and_active_lock(self) -> None:
         legacy_dir = Path(self.tmp.name) / "legacy"

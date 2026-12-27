@@ -93,15 +93,15 @@
     },
     {
       "key": "CACHE_ROOT",
-      "description": "Optional custom directory for bare mirrors, worktrees, DerivedData, logs, and reviews.",
+      "description": "Folder for bare mirrors, worktrees, DerivedData, logs, and reviews. A custom location gets its own agy-pr-reviewer subfolder. Run install.sh again after changing this so the agent is allowed to use it.",
       "string_arg": {
-        "default_value": "",
+        "default_value": "~/Library/Caches/agy-pr-reviewer",
         "placeholder": "~/Library/Caches/agy-pr-reviewer"
       }
     },
     {
       "key": "COMMENT_FOOTER",
-      "description": "Optional footer appended to review bodies (leave blank to omit).",
+      "description": "Optional footer appended to review bodies (set COMMENT_FOOTER=\"\" in config.env to omit it).",
       "string_arg": {
         "default_value": "Automated pre-review via Antigravity `swift-pr-reviewer` · Final approval is manual.",
         "placeholder": "Automated pre-review..."

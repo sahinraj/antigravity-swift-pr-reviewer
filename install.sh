@@ -91,10 +91,9 @@ fi
 CACHE_ROOT="$(
   python3 - "$REPO_ROOT/sidecars/pr-watcher" <<'PY'
 import sys
-from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import notify
-print(Path(notify.load_setting("CACHE_ROOT", str(Path.home() / "Library" / "Caches" / "agy-pr-reviewer"))).expanduser())
+print(notify.resolve_cache_root())
 PY
 )"
 
@@ -220,25 +219,17 @@ EOF
 
   # Only load launchd if WATCHED_REPOS is actually configured (ignore empty or v1.0.0 placeholders).
   CONFIGURED_REPOS="$(
-    python3 - "$CONFIG_ENV" <<'PY'
+    python3 - "$REPO_ROOT/sidecars/pr-watcher" "$CONFIG_ENV" <<'PY'
 import sys
 from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import notify
 
 PLACEHOLDERS = {"owner/repo-one", "owner/repo-two"}
-path = Path(sys.argv[1])
-if path.is_file():
-    for raw in path.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith("export "):
-            line = line[len("export "):].strip()
-        if line.startswith("WATCHED_REPOS="):
-            value = line.split("=", 1)[1].strip().strip('"').strip("'")
-            repos = [r.strip() for r in value.split(",") if r.strip()]
-            if repos and not set(repos).issubset(PLACEHOLDERS):
-                print(",".join(repos))
-            break
+value = notify._parse_env_file(Path(sys.argv[2])).get("WATCHED_REPOS", "")
+repos = [r.strip() for r in value.split(",") if r.strip()]
+if repos and not set(repos).issubset(PLACEHOLDERS):
+    print(",".join(repos))
 PY
   )"
   if [ -n "$CONFIGURED_REPOS" ]; then

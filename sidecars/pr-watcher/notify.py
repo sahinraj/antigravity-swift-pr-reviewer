@@ -21,6 +21,7 @@ from typing import Any
 
 CONFIG_ENV_PATH = Path.home() / ".config" / "swift-pr-reviewer" / "config.env"
 AGY_CONFIG_PATH = Path.home() / ".gemini" / "config" / "config.json"
+CACHE_DIR_NAME = "agy-pr-reviewer"
 
 
 def _strip_inline_comment(value: str) -> str:
@@ -112,6 +113,26 @@ def load_setting_preserve_empty(key: str, default: str = "") -> str:
     if key in agy_vals:
         return agy_vals[key]
     return default
+
+
+def _setting_path(key: str, default: Path) -> Path:
+    # Joining keeps absolute paths as they are and anchors relative ones to the home folder.
+    return Path.home() / Path(load_setting(key, str(default)).strip()).expanduser()
+
+
+def resolve_cache_root() -> Path:
+    """Return the cache folder, which is always a dedicated `agy-pr-reviewer` directory.
+
+    CACHE_ROOT may point at a folder that holds other files. `uninstall.sh --purge-cache` deletes
+    the whole cache folder, so a custom location gets its own subfolder.
+    """
+    root = _setting_path("CACHE_ROOT", Path.home() / "Library" / "Caches" / CACHE_DIR_NAME)
+    return root if root.name == CACHE_DIR_NAME else root / CACHE_DIR_NAME
+
+
+def resolve_state_dir() -> Path:
+    """Return the state folder shared by App and headless modes."""
+    return _setting_path("STATE_DIR", Path.home() / ".local" / "state" / "swift-pr-reviewer")
 
 
 def escape_applescript_string(text: str) -> str:

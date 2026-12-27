@@ -134,7 +134,7 @@ cd antigravity-swift-pr-reviewer
 
 Settings resolve in this order: **Environment variables → `~/.config/swift-pr-reviewer/config.env` → `~/.gemini/config/config.json` (`argumentValues`)**. Empty values (such as unconfigured `WATCHED_REPOS`) are skipped so App settings are never overridden — except `COMMENT_FOOTER`, which honors an explicit empty string (`COMMENT_FOOTER=""`) to omit the footer. Both `export KEY=value` and trailing `# comments` are supported in `config.env`.
 
-App sidecar and headless `launchd` modes share `~/.local/state/swift-pr-reviewer` (override with `STATE_DIR`) so a PR is not reviewed twice if you switch modes.
+App sidecar and headless `launchd` modes share `~/.local/state/swift-pr-reviewer` (override with `STATE_DIR` in `config.env`) so a PR is not reviewed twice if you switch modes.
 
 | Key | Default | Description |
 | :--- | :--- | :--- |
@@ -151,7 +151,8 @@ App sidecar and headless `launchd` modes share `~/.local/state/swift-pr-reviewer
 | `POLL_ERROR_COOLDOWN_SECONDS` | `21600` | Minimum seconds between repeated polling-error alerts (default: 6 hours) |
 | `INCLUDE_DRAFTS` | `false` | Set `true` to also review draft PRs |
 | `MAX_PRS_PER_RUN` | `1` | Caps launch attempts per hourly tick (failed launches count toward the limit) |
-| `CACHE_ROOT` | `~/Library/Caches/agy-pr-reviewer` | Root for bare mirrors, temporary worktrees, shared `DerivedData`, logs, and dry-run reviews |
+| `CACHE_ROOT` | `~/Library/Caches/agy-pr-reviewer` | Root for bare mirrors, temporary worktrees, shared `DerivedData`, logs, and dry-run reviews. A custom location gets its own `agy-pr-reviewer` subfolder, and `--purge-cache` deletes only that subfolder. Run `install.sh` again after changing it so the agent is allowed to use the new folder |
+| `STATE_DIR` | `~/.local/state/swift-pr-reviewer` | Folder for `state.json` and `review.lock`, shared by App and headless modes (not in the App form) |
 | `COMMENT_FOOTER` | *enabled* | Transparent footer appended to review bodies |
 
 ### Headless Mode Permissions (`~/.gemini/antigravity-cli/settings.json`)

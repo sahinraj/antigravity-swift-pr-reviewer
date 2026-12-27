@@ -30,7 +30,7 @@ from typing import Any, Iterator
 import fcntl
 import tempfile
 
-from notify import dispatch, load_setting, load_setting_preserve_empty
+from notify import dispatch, load_setting, load_setting_preserve_empty, resolve_cache_root, resolve_state_dir
 
 
 DEFAULT_STALE_LOCK_SECONDS = 120 * 60
@@ -71,10 +71,7 @@ class Config:
 
 def default_data_dir() -> Path:
     """Use one shared state directory across App sidecar and headless modes."""
-    override = os.environ.get("STATE_DIR")
-    if override:
-        return Path(override).expanduser()
-    return Path.home() / ".local" / "state" / "swift-pr-reviewer"
+    return resolve_state_dir()
 
 
 def migrate_legacy_data_dir(target_dir: Path, *, legacy_dir: Path | None = None) -> None:
@@ -179,9 +176,7 @@ def load_config(
 ) -> Config:
     raw_repos = repos_override or load_setting("WATCHED_REPOS", "")
     watched = [r.strip() for r in raw_repos.split(",") if r.strip()]
-    cache_root = Path(
-        load_setting("CACHE_ROOT", str(Path.home() / "Library" / "Caches" / "agy-pr-reviewer"))
-    ).expanduser()
+    cache_root = resolve_cache_root()
     data_dir = Path(data_dir_override).expanduser() if data_dir_override else default_data_dir()
     plugin_dir = Path(__file__).resolve().parents[2]
     include_drafts = load_setting("INCLUDE_DRAFTS", "false").lower() in ("1", "true", "yes")
@@ -688,6 +683,7 @@ def invoke_headless_agent(
     prompt: str,
     *,
     github_host: str = "github.com",
+    cache_root: Path | None = None,
     timeout_minutes: int = DEFAULT_REVIEW_TIMEOUT_MINUTES,
     hard_timeout_seconds: int | None = None,
 ) -> int:
@@ -699,6 +695,9 @@ def invoke_headless_agent(
     env = os.environ.copy()
     if github_host:
         env["GH_HOST"] = github_host
+    if cache_root:
+        # run-headless.sh exports the raw setting; the agent must use the resolved folder.
+        env["CACHE_ROOT"] = str(cache_root)
 
     print_timeout = f"{max(1, int(timeout_minutes))}m"
     hard_timeout = (
@@ -842,10 +841,29 @@ def _collect_tracked_pr_numbers(
     return sorted(tracked)
 
 
+def warn_if_cache_root_not_permitted(cfg: Config) -> None:
+    """Warn when CACHE_ROOT changed after install.sh wrote the agent's permitted workspace."""
+    sidecar_path = cfg.plugin_dir / "sidecars" / "pr-watcher" / "sidecar.json"
+    try:
+        permissions = json.loads(sidecar_path.read_text(encoding="utf-8"))["agent_permissions"]
+        allowed = permissions["workspace_uris"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return
+    if allowed and cfg.cache_root.resolve().as_uri() not in allowed:
+        print(
+            f"[watch_prs] CACHE_ROOT is {cfg.cache_root}, but the installed permissions don't include it, "
+            "so reviews may be blocked. Run install.sh again to update them.",
+            file=sys.stderr,
+        )
+
+
 def poll_once(cfg: Config, *, mode: str, dry_run: bool) -> int:
     if not cfg.watched_repos:
         print("[watch_prs] No WATCHED_REPOS configured. Set WATCHED_REPOS to comma-separated owner/repo values.")
         return 0
+
+    if mode == "sidecar":
+        warn_if_cache_root_not_permitted(cfg)
 
     cfg.data_dir.mkdir(parents=True, exist_ok=True)
     state_path = cfg.data_dir / "state.json"
@@ -1032,6 +1050,7 @@ def poll_once(cfg: Config, *, mode: str, dry_run: bool) -> int:
                     rc = invoke_headless_agent(
                         prompt,
                         github_host=cfg.github_host,
+                        cache_root=cfg.cache_root,
                         timeout_minutes=cfg.review_timeout_minutes,
                     )
                     # Reload state to preserve whatever status (clean/issues/blocked) the agent wrote.
