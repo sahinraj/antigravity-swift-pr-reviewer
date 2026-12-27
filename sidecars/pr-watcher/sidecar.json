@@ -13,38 +13,67 @@
   "arguments": [
     {
       "key": "WATCHED_REPOS",
-      "label": "Watched repos (comma-separated owner/repo)",
-      "default_value": ""
+      "description": "Comma-separated owner/repo repositories to poll hourly.",
+      "string_arg": {
+        "default_value": "",
+        "placeholder": "org/ios-app,org/core-kit"
+      }
     },
     {
       "key": "GITHUB_HOST",
-      "label": "GitHub hostname (github.com or GHES host)",
-      "default_value": "github.com"
+      "description": "GitHub hostname (github.com or your GitHub Enterprise Server host).",
+      "string_arg": {
+        "default_value": "github.com",
+        "placeholder": "github.com"
+      }
     },
     {
       "key": "GITHUB_USERNAME",
-      "label": "Your GitHub handle (optional, for cc attribution)",
-      "default_value": ""
+      "description": "Optional GitHub handle used to skip your own PRs and add cc attribution.",
+      "string_arg": {
+        "default_value": "",
+        "placeholder": "your-handle"
+      }
     },
     {
       "key": "REVIEW_MODE",
-      "label": "Review mode (dry-run | draft | comment)",
-      "default_value": "draft"
+      "description": "Review publishing mode: dry-run, draft, or comment (never approves or merges).",
+      "string_arg": {
+        "default_value": "draft",
+        "placeholder": "draft"
+      }
     },
     {
       "key": "NOTIFY_CHANNEL",
-      "label": "Notifications (macos | slack | teams | macos,slack)",
-      "default_value": "macos"
+      "description": "Notification channels: macos, slack, teams, or comma-separated (e.g. macos,slack).",
+      "string_arg": {
+        "default_value": "macos",
+        "placeholder": "macos"
+      }
     },
     {
       "key": "WEBHOOK_URL",
-      "label": "Slack or Teams incoming webhook URL (optional)",
-      "default_value": ""
+      "description": "Optional Slack or Microsoft Teams incoming webhook URL.",
+      "string_arg": {
+        "default_value": "",
+        "placeholder": "https://..."
+      }
     },
     {
       "key": "XCODE_SCHEME",
-      "label": "Default Xcode scheme override (optional)",
-      "default_value": ""
+      "description": "Optional default Xcode scheme override when a workspace has multiple schemes.",
+      "string_arg": {
+        "default_value": "",
+        "placeholder": "MyApp"
+      }
+    },
+    {
+      "key": "REVIEW_TIMEOUT_MINUTES",
+      "description": "Maximum minutes allowed for a headless review run before timing out.",
+      "string_arg": {
+        "default_value": "45",
+        "placeholder": "45"
+      }
     }
   ],
   "agent_permissions": {
@@ -53,10 +82,8 @@
       "command(gh pr view)",
       "command(gh pr diff)",
       "command(gh pr list)",
-      "command(gh repo clone)",
       "command(gh api)",
-      "command(git fetch)",
-      "command(git worktree)",
+      "command(${PLUGIN_ROOT}/scripts/pr-worktree.sh)",
       "command(xcodebuild)",
       "command(xcrun simctl)",
       "command(swift test)",

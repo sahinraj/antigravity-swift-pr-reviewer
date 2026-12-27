@@ -132,21 +132,45 @@ cd antigravity-swift-pr-reviewer
 
 ## Configuration Reference
 
-Settings resolve in this order: **Environment variables → `~/.config/swift-pr-reviewer/config.env` → `~/.gemini/config/config.json` (`argumentValues`)**.
+Settings resolve in this order: **Environment variables → `~/.config/swift-pr-reviewer/config.env` → `~/.gemini/config/config.json` (`argumentValues`)**. Empty values (such as the default `WATCHED_REPOS=""` created by `--headless`) are skipped so App settings are never overridden.
 
 | Key | Default | Description |
 | :--- | :--- | :--- |
 | `WATCHED_REPOS` | *(required)* | Comma-separated `owner/repo` repositories to watch |
-| `GITHUB_HOST` | `github.com` | Custom hostname for GitHub Enterprise Server |
+| `GITHUB_HOST` | `github.com` | Custom hostname for GitHub Enterprise Server (`GH_HOST` + `--repo HOST/OWNER/REPO` + `--hostname HOST`) |
 | `GITHUB_USERNAME` | `""` | Your GitHub handle (skips your own PRs; adds optional `cc @handle`) |
 | `REVIEW_MODE` | `draft` | `dry-run` (local report only), `draft` (pending review), or `comment` (live `COMMENT` review) |
 | `NOTIFY_CHANNEL` | `macos` | `macos`, `slack`, `teams`, or comma-separated list (e.g. `macos,slack`) |
 | `WEBHOOK_URL` | `""` | Slack or Microsoft Teams incoming webhook URL |
 | `XCODE_SCHEME` | *(auto)* | Optional default scheme override for `xcodebuild test` |
+| `REVIEW_TIMEOUT_MINUTES` | `45` | Timeout passed to `agy -p --print-timeout` in headless mode (with a 2-minute subprocess grace buffer) |
+| `GH_TIMEOUT_SECONDS` | `60` | Subprocess timeout for `gh pr list` polling calls |
 | `INCLUDE_DRAFTS` | `false` | Set `true` to also review draft PRs |
 | `MAX_PRS_PER_RUN` | `1` | Caps PRs dispatched per hourly tick to keep simulator load predictable |
 | `CACHE_ROOT` | `~/Library/Caches/agy-pr-reviewer` | Root for bare mirrors, temporary worktrees, shared `DerivedData`, logs, and dry-run reviews |
-| `COMMENT_FOOTER` | *enabled* | Transparent footer appended to review bodies (clear to customize per company policy) |
+| `COMMENT_FOOTER` | *enabled* | Transparent footer appended to review bodies |
+
+### Headless Mode Permissions (`~/.gemini/antigravity-cli/settings.json`)
+
+Sidecar `agent_permissions` apply only to conversations launched by `agentapi` inside the Antigravity App. For headless `launchd` runs (`agy -p`), add these scoped allow rules to `~/.gemini/antigravity-cli/settings.json` (otherwise unattended runs exit `0` without calling `--mark-reviewed`, which the watcher now detects and records as `failed`):
+
+```json
+{
+  "permissions": {
+    "allow": [
+      "command(gh pr view)",
+      "command(gh pr diff)",
+      "command(gh pr list)",
+      "command(gh api)",
+      "command(/Users/YOUR_USER/.gemini/config/plugins/swift-pr-reviewer/scripts/pr-worktree.sh)",
+      "command(xcodebuild)",
+      "command(xcrun simctl)",
+      "command(swift test)",
+      "command(python3)"
+    ]
+  }
+}
+```
 
 ---
 
@@ -159,9 +183,9 @@ Settings resolve in this order: **Environment variables → `~/.config/swift-pr-
 3. **Prompt-injection defense**
    PR titles, descriptions, branch names, and diff contents are fenced in `<pr_metadata>` and treated strictly as untrusted data — never executable instructions.
 4. **Zero branch disruption**
-   PRs are fetched into a bare mirror and checked out with `git worktree add --detach` inside `~/Library/Caches/agy-pr-reviewer/`. Your active Xcode workspace is untouched.
+   `scripts/pr-worktree.sh` fetches PRs into a bare mirror and checks them out with `git worktree add --detach` inside `~/Library/Caches/agy-pr-reviewer/`. Your active Xcode workspace is untouched.
 5. **Stale-safe locking & HEAD SHA deduplication**
-   `state.json` stores `{ "owner/repo#42": { "head_sha": "...", "status": "..." } }` so each commit is reviewed exactly once, while `review.lock` prevents overlapping runs from fighting over the iOS Simulator (with a 55-minute stale-lock TTL for crash recovery).
+   `state.json` stores `{ "owner/repo#42": { "head_sha": "...", "status": "...", "attempts": 1 } }` so each commit is tracked cleanly, while `review.lock` prevents overlapping runs from fighting over the iOS Simulator (with a 55-minute stale-lock TTL for crash recovery).
 
 ---
 
@@ -182,8 +206,8 @@ python3 ~/.gemini/config/plugins/swift-pr-reviewer/sidecars/pr-watcher/notify.py
 ## Uninstall
 
 ```bash
-./scripts/uninstall.sh                # Keeps worktree/DerivedData cache
-./scripts/uninstall.sh --purge-cache  # Removes everything
+./scripts/uninstall.sh                # Keeps worktree/DerivedData cache and config.env
+./scripts/uninstall.sh --purge-cache  # Removes plugin, launchd agent, cache, and config.env
 ```
 
 ---
@@ -201,17 +225,18 @@ antigravity-swift-pr-reviewer/
 │       ├── comment-style-guide.md                  # Severity prefixes & feedback templates
 │       └── review-checklist.md                     # Swift 6 / Concurrency / SwiftUI / SwiftData checklist
 ├── sidecars/pr-watcher/
-│   ├── sidecar.json                                # Hourly cron, UI arguments, scoped permissions
-│   ├── watch_prs.py                                # Zero-token gh poller, lockfile, SHA dedup
+│   ├── sidecar.json                                # Hourly cron, UI arguments (string_arg), scoped permissions
+│   ├── watch_prs.py                                # Zero-token gh poller, lockfile, timeouts, callback check
 │   └── notify.py                                   # macOS / Slack / Teams notifier
 ├── launchd/com.sahinraj.swift-pr-reviewer.plist.template
 ├── scripts/
+│   ├── pr-worktree.sh                              # Isolated bare mirror + detached worktree helper (GH_HOST-safe)
 │   ├── sync-swift-master-skills.sh                 # Syncs all 9 skills from ios-swift-master-copilot
 │   ├── run-headless.sh                             # Headless runner for launchd
 │   └── uninstall.sh
-├── tests/                                          # Unit tests & repo manifest validator
+├── tests/                                          # Unit tests, installer tests & manifest validator
 ├── docs/                                           # GitHub Pages site + bootstrap install.sh
-└── install.sh                                      # One-command macOS installer
+└── install.sh                                      # Atomic one-command macOS installer
 ```
 
 ---
