@@ -1,0 +1,311 @@
+#!/usr/bin/env python3
+"""Bundled build and test runner for Swift PR Auto-Reviewer.
+
+Verifies PR repository trust and worktree HEAD before inspecting schemes,
+resolving packages, or running builds and unit tests.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+WATCHER_DIR = Path(__file__).resolve().parents[1] / "sidecars" / "pr-watcher"
+if str(WATCHER_DIR) not in sys.path:
+    sys.path.insert(0, str(WATCHER_DIR))
+
+import notify  # noqa: E402
+import validators  # noqa: E402
+
+
+def verify_build_allowed(
+    host: str,
+    repo: str,
+    pr_number: str,
+    expected_sha: str,
+    *,
+    cache_root: Path | None = None,
+    trusted_authors: set[str] | None = None,
+) -> tuple[bool, str, Path, dict[str, Any]]:
+    """Validate identifiers, confirm worktree HEAD matches PR HEAD, and check trust."""
+    try:
+        clean_host = validators.validate_github_host(host)
+        clean_repo = validators.validate_repo(repo)
+        clean_pr = validators.validate_pr_number(pr_number)
+        clean_sha = validators.validate_sha(expected_sha)
+    except ValueError as exc:
+        return False, str(exc), Path(), {}
+
+    root = cache_root if cache_root is not None else notify.resolve_cache_root()
+    worktree_dir = validators.resolve_worktree_dir(root, clean_repo, clean_pr)
+    if not worktree_dir.is_dir():
+        return False, f"Worktree directory not found: {worktree_dir}", worktree_dir, {}
+
+    try:
+        pr_data = validators.fetch_pr_metadata(
+            clean_host,
+            clean_repo,
+            clean_pr,
+            fields="number,headRefOid,isCrossRepository,author,state",
+        )
+    except RuntimeError as exc:
+        return False, f"Could not verify PR metadata: {exc}", worktree_dir, {}
+
+    remote_sha_raw = pr_data.get("headRefOid")
+    if not isinstance(remote_sha_raw, str):
+        return False, "PR metadata missing headRefOid", worktree_dir, pr_data
+    try:
+        remote_sha = validators.validate_sha(remote_sha_raw)
+    except ValueError:
+        return False, "PR metadata contains invalid headRefOid", worktree_dir, pr_data
+
+    if len(clean_sha) == len(remote_sha):
+        if clean_sha.lower() != remote_sha.lower():
+            return False, f"Requested SHA {clean_sha[:7]} does not match PR HEAD {remote_sha[:7]}", worktree_dir, pr_data
+    elif not remote_sha.lower().startswith(clean_sha.lower()):
+        return False, f"Requested SHA {clean_sha[:7]} does not match PR HEAD {remote_sha[:7]}", worktree_dir, pr_data
+
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return False, "git not found on PATH", worktree_dir, pr_data
+    proc = subprocess.run(
+        [git_bin, "-C", str(worktree_dir), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        return False, f"Could not read worktree HEAD: {proc.stderr.strip()}", worktree_dir, pr_data
+    local_head = proc.stdout.strip()
+    if local_head.lower() != remote_sha.lower():
+        return (
+            False,
+            f"Worktree HEAD {local_head[:7]} does not match PR HEAD {remote_sha[:7]}",
+            worktree_dir,
+            pr_data,
+        )
+
+    authors = trusted_authors if trusted_authors is not None else notify.load_trusted_authors()
+    trusted, reason = validators.is_trusted_pr(pr_data, authors)
+    if not trusted:
+        return False, f"Refusing build/test (diff-only review): {reason}", worktree_dir, pr_data
+
+    return True, f"Trusted PR ({reason})", worktree_dir, pr_data
+
+
+def _detect_project(worktree_dir: Path) -> tuple[str, Path | None]:
+    if (worktree_dir / "Package.swift").is_file():
+        return "spm", worktree_dir / "Package.swift"
+    workspaces = sorted(p for p in worktree_dir.glob("*.xcworkspace") if p.is_dir())
+    if workspaces:
+        return "workspace", workspaces[0]
+    projects = sorted(p for p in worktree_dir.glob("*.xcodeproj") if p.is_dir())
+    if projects:
+        return "project", projects[0]
+    return "none", None
+
+
+def _pick_ios_simulator(xcrun: str) -> str:
+    proc = subprocess.run(
+        [xcrun, "simctl", "list", "devices", "available", "-j"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        return ""
+    try:
+        data = json.loads(proc.stdout or "{}")
+    except (json.JSONDecodeError, ValueError):
+        return ""
+    devices_map = data.get("devices")
+    if not isinstance(devices_map, dict):
+        return ""
+    for runtime in sorted(devices_map.keys(), reverse=True):
+        if "iOS" not in runtime:
+            continue
+        entries = devices_map.get(runtime)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if isinstance(entry, dict) and entry.get("isAvailable") and entry.get("name"):
+                name = str(entry["name"])
+                if "iPhone" in name:
+                    return name
+        for entry in entries:
+            if isinstance(entry, dict) and entry.get("isAvailable") and entry.get("name"):
+                return str(entry["name"])
+    return ""
+
+
+def _xcode_list_json(xcodebuild: str, kind: str, target: Path) -> dict[str, Any]:
+    flag = "-workspace" if kind == "workspace" else "-project"
+    proc = subprocess.run(
+        [xcodebuild, "-list", "-json", flag, str(target)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=120,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"xcodebuild -list failed: {proc.stderr.strip()}")
+    data = json.loads(proc.stdout or "{}")
+    return data if isinstance(data, dict) else {}
+
+
+def _run_list(kind: str, target: Path | None) -> int:
+    if kind == "spm":
+        print(json.dumps({"type": "spm", "path": str(target), "schemes": []}))
+        return 0
+    if kind == "none" or target is None:
+        print(json.dumps({"type": "none", "path": "", "schemes": []}))
+        return 0
+    xcodebuild = shutil.which("xcodebuild")
+    if not xcodebuild:
+        print("xcodebuild not found on PATH", file=sys.stderr)
+        return 127
+    data = _xcode_list_json(xcodebuild, kind, target)
+    root_obj = data.get("workspace") if kind == "workspace" else data.get("project")
+    schemes = root_obj.get("schemes", []) if isinstance(root_obj, dict) else []
+    print(json.dumps({"type": kind, "path": str(target), "schemes": schemes}))
+    return 0
+
+
+def _run_test(
+    kind: str,
+    target: Path | None,
+    *,
+    worktree_dir: Path,
+    cache_root: Path,
+    repo: str,
+    pr_number: str,
+    head_sha: str,
+    scheme_override: str,
+) -> int:
+    if kind == "none" or target is None:
+        print("No Package.swift, .xcworkspace, or .xcodeproj found in worktree.", file=sys.stderr)
+        return 2
+
+    if kind == "spm":
+        swift_bin = shutil.which("swift")
+        if not swift_bin:
+            print("swift not found on PATH", file=sys.stderr)
+            return 127
+        cmd = [swift_bin, "test", "--package-path", str(worktree_dir)]
+        print(f"[pr-build] Running: {' '.join(cmd)}", file=sys.stderr)
+        return subprocess.run(cmd, check=False).returncode
+
+    xcodebuild = shutil.which("xcodebuild")
+    simctl = shutil.which("xcrun")
+    if not xcodebuild or not simctl:
+        print("xcodebuild or xcrun not found on PATH", file=sys.stderr)
+        return 127
+
+    scheme = scheme_override
+    if not scheme:
+        scheme = notify.load_setting("XCODE_SCHEME", "").strip()
+    if scheme:
+        try:
+            scheme = validators.validate_scheme(scheme)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+    else:
+        info = _xcode_list_json(xcodebuild, kind, target)
+        root_obj = info.get("workspace") if kind == "workspace" else info.get("project")
+        schemes = root_obj.get("schemes", []) if isinstance(root_obj, dict) else []
+        if not schemes:
+            print("No Xcode schemes found.", file=sys.stderr)
+            return 2
+        scheme = str(schemes[0])
+
+    sim_name = _pick_ios_simulator(simctl)
+    if not sim_name:
+        print("No available iOS Simulator found.", file=sys.stderr)
+        return 2
+
+    derived_data = validators.resolve_derived_data_dir(cache_root, repo, pr_number)
+    logs_dir = cache_root / "logs"
+    derived_data.mkdir(parents=True, exist_ok=True)
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    ts = time.strftime("%Y%m%d%H%M%S", time.gmtime())
+    slug = validators.repo_slug(repo)
+    result_bundle = logs_dir / f"{slug}-pr-{pr_number}-{head_sha[:7]}-{ts}.xcresult"
+
+    flag = "-workspace" if kind == "workspace" else "-project"
+    cmd = [
+        xcodebuild,
+        "test",
+        flag,
+        str(target),
+        "-scheme",
+        scheme,
+        "-destination",
+        f"platform=iOS Simulator,name={sim_name}",
+        "-derivedDataPath",
+        str(derived_data),
+        "-resultBundlePath",
+        str(result_bundle),
+        "CODE_SIGNING_ALLOWED=NO",
+    ]
+    print(f"[pr-build] Running: {' '.join(cmd)}", file=sys.stderr)
+    return subprocess.run(cmd, check=False).returncode
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Trust-gated build and test helper for Swift PR Auto-Reviewer.")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    for name in ("list", "test"):
+        sp = subparsers.add_parser(name)
+        sp.add_argument("host", help="GitHub hostname")
+        sp.add_argument("repo", help="Repository in owner/repo format")
+        sp.add_argument("pr_number", help="Pull request number")
+        sp.add_argument("--sha", required=True, help="Expected PR HEAD commit SHA")
+        if name == "test":
+            sp.add_argument("--scheme", default="", help="Optional Xcode scheme override")
+
+    args = parser.parse_args(argv)
+    cache_root = notify.resolve_cache_root()
+    allowed, reason, worktree_dir, pr_data = verify_build_allowed(
+        args.host,
+        args.repo,
+        args.pr_number,
+        args.sha,
+        cache_root=cache_root,
+    )
+    if not allowed:
+        print(f"[pr-build] {reason}", file=sys.stderr)
+        return 4
+
+    kind, target = _detect_project(worktree_dir)
+    if args.command == "list":
+        return _run_list(kind, target)
+    return _run_test(
+        kind,
+        target,
+        worktree_dir=worktree_dir,
+        cache_root=cache_root,
+        repo=args.repo,
+        pr_number=args.pr_number,
+        head_sha=str(pr_data.get("headRefOid") or args.sha),
+        scheme_override=args.scheme,
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

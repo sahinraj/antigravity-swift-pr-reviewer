@@ -126,8 +126,8 @@
       <div class="cards">
         <article>
           <span class="number">01</span>
-          <h3>Isolated builds, fast compilation</h3>
-          <p>Every PR runs inside a disposable <code>git worktree</code> under <code>~/Library/Caches/agy-pr-reviewer/</code> while reusing a shared <code>DerivedData</code> folder per repo. Your active Xcode branch is never touched, and an atomic lockfile prevents simulator collisions.</p>
+          <h3>Isolated builds, per-PR DerivedData</h3>
+          <p>Every PR runs inside a disposable <code>git worktree</code> under <code>~/Library/Caches/agy-pr-reviewer/</code> with its own <code>DerivedData</code> directory cleaned up after review. Trusted PRs build via <code>pr-build.py</code>; unlisted cross-repo PRs get a diff-only review. For stronger isolation, use a dedicated macOS user or VM.</p>
         </article>
         <article>
           <span class="number">02</span>
@@ -141,8 +141,8 @@
         </article>
         <article>
           <span class="number">04</span>
-          <h3>Enterprise guardrails built in</h3>
-          <p>Supports GitHub Enterprise Server (<code>GH_HOST</code>), prompt-injection fencing for untrusted PR metadata, scoped <code>agent_permissions</code>, and hard rules forbidding <code>--approve</code>, <code>merge</code>, or <code>push</code>. Start in <code>draft</code> or <code>dry-run</code> mode until you trust the signal.</p>
+          <h3>Enforced review boundaries</h3>
+          <p>Supports GitHub Enterprise Server (<code>GH_HOST</code>), JSON-encoded PR metadata, scoped helper grants, and <code>scripts/pr-github.py</code> enforcing <code>REVIEW_MODE</code> (pending drafts or <code>COMMENT</code> only). Pair with a fine-grained token without <code>contents: write</code> access.</p>
         </article>
       </div>
     </section>
@@ -175,7 +175,12 @@
             <tr>
               <td>REVIEW_MODE</td>
               <td><code>draft</code></td>
-              <td><code>dry-run</code> (local only), <code>draft</code> (pending review), or <code>comment</code> (live polite review).</td>
+              <td><code>dry-run</code> (local only), <code>draft</code> (pending review), or <code>comment</code> (live <code>COMMENT</code> review).</td>
+            </tr>
+            <tr>
+              <td>TRUSTED_AUTHORS</td>
+              <td><code>""</code></td>
+              <td>Optional GitHub handles allowed to run builds/tests on cross-repository PRs.</td>
             </tr>
             <tr>
               <td>NOTIFY_CHANNEL</td>
@@ -228,7 +233,7 @@ cd antigravity-swift-pr-reviewer
         <div class="step">
           <span class="step-num">2</span>
           <h3>Approve scoped access</h3>
-          <p>Confirm the read/test permissions dialog. No <code>push</code>, <code>merge</code>, or <code>--approve</code> permissions are ever requested.</p>
+          <p>Confirm the dialog allowing read-only <code>gh pr</code> commands and bundled helper subcommands only.</p>
         </div>
         <div class="step">
           <span class="step-num">3</span>

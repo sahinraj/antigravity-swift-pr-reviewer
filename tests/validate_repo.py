@@ -48,12 +48,40 @@ def main() -> int:
 
     grants = sidecar.get("agent_permissions", {}).get("access_grants", [])
     assert_true(isinstance(grants, list) and grants, "sidecar access_grants missing")
-    assert_true(
-        any("pr-worktree.sh" in g for g in grants),
-        "sidecar access_grants must include pr-worktree.sh",
+    expected_grants = [
+        "command(gh pr view)",
+        "command(gh pr diff)",
+        "command(gh pr list)",
+        "command(${PLUGIN_ROOT}/scripts/pr-worktree.sh prepare)",
+        "command(${PLUGIN_ROOT}/scripts/pr-worktree.sh cleanup)",
+        "command(python3 ${PLUGIN_ROOT}/scripts/pr-build.py list)",
+        "command(python3 ${PLUGIN_ROOT}/scripts/pr-build.py test)",
+        "command(python3 ${PLUGIN_ROOT}/scripts/pr-github.py read-reviews)",
+        "command(python3 ${PLUGIN_ROOT}/scripts/pr-github.py read-review-comments)",
+        "command(python3 ${PLUGIN_ROOT}/scripts/pr-github.py draft-create)",
+        "command(python3 ${PLUGIN_ROOT}/scripts/pr-github.py draft-replace)",
+        "command(python3 ${PLUGIN_ROOT}/scripts/pr-github.py comment)",
+        "command(python3 ${PLUGIN_ROOT}/sidecars/pr-watcher/notify.py)",
+        "command(python3 ${PLUGIN_ROOT}/sidecars/pr-watcher/watch_prs.py --mark-reviewed)",
+        "command(python3 ${PLUGIN_ROOT}/sidecars/pr-watcher/watch_prs.py --heartbeat)",
+    ]
+    assert_true(grants == expected_grants, f"sidecar access_grants drift detected: {grants!r}")
+
+    broad_forbidden = (
+        "command(gh api)",
+        "command(python3)",
+        "command(bash)",
+        "command(sh)",
+        "command(git)",
+        "command(swift test)",
+        "command(xcodebuild)",
+        "command(xcrun simctl)",
+        "gh pr merge",
+        "gh pr review",
+        "git push",
     )
-    for forbidden in ("gh pr merge", "gh pr review --approve", "git push"):
-        assert_true(all(forbidden not in g for g in grants), f"forbidden grant found: {forbidden}")
+    for forbidden in broad_forbidden:
+        assert_true(all(forbidden not in g for g in grants), f"broad/forbidden grant found: {forbidden}")
 
     skill_md = ROOT / "skills" / "swift-pr-review" / "SKILL.md"
     assert_true(skill_md.is_file(), "skills/swift-pr-review/SKILL.md missing")
@@ -65,8 +93,11 @@ def main() -> int:
         "$PLUGIN_DIR/scripts/pr-worktree.sh" not in skill_text,
         "SKILL.md must invoke literal WORKTREE_SCRIPT path without $PLUGIN_DIR",
     )
-    assert_true("--hostname" in skill_text, "SKILL.md must pass --hostname for GHES gh api calls")
-    assert_true("${GITHUB_HOST}/${REPO}" in skill_text, "SKILL.md must pass HOST/OWNER/REPO to gh pr commands")
+    assert_true("gh api " not in skill_text, "SKILL.md must use scripts/pr-github.py instead of raw gh api")
+    assert_true("$PR_TITLE" not in skill_text and "$PR_URL" not in skill_text, "SKILL.md must not pass PR title/URL in commands")
+    assert_true("<BASE_REF>" not in skill_text, "SKILL.md must not pass base_ref in commands")
+    assert_true("pr-build.py" in skill_text, "SKILL.md must invoke scripts/pr-build.py")
+    assert_true("pr-github.py" in skill_text, "SKILL.md must invoke scripts/pr-github.py")
     assert_true("--data-dir" in skill_text, "SKILL.md must pass --data-dir to --mark-reviewed")
 
     for required_arg in (
@@ -81,6 +112,7 @@ def main() -> int:
         "INCLUDE_DRAFTS",
         "MAX_PRS_PER_RUN",
         "CACHE_ROOT",
+        "TRUSTED_AUTHORS",
         "COMMENT_FOOTER",
     ):
         assert_true(
@@ -111,6 +143,15 @@ def main() -> int:
         and 'agy plugin validate --strict "$STAGE_DIR" || true' not in install_sh,
         "install.sh must not ignore agy plugin validate failures",
     )
+    readme_text = (ROOT / "README.md").read_text(encoding="utf-8")
+    for grant in expected_grants:
+        headless_grant = grant.replace("${PLUGIN_ROOT}", "${PLUGIN_DEST}")
+        readme_grant = grant.replace("${PLUGIN_ROOT}", "/Users/YOUR_USER/.gemini/config/plugins/swift-pr-reviewer")
+        assert_true(headless_grant in install_sh, f"install.sh headless snippet missing grant: {headless_grant}")
+        assert_true(readme_grant in readme_text, f"README.md headless snippet missing grant: {readme_grant}")
+    for forbidden in broad_forbidden:
+        assert_true(f'"{forbidden}"' not in install_sh, f"install.sh contains broad/forbidden grant: {forbidden}")
+        assert_true(f'"{forbidden}"' not in readme_text, f"README.md contains broad/forbidden grant: {forbidden}")
 
     for rel in (
         "rules/AGENTS.md",
@@ -122,9 +163,12 @@ def main() -> int:
         "launchd/com.sahinraj.swift-pr-reviewer.plist.template",
         "install.sh",
         "scripts/pr-worktree.sh",
+        "scripts/pr-build.py",
+        "scripts/pr-github.py",
         "scripts/run-headless.sh",
         "scripts/sync-swift-master-skills.sh",
         "scripts/uninstall.sh",
+        "sidecars/pr-watcher/validators.py",
         "sidecars/pr-watcher/watch_prs.py",
         "sidecars/pr-watcher/notify.py",
     ):

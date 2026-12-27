@@ -396,10 +396,20 @@ class InstallerTests(unittest.TestCase):
         (upstream / "README.md").write_text("hello\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(upstream), "add", "README.md"], env=git_env, check=True)
         subprocess.run(["git", "-C", str(upstream), "commit", "-m", "init"], env=git_env, check=True, capture_output=True)
+        init_sha = subprocess.check_output(
+            ["git", "-C", str(upstream), "rev-parse", "main"], text=True
+        ).strip()
         subprocess.run(
             ["git", "-C", str(upstream), "update-ref", "refs/pull/42/head", "HEAD"],
             env=git_env,
             check=True,
+        )
+
+        # Mock gh pr view returning baseRefName so prepare fetches it internally.
+        _make_fake_bin(
+            self.bin_dir,
+            "gh",
+            f'echo \'{{"baseRefName":"main","headRefOid":"{init_sha}"}}\'',
         )
 
         cache_root = Path(self.tmp.name) / "cache"
@@ -415,7 +425,6 @@ class InstallerTests(unittest.TestCase):
                 "github.com",
                 "acme/app",
                 "42",
-                "main",
                 str(cache_root),
             ],
             env=self._env(),
@@ -444,7 +453,6 @@ class InstallerTests(unittest.TestCase):
                 "github.com",
                 "acme/app",
                 "42",
-                "main",
                 str(cache_root),
             ],
             env=self._env(),
@@ -456,6 +464,34 @@ class InstallerTests(unittest.TestCase):
             ["git", "-C", str(bare_dir), "rev-parse", "refs/remotes/origin/main"], text=True
         ).strip()
         self.assertEqual(mirror_base, upstream_head)
+
+        # Invalid baseRefName returned by GitHub must be refused.
+        _make_fake_bin(
+            self.bin_dir,
+            "gh",
+            f'echo \'{{"baseRefName":"main$(id)","headRefOid":"{upstream_head}"}}\'',
+        )
+        bad_ref = subprocess.run(
+            [
+                "bash",
+                str(REPO_ROOT / "scripts" / "pr-worktree.sh"),
+                "prepare",
+                "github.com",
+                "acme/app",
+                "42",
+                str(cache_root),
+            ],
+            env=self._env(),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(bad_ref.returncode, 0)
+
+        # Create per-PR DerivedData and confirm cleanup removes both worktree and DerivedData.
+        derived_data = cache_root / "DerivedData" / "acme__app-pr-42"
+        derived_data.mkdir(parents=True)
+        (derived_data / "build.db").write_text("x", encoding="utf-8")
 
         subprocess.run(
             [
@@ -472,6 +508,7 @@ class InstallerTests(unittest.TestCase):
             check=True,
         )
         self.assertFalse(worktree_path.exists())
+        self.assertFalse(derived_data.exists())
 
 
 if __name__ == "__main__":

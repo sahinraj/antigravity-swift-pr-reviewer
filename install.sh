@@ -163,7 +163,7 @@ perms["access_grants"] = [
 sidecar_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 PY
 
-chmod +x "$STAGE_DIR/scripts/"*.sh "$STAGE_DIR/sidecars/pr-watcher/"*.py
+chmod +x "$STAGE_DIR/scripts/"*.sh "$STAGE_DIR/scripts/"*.py "$STAGE_DIR/sidecars/pr-watcher/"*.py
 
 if command -v agy >/dev/null 2>&1; then
   echo "==> Validating plugin with agy"
@@ -269,6 +269,7 @@ if [ "$HEADLESS" = true ]; then
 # NOTIFY_CHANNEL="macos"
 # WEBHOOK_URL=""
 # XCODE_SCHEME=""
+# TRUSTED_AUTHORS=""
 # REVIEW_TIMEOUT_MINUTES="45"
 # INCLUDE_DRAFTS="false"
 # MAX_PRS_PER_RUN="1"
@@ -327,7 +328,7 @@ Next steps:
      python3 "$PLUGIN_DEST/sidecars/pr-watcher/watch_prs.py" --repos "owner/repo" --dry-run
 
   3. Test macOS notification banner:
-     python3 "$PLUGIN_DEST/sidecars/pr-watcher/notify.py" --status clean --repo "owner/repo" --pr 1 --title "Smoke Test" --summary "Notifications are working."
+     python3 "$PLUGIN_DEST/sidecars/pr-watcher/notify.py" --status clean --repo "owner/repo" --pr 1 --title "Smoke Test" --summary "Notifications are working." --dry-run
 EOF
 
 if [ "$HEADLESS" = true ]; then
@@ -335,8 +336,8 @@ if [ "$HEADLESS" = true ]; then
 
 Headless mode setup (~/.gemini/antigravity-cli/settings.json):
   Headless \`agy -p\` does NOT use sidecar.json agent_permissions. Add these
-  scoped allow rules to ~/.gemini/antigravity-cli/settings.json so unattended
-  runs are not silently denied (exit 0 without calling --mark-reviewed):
+  scoped allow and deny rules to ~/.gemini/antigravity-cli/settings.json so
+  unattended runs use only the bundled helpers and cannot modify plugin files:
 
   {
     "permissions": {
@@ -344,12 +345,25 @@ Headless mode setup (~/.gemini/antigravity-cli/settings.json):
         "command(gh pr view)",
         "command(gh pr diff)",
         "command(gh pr list)",
-        "command(gh api)",
-        "command(${PLUGIN_DEST}/scripts/pr-worktree.sh)",
-        "command(xcodebuild)",
-        "command(xcrun simctl)",
-        "command(swift test)",
-        "command(python3)"
+        "command(${PLUGIN_DEST}/scripts/pr-worktree.sh prepare)",
+        "command(${PLUGIN_DEST}/scripts/pr-worktree.sh cleanup)",
+        "command(python3 ${PLUGIN_DEST}/scripts/pr-build.py list)",
+        "command(python3 ${PLUGIN_DEST}/scripts/pr-build.py test)",
+        "command(python3 ${PLUGIN_DEST}/scripts/pr-github.py read-reviews)",
+        "command(python3 ${PLUGIN_DEST}/scripts/pr-github.py read-review-comments)",
+        "command(python3 ${PLUGIN_DEST}/scripts/pr-github.py draft-create)",
+        "command(python3 ${PLUGIN_DEST}/scripts/pr-github.py draft-replace)",
+        "command(python3 ${PLUGIN_DEST}/scripts/pr-github.py comment)",
+        "command(python3 ${PLUGIN_DEST}/sidecars/pr-watcher/notify.py)",
+        "command(python3 ${PLUGIN_DEST}/sidecars/pr-watcher/watch_prs.py --mark-reviewed)",
+        "command(python3 ${PLUGIN_DEST}/sidecars/pr-watcher/watch_prs.py --heartbeat)",
+        "write_file(${CACHE_ROOT}/reviews)"
+      ],
+      "deny": [
+        "write_file(${PLUGIN_DEST})",
+        "write_file(${CONFIG_DIR})",
+        "write_file(${HOME}/.gemini/antigravity-cli/settings.json)",
+        "write_file(${HOME}/.gemini/config/config.json)"
       ]
     }
   }
