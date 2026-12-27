@@ -703,6 +703,46 @@ wait
         self.assertEqual(updated["pr_state"], "OPEN")
         self.assertNotIn("closed_at", updated)
 
+    def test_concurrent_callbacks_serialize_lock_and_state_updates(self) -> None:
+        lock_path = self.data_dir / "review.lock"
+        owner = watch_prs.acquire_lock(lock_path, stale_seconds=120)
+        assert owner is not None
+        pr_keys = [f"acme/ios-app#{i}" for i in range(1, 9)]
+        for key in pr_keys:
+            watch_prs.register_active_pr(lock_path, owner, key)
+
+        # Spawn separate Python processes calling mark_reviewed simultaneously.
+        procs = [
+            subprocess.Popen(
+                [
+                    sys.executable,
+                    str(WATCHER_DIR / "watch_prs.py"),
+                    "--mark-reviewed",
+                    key,
+                    "--sha",
+                    f"sha-{i}",
+                    "--status",
+                    "clean",
+                    "--lock-owner",
+                    owner,
+                    "--data-dir",
+                    str(self.data_dir),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for i, key in enumerate(pr_keys, start=1)
+        ]
+        for proc in procs:
+            _, stderr = proc.communicate(timeout=15)
+            self.assertEqual(proc.returncode, 0, stderr)
+
+        self.assertFalse(lock_path.exists(), "review.lock leaked due to lost active_prs update")
+        state = json.loads((self.data_dir / "state.json").read_text(encoding="utf-8"))
+        for key in pr_keys:
+            self.assertEqual(state[key]["status"], "clean")
+
 
 if __name__ == "__main__":
     unittest.main()

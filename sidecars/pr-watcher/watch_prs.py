@@ -23,9 +23,12 @@ import subprocess
 import sys
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+import fcntl
+import tempfile
 
 from notify import dispatch, load_setting
 
@@ -183,17 +186,23 @@ def load_state(state_path: Path) -> dict[str, dict[str, Any]]:
 
 def save_state(state_path: Path, state: dict[str, dict[str, Any]]) -> None:
     state_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = state_path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    tmp.replace(state_path)
+    fd, tmp_name = tempfile.mkstemp(prefix=f"{state_path.name}.", suffix=".tmp", dir=str(state_path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(state, indent=2, sort_keys=True) + "\n")
+        Path(tmp_name).replace(state_path)
+    except Exception:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
 
 
 def _update_pr_state(state_path: Path, pr_key: str, entry: dict[str, Any]) -> dict[str, Any]:
     """Reload state immediately before updating a single PR key to avoid clobbering concurrent writes."""
-    latest = load_state(state_path)
-    latest[pr_key] = entry
-    save_state(state_path, latest)
-    return entry
+    with _lock_guard(state_path):
+        latest = load_state(state_path)
+        latest[pr_key] = entry
+        save_state(state_path, latest)
+        return entry
 
 
 def load_meta(meta_path: Path) -> dict[str, Any]:
@@ -208,9 +217,14 @@ def load_meta(meta_path: Path) -> dict[str, Any]:
 
 def save_meta(meta_path: Path, meta: dict[str, Any]) -> None:
     meta_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = meta_path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    tmp.replace(meta_path)
+    fd, tmp_name = tempfile.mkstemp(prefix=f"{meta_path.name}.", suffix=".tmp", dir=str(meta_path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(meta, indent=2, sort_keys=True) + "\n")
+        Path(tmp_name).replace(meta_path)
+    except Exception:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
 
 
 def _read_lock_info(lock_path: Path) -> dict[str, Any]:
@@ -231,6 +245,31 @@ def _read_lock_info(lock_path: Path) -> dict[str, Any]:
     return {}
 
 
+@contextmanager
+def _lock_guard(lock_path: Path) -> Iterator[None]:
+    """Serialize read/modify/write operations on review.lock across processes."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    guard_path = lock_path.with_name(f"{lock_path.name}.guard")
+    with open(guard_path, "a+", encoding="utf-8") as guard_file:
+        fcntl.flock(guard_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(guard_file.fileno(), fcntl.LOCK_UN)
+
+
+def _write_lock_info(lock_path: Path, info: dict[str, Any]) -> None:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f"{lock_path.name}.", suffix=".tmp", dir=str(lock_path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(info) + "\n")
+        Path(tmp_name).replace(lock_path)
+    except Exception:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+
+
 def acquire_lock(
     lock_path: Path,
     stale_seconds: int = DEFAULT_STALE_LOCK_SECONDS,
@@ -238,69 +277,64 @@ def acquire_lock(
     owner: str | None = None,
 ) -> str | None:
     """Acquire an atomic owner-tagged lockfile. Returns the owner ID on success, or None."""
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    now = time.time()
-    if lock_path.exists():
-        info = _read_lock_info(lock_path)
-        lock_ttl = _safe_float(info.get("ttl"), stale_seconds)
-        effective_ttl = max(stale_seconds, lock_ttl)
-        try:
-            acquired_at = _safe_float(info.get("acquired_at"), lock_path.stat().st_mtime)
-            if (now - acquired_at) > effective_ttl:
-                lock_path.unlink(missing_ok=True)
-            else:
+    with _lock_guard(lock_path):
+        now = time.time()
+        if lock_path.exists():
+            info = _read_lock_info(lock_path)
+            lock_ttl = _safe_float(info.get("ttl"), stale_seconds)
+            effective_ttl = max(stale_seconds, lock_ttl)
+            try:
+                acquired_at = _safe_float(info.get("acquired_at"), lock_path.stat().st_mtime)
+                if (now - acquired_at) > effective_ttl:
+                    lock_path.unlink(missing_ok=True)
+                else:
+                    return None
+            except OSError:
                 return None
-        except OSError:
-            return None
 
-    owner_id = owner or f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
-    payload = {
-        "owner": owner_id,
-        "pid": os.getpid(),
-        "acquired_at": int(now),
-        "ttl": int(stale_seconds),
-        "active_prs": [],
-    }
-    try:
-        fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(json.dumps(payload) + "\n")
+        owner_id = owner or f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        payload = {
+            "owner": owner_id,
+            "pid": os.getpid(),
+            "acquired_at": int(now),
+            "ttl": int(stale_seconds),
+            "active_prs": [],
+        }
+        _write_lock_info(lock_path, payload)
         return owner_id
-    except FileExistsError:
-        return None
-
-
-def _write_lock_info(lock_path: Path, info: dict[str, Any]) -> None:
-    tmp = lock_path.with_suffix(".lock.tmp")
-    tmp.write_text(json.dumps(info) + "\n", encoding="utf-8")
-    tmp.replace(lock_path)
 
 
 def register_active_pr(lock_path: Path, owner: str, pr_key: str) -> None:
-    if not lock_path.exists() or not owner:
+    if not owner:
         return
-    info = _read_lock_info(lock_path)
-    if info.get("owner") != owner:
-        return
-    active = info.get("active_prs")
-    if not isinstance(active, list):
-        active = []
-    if pr_key not in active:
-        active.append(pr_key)
-    info["active_prs"] = active
-    info["acquired_at"] = int(time.time())
-    _write_lock_info(lock_path, info)
+    with _lock_guard(lock_path):
+        if not lock_path.exists():
+            return
+        info = _read_lock_info(lock_path)
+        if info.get("owner") != owner:
+            return
+        active = info.get("active_prs")
+        if not isinstance(active, list):
+            active = []
+        if pr_key not in active:
+            active.append(pr_key)
+        info["active_prs"] = active
+        info["acquired_at"] = int(time.time())
+        _write_lock_info(lock_path, info)
 
 
 def refresh_lock(lock_path: Path, owner: str, ttl_seconds: int) -> None:
-    if not lock_path.exists() or not owner:
+    if not owner:
         return
-    info = _read_lock_info(lock_path)
-    if info.get("owner") != owner:
-        return
-    info["acquired_at"] = int(time.time())
-    info["ttl"] = max(_safe_int(info.get("ttl"), 0), int(ttl_seconds))
-    _write_lock_info(lock_path, info)
+    with _lock_guard(lock_path):
+        if not lock_path.exists():
+            return
+        info = _read_lock_info(lock_path)
+        if info.get("owner") != owner:
+            return
+        info["acquired_at"] = int(time.time())
+        info["ttl"] = max(_safe_int(info.get("ttl"), 0), int(ttl_seconds))
+        _write_lock_info(lock_path, info)
 
 
 def release_lock(
@@ -311,23 +345,24 @@ def release_lock(
     force: bool = False,
 ) -> bool:
     """Release review.lock when forced or when the last active PR for the owner finishes."""
-    if not lock_path.exists():
-        return False
-    if not force:
-        if not owner:
+    with _lock_guard(lock_path):
+        if not lock_path.exists():
             return False
-        info = _read_lock_info(lock_path)
-        if info.get("owner") != owner:
-            return False
-        active = info.get("active_prs")
-        if pr_key and isinstance(active, list) and active:
-            remaining = [item for item in active if item != pr_key]
-            if remaining:
-                info["active_prs"] = remaining
-                _write_lock_info(lock_path, info)
+        if not force:
+            if not owner:
                 return False
-    lock_path.unlink(missing_ok=True)
-    return True
+            info = _read_lock_info(lock_path)
+            if info.get("owner") != owner:
+                return False
+            active = info.get("active_prs")
+            if pr_key and isinstance(active, list) and active:
+                remaining = [item for item in active if item != pr_key]
+                if remaining:
+                    info["active_prs"] = remaining
+                    _write_lock_info(lock_path, info)
+                    return False
+        lock_path.unlink(missing_ok=True)
+        return True
 
 
 def is_pending_expired(
