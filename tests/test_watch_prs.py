@@ -74,6 +74,8 @@ class NotifyTests(unittest.TestCase):
                         "export WATCHED_REPOS=org/app # inline comment",
                         'COMMENT_FOOTER="" # cleared explicitly',
                         'CUSTOM_TAG="value # keep hash"',
+                        "CACHE_ROOT=/tmp/build#1",
+                        "ALT_FOOTER=Review#42 # trailing comment",
                     ]
                 )
                 + "\n",
@@ -83,6 +85,8 @@ class NotifyTests(unittest.TestCase):
             self.assertEqual(parsed["WATCHED_REPOS"], "org/app")
             self.assertEqual(parsed["COMMENT_FOOTER"], "")
             self.assertEqual(parsed["CUSTOM_TAG"], "value # keep hash")
+            self.assertEqual(parsed["CACHE_ROOT"], "/tmp/build#1")
+            self.assertEqual(parsed["ALT_FOOTER"], "Review#42")
 
             with mock.patch.object(notify, "CONFIG_ENV_PATH", env_file), mock.patch.dict(
                 os.environ, {}, clear=False
@@ -801,6 +805,41 @@ wait
         state = json.loads((self.data_dir / "state.json").read_text(encoding="utf-8"))
         for key in pr_keys:
             self.assertEqual(state[key]["status"], "clean")
+
+    def test_migrate_legacy_data_dir_merges_state_meta_and_active_lock(self) -> None:
+        legacy_dir = Path(self.tmp.name) / "legacy"
+        legacy_dir.mkdir(parents=True)
+        now = int(time.time())
+        watch_prs.save_state(
+            legacy_dir / "state.json",
+            {
+                "acme/ios-app#1": {"head_sha": "old", "status": "issues", "updated_at": now - 10},
+                "acme/ios-app#2": {"head_sha": "leg2", "status": "clean", "updated_at": now},
+            },
+        )
+        watch_prs.save_meta(legacy_dir / "meta.json", {"poll_error_notified_at": now - 5})
+        watch_prs.acquire_lock(legacy_dir / "review.lock", stale_seconds=3600, owner="legacy-owner")
+
+        # Existing newer entry in target_dir must win over older legacy entry.
+        watch_prs.save_state(
+            self.data_dir / "state.json",
+            {"acme/ios-app#1": {"head_sha": "new", "status": "clean", "updated_at": now}},
+        )
+
+        watch_prs.migrate_legacy_data_dir(self.data_dir, legacy_dir=legacy_dir)
+
+        merged = json.loads((self.data_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(merged["acme/ios-app#1"]["head_sha"], "new")
+        self.assertEqual(merged["acme/ios-app#2"]["head_sha"], "leg2")
+        self.assertFalse((legacy_dir / "state.json").exists())
+        self.assertTrue(list(legacy_dir.glob("state.json.migrated.*")))
+
+        meta = json.loads((self.data_dir / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["poll_error_notified_at"], now - 5)
+
+        lock_info = json.loads((self.data_dir / "review.lock").read_text(encoding="utf-8"))
+        self.assertEqual(lock_info["owner"], "legacy-owner")
+        self.assertFalse((legacy_dir / "review.lock").exists())
 
 
 if __name__ == "__main__":

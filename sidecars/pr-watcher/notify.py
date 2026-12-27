@@ -39,7 +39,7 @@ def _strip_inline_comment(value: str) -> str:
             in_single = not in_single
         elif ch == '"' and not in_single:
             in_double = not in_double
-        elif ch == "#" and not in_single and not in_double:
+        elif ch == "#" and not in_single and not in_double and (idx == 0 or value[idx - 1].isspace()):
             return value[:idx].rstrip()
     return value.strip()
 

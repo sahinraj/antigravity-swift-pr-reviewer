@@ -77,6 +77,76 @@ def default_data_dir() -> Path:
     return Path.home() / ".local" / "state" / "swift-pr-reviewer"
 
 
+def migrate_legacy_data_dir(target_dir: Path, *, legacy_dir: Path | None = None) -> None:
+    """One-time merge of legacy App-sidecar state/meta/lock into the shared state directory."""
+    if legacy_dir is None:
+        env_dir = os.environ.get("ANTIGRAVITY_EXECUTABLE_DATA_DIR")
+        if not env_dir:
+            return
+        legacy_dir = Path(env_dir).expanduser()
+    try:
+        if not legacy_dir.is_dir() or legacy_dir.resolve() == target_dir.resolve():
+            return
+    except OSError:
+        return
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    ts = int(time.time())
+
+    # Merge state.json (keep whichever entry has the newer updated_at per PR key).
+    legacy_state_path = legacy_dir / "state.json"
+    if legacy_state_path.is_file():
+        target_state_path = target_dir / "state.json"
+        with _lock_guard(target_state_path):
+            legacy_state = load_state(legacy_state_path)
+            if legacy_state:
+                current_state = load_state(target_state_path)
+                changed = False
+                for key, entry in legacy_state.items():
+                    if not isinstance(entry, dict):
+                        continue
+                    existing = current_state.get(key)
+                    if not isinstance(existing, dict) or _safe_float(entry.get("updated_at"), 0) > _safe_float(
+                        existing.get("updated_at"), 0
+                    ):
+                        current_state[key] = entry
+                        changed = True
+                if changed:
+                    save_state(target_state_path, current_state)
+            try:
+                legacy_state_path.replace(legacy_dir / f"state.json.migrated.{ts}")
+            except OSError:
+                pass
+
+    # Merge meta.json (preserve newer poll_error_notified_at).
+    legacy_meta_path = legacy_dir / "meta.json"
+    if legacy_meta_path.is_file():
+        target_meta_path = target_dir / "meta.json"
+        with _lock_guard(target_meta_path):
+            legacy_meta = load_meta(legacy_meta_path)
+            current_meta = load_meta(target_meta_path)
+            legacy_ts = _safe_float(legacy_meta.get("poll_error_notified_at"), 0.0)
+            current_ts = _safe_float(current_meta.get("poll_error_notified_at"), 0.0)
+            if legacy_ts > current_ts:
+                current_meta["poll_error_notified_at"] = int(legacy_ts)
+                save_meta(target_meta_path, current_meta)
+            try:
+                legacy_meta_path.replace(legacy_dir / f"meta.json.migrated.{ts}")
+            except OSError:
+                pass
+
+    # Move an active legacy review.lock so a run in progress before upgrade is not overlapped.
+    legacy_lock = legacy_dir / "review.lock"
+    target_lock = target_dir / "review.lock"
+    if legacy_lock.is_file() and not target_lock.exists():
+        with _lock_guard(target_lock):
+            if not target_lock.exists():
+                info = _read_lock_info(legacy_lock)
+                if info:
+                    _write_lock_info(target_lock, info)
+                legacy_lock.unlink(missing_ok=True)
+
+
 def _parse_positive_int(raw: str, default: int) -> int:
     try:
         return max(1, int(raw))
@@ -784,6 +854,7 @@ def poll_once(cfg: Config, *, mode: str, dry_run: bool) -> int:
 
     lock_owner: str | None = None
     if not dry_run:
+        migrate_legacy_data_dir(cfg.data_dir)
         lock_owner = acquire_lock(lock_path, stale_seconds=ttl_seconds)
         if not lock_owner:
             print("[watch_prs] Another review run holds the lock; skipping this cycle.")
