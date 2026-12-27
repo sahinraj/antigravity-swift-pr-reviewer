@@ -89,8 +89,34 @@ def _load_agy_sidecar_args(path: Path) -> dict[str, str]:
     return {}
 
 
+PLACEHOLDER_REPOS = frozenset({"owner/repo-one", "owner/repo-two"})
+
+
+def is_placeholder_repos(value: str) -> bool:
+    """Return True if value contains only legacy v1.0.0 placeholder repository names."""
+    repos = [r.strip() for r in value.split(",") if r.strip()]
+    return bool(repos) and set(repos).issubset(PLACEHOLDER_REPOS)
+
+
+def load_watched_repos() -> str:
+    """Resolve WATCHED_REPOS while ignoring empty values and legacy v1.0.0 placeholders."""
+    candidates = [
+        os.environ.get("WATCHED_REPOS", ""),
+        _parse_env_file(CONFIG_ENV_PATH).get("WATCHED_REPOS", ""),
+        _load_agy_sidecar_args(AGY_CONFIG_PATH).get("WATCHED_REPOS", ""),
+    ]
+    for raw in candidates:
+        stripped = raw.strip()
+        if not stripped or is_placeholder_repos(stripped):
+            continue
+        return stripped
+    return ""
+
+
 def load_setting(key: str, default: str = "") -> str:
     """Resolve a setting: environment -> config.env -> Antigravity config.json (skipping empty values)."""
+    if key == "WATCHED_REPOS":
+        return load_watched_repos() or default
     if key in os.environ and os.environ[key] != "":
         return os.environ[key]
     env_vals = _parse_env_file(CONFIG_ENV_PATH)

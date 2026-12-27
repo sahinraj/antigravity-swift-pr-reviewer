@@ -15,6 +15,7 @@ PLUGIN_DEST="${PLUGINS_PARENT}/${PLUGIN_NAME}"
 CONFIG_DIR="${HOME}/.config/swift-pr-reviewer"
 CONFIG_ENV="${CONFIG_DIR}/config.env"
 PLIST_TEMPLATE="${REPO_ROOT}/launchd/com.sahinraj.swift-pr-reviewer.plist.template"
+PLIST_STAGE="${CONFIG_DIR}/com.sahinraj.swift-pr-reviewer.plist"
 PLIST_DEST="${HOME}/Library/LaunchAgents/com.sahinraj.swift-pr-reviewer.plist"
 
 WITH_SWIFT_MASTER=false
@@ -101,7 +102,7 @@ if [ "$DRY_RUN" = true ]; then
   echo "==> Dry run complete. Would install plugin to: $PLUGIN_DEST"
   echo "    Would create cache directories under: $CACHE_ROOT"
   [ "$WITH_SWIFT_MASTER" = true ] && echo "    Would sync skills from sahinraj/ios-swift-master-copilot"
-  [ "$HEADLESS" = true ] && echo "    Would stage launchd plist at: $PLIST_DEST (not loaded until WATCHED_REPOS is set)"
+  [ "$HEADLESS" = true ] && echo "    Would stage launchd plist at: $PLIST_STAGE (copied to $PLIST_DEST only when WATCHED_REPOS is set)"
   exit 0
 fi
 
@@ -193,7 +194,7 @@ fi
 LAUNCHD_LOADED=false
 if [ "$HEADLESS" = true ]; then
   echo "==> Staging headless macOS launchd fallback"
-  mkdir -p "$CONFIG_DIR" "$(dirname "$PLIST_DEST")" "${HOME}/Library/Logs"
+  mkdir -p "$CONFIG_DIR" "${HOME}/Library/Logs"
   if [ ! -f "$CONFIG_ENV" ]; then
     cat > "$CONFIG_ENV" <<'EOF'
 # Swift PR Auto-Reviewer configuration (headless launchd mode)
@@ -213,11 +214,61 @@ if [ "$HEADLESS" = true ]; then
 EOF
     chmod 600 "$CONFIG_ENV"
     echo "  Created $CONFIG_ENV — uncomment WATCHED_REPOS before loading launchd."
+  else
+    # Comment out legacy v1.0.0 placeholder WATCHED_REPOS so App settings aren't overridden (#18).
+    python3 - "$REPO_ROOT/sidecars/pr-watcher" "$CONFIG_ENV" <<'PY'
+import os
+import stat
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+import notify
+
+config_path = Path(sys.argv[2])
+try:
+    content = config_path.read_text(encoding="utf-8")
+except (UnicodeDecodeError, OSError):
+    raise SystemExit(0)
+
+changed = False
+new_lines = []
+for line in content.splitlines(keepends=True):
+    stripped = line.strip()
+    if stripped and not stripped.startswith("#"):
+        body = stripped[len("export "):].strip() if stripped.startswith("export ") else stripped
+        if "=" in body:
+            key, val = body.split("=", 1)
+            if key.strip() == "WATCHED_REPOS":
+                parsed = notify._strip_inline_comment(val.strip())
+                if len(parsed) >= 2 and parsed[0] == parsed[-1] and parsed[0] in ("'", '"'):
+                    parsed = parsed[1:-1]
+                if notify.is_placeholder_repos(parsed):
+                    new_lines.append("# " + line)
+                    changed = True
+                    continue
+    new_lines.append(line)
+
+if changed:
+    mode = stat.S_IMODE(config_path.stat().st_mode)
+    fd, tmp_name = tempfile.mkstemp(prefix=f"{config_path.name}.", suffix=".tmp", dir=str(config_path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.writelines(new_lines)
+        os.chmod(tmp_name, mode)
+        Path(tmp_name).replace(config_path)
+    except Exception:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+    print("  Commented out legacy v1.0.0 placeholder WATCHED_REPOS in config.env so App settings apply.")
+PY
   fi
 
-  sed "s|__HOME__|${HOME}|g" "$PLIST_TEMPLATE" > "$PLIST_DEST"
+  # Render outside ~/Library/LaunchAgents so macOS cannot auto-load an unconfigured agent at login (#19).
+  sed "s|__HOME__|${HOME}|g" "$PLIST_TEMPLATE" > "$PLIST_STAGE"
 
-  # Only load launchd if WATCHED_REPOS is actually configured (ignore empty or v1.0.0 placeholders).
+  # Only install and load launchd if WATCHED_REPOS is actually configured (ignore empty or placeholders).
   CONFIGURED_REPOS="$(
     python3 - "$REPO_ROOT/sidecars/pr-watcher" "$CONFIG_ENV" <<'PY'
 import sys
@@ -225,20 +276,26 @@ from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import notify
 
-PLACEHOLDERS = {"owner/repo-one", "owner/repo-two"}
 value = notify._parse_env_file(Path(sys.argv[2])).get("WATCHED_REPOS", "")
 repos = [r.strip() for r in value.split(",") if r.strip()]
-if repos and not set(repos).issubset(PLACEHOLDERS):
+if repos and not notify.is_placeholder_repos(value):
     print(",".join(repos))
 PY
   )"
   if [ -n "$CONFIGURED_REPOS" ]; then
+    mkdir -p "$(dirname "$PLIST_DEST")"
+    cp "$PLIST_STAGE" "$PLIST_DEST"
     launchctl unload "$PLIST_DEST" 2>/dev/null || true
     launchctl load "$PLIST_DEST"
     LAUNCHD_LOADED=true
     echo "  Loaded launchd agent: $PLIST_DEST"
   else
-    echo "  WATCHED_REPOS is not configured — skipped loading launchd agent."
+    if [ -f "$PLIST_DEST" ]; then
+      launchctl unload "$PLIST_DEST" 2>/dev/null || true
+      rm -f "$PLIST_DEST"
+      echo "  Unloaded and removed existing launchd agent: $PLIST_DEST (WATCHED_REPOS is not configured)."
+    fi
+    echo "  Staged launchd plist at $PLIST_STAGE — NOT installed in ~/Library/LaunchAgents until WATCHED_REPOS is set."
   fi
 fi
 
@@ -288,8 +345,8 @@ EOF
   if [ "$LAUNCHD_LOADED" = false ]; then
     cat <<EOF
 
-  Once WATCHED_REPOS is set in $CONFIG_ENV, load the launchd agent:
-    launchctl load "$PLIST_DEST"
+  Once WATCHED_REPOS is set in $CONFIG_ENV, install and load the launchd agent:
+    mkdir -p "$(dirname "$PLIST_DEST")" && cp "$PLIST_STAGE" "$PLIST_DEST" && launchctl load "$PLIST_DEST"
 EOF
   fi
 fi

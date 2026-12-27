@@ -110,10 +110,19 @@ class InstallerTests(unittest.TestCase):
             },
         )
 
-        # Legacy v1.0.0 placeholder config.env must NOT trigger launchctl load on upgrade
+        # Legacy v1.0.0 placeholder config.env must NOT trigger launchctl load or override App repos (#18, #19).
         config_env = self.home / ".config" / "swift-pr-reviewer" / "config.env"
         self.assertTrue(config_env.is_file())
+        plist_dest = self.home / "Library" / "LaunchAgents" / "com.sahinraj.swift-pr-reviewer.plist"
+        plist_stage = self.home / ".config" / "swift-pr-reviewer" / "com.sahinraj.swift-pr-reviewer.plist"
+        self.assertFalse(plist_dest.exists())
+        self.assertTrue(plist_stage.is_file())
+
+        # Pre-create a stale LaunchAgents plist to confirm reinstall removes and unloads it when unconfigured.
+        plist_dest.parent.mkdir(parents=True, exist_ok=True)
+        plist_dest.write_text("<plist/>", encoding="utf-8")
         config_env.write_text('WATCHED_REPOS="owner/repo-one,owner/repo-two"\n', encoding="utf-8")
+        config_env.chmod(0o600)
         self.fake_log.write_text("", encoding="utf-8")
         proc2 = subprocess.run(
             ["bash", str(REPO_ROOT / "install.sh"), "--headless"],
@@ -123,9 +132,50 @@ class InstallerTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc2.returncode, 0, proc2.stderr)
-        self.assertNotIn("launchctl load", self.fake_log.read_text(encoding="utf-8"))
+        log2 = self.fake_log.read_text(encoding="utf-8")
+        self.assertNotIn("launchctl load", log2)
+        self.assertIn("launchctl unload", log2)
+        self.assertFalse(plist_dest.exists())
+        self.assertTrue(plist_stage.is_file())
+        self.assertIn(f'cp "{plist_stage}" "{plist_dest}"', proc2.stdout)
 
-        # uninstall --purge-cache removes config.env too
+        # Placeholder line must be commented out while preserving 0600 permissions.
+        upgraded_env = config_env.read_text(encoding="utf-8")
+        self.assertIn('# WATCHED_REPOS="owner/repo-one,owner/repo-two"', upgraded_env)
+        self.assertEqual(stat.S_IMODE(config_env.stat().st_mode), 0o600)
+
+        # Loaded repos after upgrade must be the App's real/ios-app, not placeholders.
+        check_after = subprocess.run(
+            [
+                "python3",
+                "-c",
+                "import json, sys; sys.path.insert(0, sys.argv[1]); import watch_prs; "
+                "print(json.dumps(watch_prs.load_config().watched_repos))",
+                str(plugin_dest / "sidecars" / "pr-watcher"),
+            ],
+            env=self._env(),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(json.loads(check_after.stdout), ["real/ios-app"])
+
+        # Real WATCHED_REPOS must be left untouched and install + load LaunchAgents plist.
+        config_env.write_text('WATCHED_REPOS="org/real-app"\n', encoding="utf-8")
+        self.fake_log.write_text("", encoding="utf-8")
+        proc3 = subprocess.run(
+            ["bash", str(REPO_ROOT / "install.sh"), "--headless"],
+            env=self._env(),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc3.returncode, 0, proc3.stderr)
+        self.assertEqual(config_env.read_text(encoding="utf-8"), 'WATCHED_REPOS="org/real-app"\n')
+        self.assertTrue(plist_dest.is_file())
+        self.assertIn("launchctl load", self.fake_log.read_text(encoding="utf-8"))
+
+        # uninstall --purge-cache removes config.env, staged plist, LaunchAgents plist, and plugin.
         subprocess.run(
             ["bash", str(plugin_dest / "scripts" / "uninstall.sh"), "--purge-cache"],
             env=self._env(),
@@ -134,6 +184,8 @@ class InstallerTests(unittest.TestCase):
             check=True,
         )
         self.assertFalse(config_env.exists())
+        self.assertFalse(plist_stage.exists())
+        self.assertFalse(plist_dest.exists())
         self.assertFalse(plugin_dest.exists())
 
     def test_validation_failure_aborts_and_preserves_existing_plugin(self) -> None:
