@@ -1006,10 +1006,12 @@ wait
         self.assertEqual(rc, 124)
         self.assertTrue(child_pid_file.is_file())
         child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
-        try:
-            os.kill(child_pid, 0)
-        except ProcessLookupError:
-            return
+        for _ in range(20):
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.05)
         os.kill(child_pid, 9)
         self.fail(f"Child process {child_pid} ignoring SIGTERM survived timeout!")
 

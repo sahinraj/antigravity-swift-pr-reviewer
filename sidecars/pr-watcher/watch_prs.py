@@ -710,6 +710,9 @@ def _terminate_process_group(proc: subprocess.Popen[Any], grace_seconds: float =
             proc.wait(timeout=5.0)
         except subprocess.TimeoutExpired:
             pass
+    kill_deadline = time.monotonic() + 5.0
+    while _process_group_alive(proc.pid) and time.monotonic() < kill_deadline:
+        time.sleep(0.05)
 
 
 def invoke_headless_agent(
