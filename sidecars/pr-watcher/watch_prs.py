@@ -18,6 +18,7 @@ import argparse
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -317,11 +318,33 @@ def invoke_sidecar_agent(prompt: str) -> int:
     return subprocess.run([agentapi, "new-conversation", prompt], check=False).returncode
 
 
+def _terminate_process_group(proc: subprocess.Popen[Any], grace_seconds: float = 5.0) -> None:
+    """Terminate an entire process group and reap the leader process."""
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    try:
+        proc.wait(timeout=grace_seconds)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    try:
+        proc.wait(timeout=5.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def invoke_headless_agent(
     prompt: str,
     *,
     github_host: str = "github.com",
     timeout_minutes: int = DEFAULT_REVIEW_TIMEOUT_MINUTES,
+    hard_timeout_seconds: int | None = None,
 ) -> int:
     agy = shutil.which("agy")
     if not agy:
@@ -333,15 +356,22 @@ def invoke_headless_agent(
         env["GH_HOST"] = github_host
 
     print_timeout = f"{max(1, int(timeout_minutes))}m"
-    hard_timeout = max(1, int(timeout_minutes)) * 60 + HEADLESS_SUBPROCESS_GRACE_SECONDS
+    hard_timeout = (
+        hard_timeout_seconds
+        if hard_timeout_seconds is not None
+        else max(1, int(timeout_minutes)) * 60 + HEADLESS_SUBPROCESS_GRACE_SECONDS
+    )
     cmd = [agy, "-p", prompt, "--print-timeout", print_timeout]
+    proc = subprocess.Popen(cmd, env=env, start_new_session=True)
     try:
-        return subprocess.run(cmd, env=env, check=False, timeout=hard_timeout).returncode
+        return proc.wait(timeout=hard_timeout)
     except subprocess.TimeoutExpired:
         print(
-            f"[watch_prs] agy -p timed out after {hard_timeout}s (--print-timeout {print_timeout}).",
+            f"[watch_prs] agy -p timed out after {hard_timeout}s (--print-timeout {print_timeout}); "
+            "terminating process group.",
             file=sys.stderr,
         )
+        _terminate_process_group(proc)
         return 124
 
 

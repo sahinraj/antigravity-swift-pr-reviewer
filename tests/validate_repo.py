@@ -61,6 +61,10 @@ def main() -> int:
     assert_true(skill_text.startswith("---\n"), "SKILL.md missing YAML frontmatter")
     assert_true("name: swift-pr-review" in skill_text, "SKILL.md name mismatch")
     assert_true("git -C " not in skill_text, "SKILL.md should use pr-worktree.sh instead of raw git -C")
+    assert_true(
+        "$PLUGIN_DIR/scripts/pr-worktree.sh" not in skill_text,
+        "SKILL.md must invoke literal WORKTREE_SCRIPT path without $PLUGIN_DIR",
+    )
     assert_true("--hostname" in skill_text, "SKILL.md must pass --hostname for GHES gh api calls")
     assert_true("${GITHUB_HOST}/${REPO}" in skill_text, "SKILL.md must pass HOST/OWNER/REPO to gh pr commands")
     assert_true("--data-dir" in skill_text, "SKILL.md must pass --data-dir to --mark-reviewed")

@@ -178,37 +178,46 @@ if [ "$HEADLESS" = true ]; then
   if [ ! -f "$CONFIG_ENV" ]; then
     cat > "$CONFIG_ENV" <<'EOF'
 # Swift PR Auto-Reviewer configuration (headless launchd mode)
-# Leave WATCHED_REPOS empty to let Antigravity App settings take effect.
-# Example: WATCHED_REPOS="org/ios-app,org/core-kit"
-WATCHED_REPOS=""
-GITHUB_HOST="github.com"
-GITHUB_USERNAME=""
-REVIEW_MODE="draft"
-NOTIFY_CHANNEL="macos"
-WEBHOOK_URL=""
-XCODE_SCHEME=""
-REVIEW_TIMEOUT_MINUTES="45"
-INCLUDE_DRAFTS="false"
-MAX_PRS_PER_RUN="1"
+# Uncomment keys only when overriding Antigravity App settings.
+# Leaving keys commented lets ~/.gemini/config/config.json take effect.
+#
+# WATCHED_REPOS="org/ios-app,org/core-kit"
+# GITHUB_HOST="github.com"
+# GITHUB_USERNAME=""
+# REVIEW_MODE="draft"
+# NOTIFY_CHANNEL="macos"
+# WEBHOOK_URL=""
+# XCODE_SCHEME=""
+# REVIEW_TIMEOUT_MINUTES="45"
+# INCLUDE_DRAFTS="false"
+# MAX_PRS_PER_RUN="1"
 EOF
     chmod 600 "$CONFIG_ENV"
-    echo "  Created $CONFIG_ENV — set WATCHED_REPOS before loading launchd."
+    echo "  Created $CONFIG_ENV — uncomment WATCHED_REPOS before loading launchd."
   fi
 
   sed "s|__HOME__|${HOME}|g" "$PLIST_TEMPLATE" > "$PLIST_DEST"
 
-  # Only load launchd if WATCHED_REPOS is actually configured (non-empty).
+  # Only load launchd if WATCHED_REPOS is actually configured (ignore empty or v1.0.0 placeholders).
   CONFIGURED_REPOS="$(
     python3 - "$CONFIG_ENV" <<'PY'
 import sys
 from pathlib import Path
 
+PLACEHOLDERS = {"owner/repo-one", "owner/repo-two"}
 path = Path(sys.argv[1])
 if path.is_file():
     for raw in path.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
         if line.startswith("WATCHED_REPOS="):
-            print(line.split("=", 1)[1].strip().strip('"').strip("'"))
+            value = line.split("=", 1)[1].strip().strip('"').strip("'")
+            repos = [r.strip() for r in value.split(",") if r.strip()]
+            if repos and not set(repos).issubset(PLACEHOLDERS):
+                print(",".join(repos))
             break
 PY
   )"
@@ -218,7 +227,7 @@ PY
     LAUNCHD_LOADED=true
     echo "  Loaded launchd agent: $PLIST_DEST"
   else
-    echo "  WATCHED_REPOS is empty — skipped loading launchd agent."
+    echo "  WATCHED_REPOS is not configured — skipped loading launchd agent."
   fi
 fi
 

@@ -155,31 +155,69 @@ class WatchPrsTests(unittest.TestCase):
             self.assertIn("github.enterprise.local/acme/ios-app", cmd)
 
     def test_invoke_headless_agent_passes_ghes_env_and_timeout(self) -> None:
-        fake_proc = mock.Mock(returncode=0)
+        fake_proc = mock.Mock()
+        fake_proc.wait.return_value = 0
         with mock.patch.object(watch_prs.shutil, "which", return_value="/usr/bin/agy"), mock.patch.object(
-            watch_prs.subprocess, "run", return_value=fake_proc
-        ) as mocked_run:
+            watch_prs.subprocess, "Popen", return_value=fake_proc
+        ) as mocked_popen:
             rc = watch_prs.invoke_headless_agent(
                 "review prompt",
                 github_host="github.enterprise.local",
                 timeout_minutes=30,
             )
             self.assertEqual(rc, 0)
-            cmd = mocked_run.call_args.args[0]
-            kwargs = mocked_run.call_args.kwargs
+            cmd = mocked_popen.call_args.args[0]
+            kwargs = mocked_popen.call_args.kwargs
             self.assertIn("--print-timeout", cmd)
             self.assertIn("30m", cmd)
-            self.assertEqual(kwargs["timeout"], 30 * 60 + watch_prs.HEADLESS_SUBPROCESS_GRACE_SECONDS)
+            self.assertTrue(kwargs["start_new_session"])
             self.assertEqual(kwargs["env"]["GH_HOST"], "github.enterprise.local")
+            fake_proc.wait.assert_called_once_with(
+                timeout=30 * 60 + watch_prs.HEADLESS_SUBPROCESS_GRACE_SECONDS
+            )
 
     def test_invoke_headless_agent_timeout_returns_124(self) -> None:
+        fake_proc = mock.Mock(pid=99999)
+        fake_proc.wait.side_effect = subprocess.TimeoutExpired(cmd=["agy"], timeout=1920)
         with mock.patch.object(watch_prs.shutil, "which", return_value="/usr/bin/agy"), mock.patch.object(
-            watch_prs.subprocess,
-            "run",
-            side_effect=subprocess.TimeoutExpired(cmd=["agy"], timeout=1920),
-        ):
+            watch_prs.subprocess, "Popen", return_value=fake_proc
+        ), mock.patch.object(watch_prs, "_terminate_process_group") as mocked_killpg:
             rc = watch_prs.invoke_headless_agent("review prompt", timeout_minutes=30)
             self.assertEqual(rc, 124)
+            mocked_killpg.assert_called_once_with(fake_proc)
+
+    def test_invoke_headless_agent_timeout_kills_child_process_group(self) -> None:
+        child_pid_file = Path(self.tmp.name) / "child.pid"
+        fake_agy = Path(self.tmp.name) / "fake_agy.sh"
+        fake_agy.write_text(
+            f"""#!/usr/bin/env bash
+sleep 60 &
+echo $! > "{child_pid_file}"
+wait
+""",
+            encoding="utf-8",
+        )
+        fake_agy.chmod(0o755)
+
+        with mock.patch.object(watch_prs.shutil, "which", return_value=str(fake_agy)):
+            rc = watch_prs.invoke_headless_agent(
+                "review prompt",
+                timeout_minutes=1,
+                hard_timeout_seconds=1,
+            )
+        self.assertEqual(rc, 124)
+        self.assertTrue(child_pid_file.is_file())
+        child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+        # Give the kernel a moment to clean up the terminated child.
+        for _ in range(20):
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            os.kill(child_pid, 9)
+            self.fail(f"Descendant child process {child_pid} survived timeout!")
 
     def test_poll_once_sidecar_dispatches_and_keeps_lock(self) -> None:
         sample_prs = [

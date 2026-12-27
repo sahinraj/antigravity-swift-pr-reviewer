@@ -50,7 +50,12 @@ class InstallerTests(unittest.TestCase):
                 {
                     "sidecars": {
                         "swift-pr-reviewer/pr-watcher": {
-                            "argumentValues": {"WATCHED_REPOS": "real/ios-app"}
+                            "argumentValues": {
+                                "WATCHED_REPOS": "real/ios-app",
+                                "GITHUB_HOST": "ghe.example.com",
+                                "REVIEW_MODE": "dry-run",
+                                "NOTIFY_CHANNEL": "slack",
+                            }
                         }
                     }
                 }
@@ -76,16 +81,17 @@ class InstallerTests(unittest.TestCase):
         grants = sidecar["agent_permissions"]["access_grants"]
         self.assertTrue(any(f"{plugin_dest}/scripts/pr-worktree.sh" in g for g in grants))
 
-        # launchd must NOT be loaded while WATCHED_REPOS is empty
+        # launchd must NOT be loaded while WATCHED_REPOS is unconfigured
         self.assertNotIn("launchctl load", self.fake_log.read_text(encoding="utf-8"))
 
-        # App WATCHED_REPOS must still win over empty config.env
+        # ALL App settings must still win over commented config.env
         check = subprocess.run(
             [
                 "python3",
                 "-c",
-                "import sys; sys.path.insert(0, sys.argv[1]); import watch_prs; "
-                "print(','.join(watch_prs.load_config().watched_repos))",
+                "import json, sys; sys.path.insert(0, sys.argv[1]); import watch_prs; "
+                "c = watch_prs.load_config(); "
+                "print(json.dumps({'repos': c.watched_repos, 'host': c.github_host, 'mode': c.review_mode, 'notify': c.notify_channel}))",
                 str(plugin_dest / "sidecars" / "pr-watcher"),
             ],
             env=self._env(),
@@ -93,11 +99,33 @@ class InstallerTests(unittest.TestCase):
             text=True,
             check=True,
         )
-        self.assertEqual(check.stdout.strip(), "real/ios-app")
+        effective = json.loads(check.stdout)
+        self.assertEqual(
+            effective,
+            {
+                "repos": ["real/ios-app"],
+                "host": "ghe.example.com",
+                "mode": "dry-run",
+                "notify": "slack",
+            },
+        )
 
-        # uninstall --purge-cache removes config.env too
+        # Legacy v1.0.0 placeholder config.env must NOT trigger launchctl load on upgrade
         config_env = self.home / ".config" / "swift-pr-reviewer" / "config.env"
         self.assertTrue(config_env.is_file())
+        config_env.write_text('WATCHED_REPOS="owner/repo-one,owner/repo-two"\n', encoding="utf-8")
+        self.fake_log.write_text("", encoding="utf-8")
+        proc2 = subprocess.run(
+            ["bash", str(REPO_ROOT / "install.sh"), "--headless"],
+            env=self._env(),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+        self.assertNotIn("launchctl load", self.fake_log.read_text(encoding="utf-8"))
+
+        # uninstall --purge-cache removes config.env too
         subprocess.run(
             ["bash", str(plugin_dest / "scripts" / "uninstall.sh"), "--purge-cache"],
             env=self._env(),
