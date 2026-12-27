@@ -750,9 +750,10 @@ def poll_once(cfg: Config, *, mode: str, dry_run: bool) -> int:
                 pr_state = str(pr.get("state") or "OPEN").upper()
                 pr_key = f"{repo}#{num}"
                 if pr_state in ("CLOSED", "MERGED"):
-                    prev = load_state(state_path).get(pr_key, {})
-                    if isinstance(prev, dict):
-                        _update_pr_state(state_path, pr_key, {**prev, "pr_state": pr_state})
+                    if not dry_run:
+                        prev = load_state(state_path).get(pr_key, {})
+                        if isinstance(prev, dict):
+                            _update_pr_state(state_path, pr_key, {**prev, "pr_state": pr_state})
                     continue
                 if not cfg.include_drafts and pr.get("isDraft"):
                     continue

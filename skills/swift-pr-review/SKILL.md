@@ -77,10 +77,10 @@ Read `references/comment-style-guide.md`.
 
 ## Step 6: Publish According to `REVIEW_MODE`
 - **`dry-run`**: Save the full Markdown review to `$CACHE_ROOT/reviews/${REPO_SLUG}-pr-${PR_NUMBER}.md`. Do **not** call GitHub write APIs.
-- **`draft`**: First list existing reviews via `gh api --hostname "$GITHUB_HOST" "repos/${REPO}/pulls/${PR_NUMBER}/reviews"`.
-  - If you already have a `PENDING` review on this PR **and** its body contains the configured `COMMENT_FOOTER` (confirming it was written by this automation), replace/update it via `DELETE .../pulls/${PR_NUMBER}/reviews/<REVIEW_ID>` followed by creating the new pending review (or `PUT` to update the body).
-  - If a `PENDING` review exists **without** the automation footer, **do not discard your manual edits** — save the new review locally to `$CACHE_ROOT/reviews/${REPO_SLUG}-pr-${PR_NUMBER}.md` and notify the user to reconcile manually.
-  - Otherwise, create a new pending review via `gh api --hostname "$GITHUB_HOST" "repos/${REPO}/pulls/${PR_NUMBER}/reviews"` (omitting `event` keeps it pending). Save a local backup copy too.
+- **`draft`**: First list existing reviews via `gh api --hostname "$GITHUB_HOST" "repos/${REPO}/pulls/${PR_NUMBER}/reviews"` and inline review comments via `gh api --hostname "$GITHUB_HOST" "repos/${REPO}/pulls/${PR_NUMBER}/reviews/<REVIEW_ID>/comments"` for any `PENDING` review authored by you.
+  - Only delete and replace a `PENDING` review when you have a saved baseline copy at `<CACHE_ROOT>/reviews/<REPO_SLUG>-pr-<PR_NUMBER>.last-draft.json` **and** both the remote review `body` and inline `comments` match that saved baseline verbatim (proving no manual edits or comments were added).
+  - If no baseline exists, or if the pending review body or inline comments differ at all from the saved baseline, **leave the existing pending review untouched** — save the new review locally to `<CACHE_ROOT>/reviews/<REPO_SLUG>-pr-<PR_NUMBER>.md` and notify the user to reconcile manually.
+  - When creating a new pending review (omitting `event` keeps it pending), save its exact `body` and `comments` snapshot to `<CACHE_ROOT>/reviews/<REPO_SLUG>-pr-<PR_NUMBER>.last-draft.json` (plus a readable `.md` backup).
 - **`comment`**: Submit a single consolidated `COMMENT` review via `gh api --hostname "$GITHUB_HOST" "repos/${REPO}/pulls/${PR_NUMBER}/reviews"` with `event: "COMMENT"` (plus optional inline `comments[]`). **Never** send `event: "APPROVE"` or run `gh pr review --approve`.
 
 Include `cc @<GITHUB_USERNAME>` only if configured and team-appropriate, plus a concise transparent footer (`COMMENT_FOOTER`).

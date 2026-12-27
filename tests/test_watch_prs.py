@@ -393,6 +393,12 @@ wait
             "invoke_sidecar_agent",
             side_effect=lambda p: launched.append(p) or 0,
         ):
+            rc_dry = watch_prs.poll_once(self.cfg, mode="sidecar", dry_run=True)
+            self.assertEqual(rc_dry, 0)
+            state_after_dry = json.loads((self.data_dir / "state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state_after_dry["acme/ios-app#11"]["pr_state"], "OPEN")
+            self.assertEqual(len(launched), 0)
+
             rc = watch_prs.poll_once(self.cfg, mode="sidecar", dry_run=False)
             self.assertEqual(rc, 0)
 
