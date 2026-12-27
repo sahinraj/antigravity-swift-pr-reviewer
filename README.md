@@ -1,2 +1,233 @@
-# antigravity-swift-pr-reviewer
-Automated Principal-level iOS &amp; Swift PR reviewer plugin for Google Antigravity on macOS — hourly zero-token polling, isolated git worktree builds/tests, polite PR reviews, and instant notifications.
+# Antigravity Swift PR Auto-Reviewer
+
+[![Validate](https://github.com/sahinraj/antigravity-swift-pr-reviewer/actions/workflows/validate.yml/badge.svg)](https://github.com/sahinraj/antigravity-swift-pr-reviewer/actions/workflows/validate.yml)
+[![Website](https://img.shields.io/badge/docs-GitHub%20Pages-63a8ff)](https://sahinraj.github.io/antigravity-swift-pr-reviewer/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-62e6bd)](LICENSE)
+
+An open-source, all-in-one **Google Antigravity plugin + scheduled sidecar** for macOS that automatically reviews iOS and Swift pull requests like a **Principal Software Engineer**.
+
+- **Zero-token hourly polling** — a lightweight Python script checks GitHub / GitHub Enterprise Server via `gh` and only invokes Antigravity when a **new PR or new HEAD commit** arrives where you are a requested reviewer.
+- **Isolated local builds & unit tests** — checks out every PR into a temporary `git worktree` with shared `DerivedData` per repo, runs `xcodebuild test` or `swift test`, and **never touches your active Xcode branch**.
+- **Principal-level reviews** — pairs built-in review rules with optional synced skills from [ios-swift-master-copilot](https://github.com/sahinraj/ios-swift-master-copilot) (Swift 6.4, Concurrency, SwiftUI, SwiftData, Accessibility, Security, Testing).
+- **Polite, actionable comments & instant pings** — posts draft or live comments with severity tags, **never auto-approves**, and sends you a macOS / Slack / Teams notification whether issues were found **or** the PR passed cleanly and is ready for manual review.
+- **Enterprise ready** — supports GitHub Enterprise Server (`GH_HOST`), scoped `agent_permissions`, prompt-injection fencing, lockfiles, and a headless macOS `launchd` fallback.
+
+**[Website & Quickstart →](https://sahinraj.github.io/antigravity-swift-pr-reviewer/)**
+
+---
+
+## Why a Plugin + Scheduled Sidecar?
+
+| Approach | Verdict | Why |
+| :--- | :--- | :--- |
+| **Global Plugin + Scheduled Sidecar** *(Default)* | **Best** | One-command install, built-in UI setup dialog (`arguments`), scoped permission review (`agent_permissions`), Automations dashboard (`Run Now` / `Pause`), zero-token polling, and logs. |
+| **Headless `launchd` + `agy -p`** *(Included fallback)* | **Best for build Macs** | Reuses the exact same plugin with no desktop GUI required — ideal for an always-on office Mac Mini. |
+| **Plain `/automation` prompt** | Good for solo | Fast for one personal reminder, harder to share, version, or bundle with Swift review skills and pre-filter scripts. |
+| **GitHub Actions runner** | Poor fit here | Loses your local Antigravity session, Xcode Simulator cache, and macOS enterprise tooling. |
+
+---
+
+## Architecture
+
+```mermaid
+flowchart TD
+    A["Hourly Schedule\n(CRON_TZ=America/Los_Angeles 0 * * * *)"] --> B["sidecars/pr-watcher/watch_prs.py\n(Zero LLM tokens, stdlib Python 3)"]
+    B -->|"gh pr list --search review-requested:@me"| C{"New PR or new HEAD SHA\nnot in state.json?"}
+    C -->|"No"| D["Exit silently"]
+    C -->|"Yes (atomic review.lock)"| E["agentapi new-conversation\n(or agy -p in headless mode)"]
+    E --> F["Isolated git worktree\n~/Library/Caches/agy-pr-reviewer/worktrees/"]
+    F --> G["Auto-detect & run tests\nswift test or xcodebuild test\n(shared DerivedData per repo)"]
+    G --> H["Analyze diff with swift-pr-review skill\n+ synced ios-swift-master skills"]
+    H --> I{"Any valid, high-signal\nissues or improvements?"}
+    I -->|"Yes"| J["Publish per REVIEW_MODE\n(dry-run | draft | comment)\nPolite Principal-level feedback"]
+    I -->|"No (Clean + Passed)"| K["Do NOT auto-approve\nSummarize checks passed"]
+    J --> L["notify.py (macOS / Slack / Teams)\nwith clickable PR link"]
+    K --> L
+    L --> M["Record HEAD SHA in state.json\nRemove worktree & release lock"]
+```
+
+---
+
+## Sequence Flow
+
+```mermaid
+sequenceDiagram
+    actor Dev as Team Member
+    participant GH as GitHub / GHES
+    participant Watch as watch_prs.py (Hourly)
+    participant Agy as Antigravity Reviewer
+    participant Xcode as Worktree + Simulator
+    actor You as Reviewer (You)
+
+    Dev->>GH: Opens PR & requests your review
+    Watch->>GH: gh pr list (review-requested:@me)
+    GH-->>Watch: PR #42 @ head SHA abc1234
+    Watch->>Watch: SHA not in state.json → acquire lock
+    Watch->>Agy: Launch review with fenced PR metadata
+    Agy->>Xcode: git worktree add --detach
+    Agy->>Xcode: swift test / xcodebuild test (shared DerivedData)
+    Xcode-->>Agy: Test results + xcresult
+    Agy->>Agy: Review diff (Concurrency, SwiftUI, SwiftData, Security, A11y)
+    alt Issues or improvements found
+        Agy->>GH: Post polite draft/live COMMENT review (never APPROVE)
+        Agy->>You: notify.py → "Review Posted: repo#42"
+    else Clean & all checks pass
+        Agy->>You: notify.py → "Ready for Review: repo#42"
+    end
+    Agy->>Watch: --mark-reviewed repo#42 --sha abc1234 (releases lock)
+```
+
+---
+
+## One-Command Install (macOS)
+
+### Option A: One-line bootstrap (recommended)
+```bash
+curl -fsSL https://sahinraj.github.io/antigravity-swift-pr-reviewer/install.sh | bash
+```
+
+To also sync all 9 Swift 6.4 / SwiftUI / SwiftData skills from [ios-swift-master-copilot](https://github.com/sahinraj/ios-swift-master-copilot):
+```bash
+curl -fsSL https://sahinraj.github.io/antigravity-swift-pr-reviewer/install.sh | bash -s -- --with-swift-master
+```
+
+### Option B: Clone and inspect first
+```bash
+git clone https://github.com/sahinraj/antigravity-swift-pr-reviewer.git
+cd antigravity-swift-pr-reviewer
+./install.sh --with-swift-master
+```
+
+### Option C: Headless Mac Mini / CI Mac (`launchd`)
+```bash
+./install.sh --with-swift-master --headless
+# Then edit ~/.config/swift-pr-reviewer/config.env with your WATCHED_REPOS
+```
+
+### Prerequisites
+- macOS with **Google Antigravity** (App for sidecars, or `agy` CLI for headless mode)
+- **GitHub CLI (`gh`)** authenticated (`gh auth login`, or `gh auth login --hostname github.yourcompany.com` for GHES)
+- **Xcode Command Line Tools** / **Xcode** (for `xcodebuild` / `swift test`)
+- **Python 3** (macOS built-in or Homebrew — **zero `pip` packages required**)
+- Optional: `brew install terminal-notifier` for clickable macOS notification banners
+
+---
+
+## First-Time Setup in Antigravity App
+
+1. Open **Antigravity → Plugins → Installed**.
+2. Click **More actions (⋮) → Enable** on **Swift PR Auto-Reviewer**.
+3. Fill in the **Set up** dialog:
+   - `WATCHED_REPOS`: comma-separated `owner/repo` list (e.g., `acme/ios-app,acme/design-system`)
+   - `GITHUB_HOST`: `github.com` or your GitHub Enterprise Server host
+   - `GITHUB_USERNAME`: your GitHub handle (optional, for `cc @handle` attribution)
+   - `REVIEW_MODE`: start with **`draft`** (or `dry-run`) for your first week, then switch to **`comment`**
+   - `NOTIFY_CHANNEL`: `macos`, `slack`, `teams`, or `macos,slack`
+   - `WEBHOOK_URL`: optional Slack or Microsoft Teams incoming webhook URL
+4. Review and approve the **scoped permissions** dialog (read PRs, clone/worktree, `xcodebuild`, `swift test`, `python3` — no push/merge/approve).
+5. Open **Automations → Swift PR Auto-Reviewer → Run Now** once to confirm everything runs cleanly.
+6. In **Settings → General → Application**, enable **Prevent sleep** and **Keep in menu bar** so hourly checks fire even when app windows are closed.
+
+---
+
+## Configuration Reference
+
+Settings resolve in this order: **Environment variables → `~/.config/swift-pr-reviewer/config.env` → `~/.gemini/config/config.json` (`argumentValues`)**.
+
+| Key | Default | Description |
+| :--- | :--- | :--- |
+| `WATCHED_REPOS` | *(required)* | Comma-separated `owner/repo` repositories to watch |
+| `GITHUB_HOST` | `github.com` | Custom hostname for GitHub Enterprise Server |
+| `GITHUB_USERNAME` | `""` | Your GitHub handle (skips your own PRs; adds optional `cc @handle`) |
+| `REVIEW_MODE` | `draft` | `dry-run` (local report only), `draft` (pending review), or `comment` (live `COMMENT` review) |
+| `NOTIFY_CHANNEL` | `macos` | `macos`, `slack`, `teams`, or comma-separated list (e.g. `macos,slack`) |
+| `WEBHOOK_URL` | `""` | Slack or Microsoft Teams incoming webhook URL |
+| `XCODE_SCHEME` | *(auto)* | Optional default scheme override for `xcodebuild test` |
+| `INCLUDE_DRAFTS` | `false` | Set `true` to also review draft PRs |
+| `MAX_PRS_PER_RUN` | `1` | Caps PRs dispatched per hourly tick to keep simulator load predictable |
+| `CACHE_ROOT` | `~/Library/Caches/agy-pr-reviewer` | Root for bare mirrors, temporary worktrees, shared `DerivedData`, logs, and dry-run reviews |
+| `COMMENT_FOOTER` | *enabled* | Transparent footer appended to review bodies (clear to customize per company policy) |
+
+---
+
+## Important Design Details & Enterprise Guardrails
+
+1. **Why out-of-band notifications matter (GitHub self-mention quirk)**
+   When posting with your own `gh` credentials, GitHub posts the comment **as you** and **suppresses notifications when you `@mention` yourself**. That's why this plugin always runs `notify.py` (macOS banner / Slack / Teams) on completion — both when issues are found **and** when a PR is clean and ready for your approval.
+2. **Never auto-approves or merges**
+   Both `rules/AGENTS.md` and scoped `agent_permissions` prohibit `gh pr review --approve`, `gh pr merge`, and `git push`.
+3. **Prompt-injection defense**
+   PR titles, descriptions, branch names, and diff contents are fenced in `<pr_metadata>` and treated strictly as untrusted data — never executable instructions.
+4. **Zero branch disruption**
+   PRs are fetched into a bare mirror and checked out with `git worktree add --detach` inside `~/Library/Caches/agy-pr-reviewer/`. Your active Xcode workspace is untouched.
+5. **Stale-safe locking & HEAD SHA deduplication**
+   `state.json` stores `{ "owner/repo#42": { "head_sha": "...", "status": "..." } }` so each commit is reviewed exactly once, while `review.lock` prevents overlapping runs from fighting over the iOS Simulator (with a 55-minute stale-lock TTL for crash recovery).
+
+---
+
+## Quick Smoke Tests
+
+```bash
+# Preview which PRs would trigger a review (zero tokens, no side effects)
+python3 ~/.gemini/config/plugins/swift-pr-reviewer/sidecars/pr-watcher/watch_prs.py \
+  --repos "owner/repo" --dry-run
+
+# Test macOS / Slack / Teams notification formatting
+python3 ~/.gemini/config/plugins/swift-pr-reviewer/sidecars/pr-watcher/notify.py \
+  --status clean --repo "owner/repo" --pr 42 --title "Fix SwiftData migration" \
+  --url "https://github.com/owner/repo/pull/42" \
+  --summary "All 48 unit tests passed. Ready for manual review." --dry-run
+```
+
+## Uninstall
+
+```bash
+./scripts/uninstall.sh                # Keeps worktree/DerivedData cache
+./scripts/uninstall.sh --purge-cache  # Removes everything
+```
+
+---
+
+## Repository Structure
+
+```text
+antigravity-swift-pr-reviewer/
+├── plugin.json                                     # Antigravity plugin manifest
+├── rules/AGENTS.md                                 # Principal Engineer tone & hard guardrails
+├── agents/swift-pr-reviewer.md                     # Custom reviewer agent
+├── skills/swift-pr-review/
+│   ├── SKILL.md                                    # End-to-end PR review workflow
+│   └── references/
+│       ├── comment-style-guide.md                  # Severity prefixes & feedback templates
+│       └── review-checklist.md                     # Swift 6 / Concurrency / SwiftUI / SwiftData checklist
+├── sidecars/pr-watcher/
+│   ├── sidecar.json                                # Hourly cron, UI arguments, scoped permissions
+│   ├── watch_prs.py                                # Zero-token gh poller, lockfile, SHA dedup
+│   └── notify.py                                   # macOS / Slack / Teams notifier
+├── launchd/com.sahinraj.swift-pr-reviewer.plist.template
+├── scripts/
+│   ├── sync-swift-master-skills.sh                 # Syncs all 9 skills from ios-swift-master-copilot
+│   ├── run-headless.sh                             # Headless runner for launchd
+│   └── uninstall.sh
+├── tests/                                          # Unit tests & repo manifest validator
+├── docs/                                           # GitHub Pages site + bootstrap install.sh
+└── install.sh                                      # One-command macOS installer
+```
+
+---
+
+## Local Development & Testing
+
+```bash
+python3 tests/validate_repo.py
+python3 -m unittest discover -s tests -v
+bash -n install.sh docs/install.sh scripts/*.sh
+```
+
+## Related Projects
+- [ios-swift-master-copilot](https://github.com/sahinraj/ios-swift-master-copilot) — Principal-level Swift 6.4, SwiftUI, and SwiftData skills
+- [ios-agent-playbook](https://github.com/sahinraj/ios-agent-playbook) — Planning, slicing, and verification playbook for AI coding agents doing iOS work
+
+## License
+
+MIT © [Sahin Nisar Raj](https://github.com/sahinraj)

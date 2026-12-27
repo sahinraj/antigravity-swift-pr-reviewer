@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" width="1200" height="630">
+  <defs>
+    <radialGradient id="bg1" cx="80%" cy="10%" r="60%">
+      <stop offset="0%" stop-color="#4d75ff" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#070b16" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="bg2" cx="15%" cy="75%" r="55%">
+      <stop offset="0%" stop-color="#8257e5" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#070b16" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#62e6bd"/>
+      <stop offset="50%" stop-color="#63a8ff"/>
+      <stop offset="100%" stop-color="#a78bfa"/>
+    </linearGradient>
+    <linearGradient id="mark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#62e6bd"/>
+      <stop offset="100%" stop-color="#63a8ff"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="630" fill="#070b16"/>
+  <rect width="1200" height="630" fill="url(#bg1)"/>
+  <rect width="1200" height="630" fill="url(#bg2)"/>
+  <rect x="48" y="48" width="1104" height="534" rx="28" fill="none" stroke="rgba(255,255,255,0.12)" stroke-width="1.5"/>
+
+  <rect x="96" y="102" width="56" height="56" rx="16" fill="url(#mark)"/>
+  <text x="124" y="140" font-family="-apple-system, Inter, sans-serif" font-size="30" font-weight="800" fill="#07101e" text-anchor="middle">R</text>
+  <text x="172" y="139" font-family="-apple-system, Inter, sans-serif" font-size="26" font-weight="700" fill="#f5f7ff">Antigravity Swift PR Auto-Reviewer</text>
+
+  <text x="96" y="268" font-family="-apple-system, Inter, sans-serif" font-size="68" font-weight="800" fill="#f5f7ff">Hourly iOS PR reviews.</text>
+  <text x="96" y="348" font-family="-apple-system, Inter, sans-serif" font-size="68" font-weight="800" fill="url(#accent)">Zero wasted tokens.</text>
+
+  <text x="96" y="422" font-family="-apple-system, Inter, sans-serif" font-size="26" fill="#a7b0c7">Isolated git worktrees · xcodebuild &amp; swift test · Polite Principal-level feedback</text>
+  <text x="96" y="460" font-family="-apple-system, Inter, sans-serif" font-size="26" fill="#a7b0c7">macOS / Slack / Teams pings · Antigravity Plugin + Sidecar + launchd fallback</text>
+
+  <rect x="96" y="502" width="520" height="44" rx="12" fill="rgba(13,20,37,0.9)" stroke="rgba(255,255,255,0.12)"/>
+  <text x="118" y="531" font-family="SFMono-Regular, Consolas, monospace" font-size="18" fill="#62e6bd">$</text>
+  <text x="140" y="531" font-family="SFMono-Regular, Consolas, monospace" font-size="18" fill="#f5f7ff">agy plugin validate --strict · MIT</text>
+</svg>

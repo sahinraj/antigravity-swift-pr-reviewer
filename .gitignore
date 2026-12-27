@@ -1,0 +1,26 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+
+# Local runtime state & caches
+state.json
+*.lock
+*.log
+config.env
+sidecar_data/
+worktrees/
+DerivedData/
+*.bak
+
+# Editor / IDE
+.vscode/
+.idea/
+*.swp

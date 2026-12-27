@@ -1,0 +1,28 @@
+{
+  "name": "swift-pr-reviewer",
+  "displayName": "Swift PR Auto-Reviewer",
+  "version": "1.0.0",
+  "description": "Automated Principal-level iOS & Swift pull request reviewer for Google Antigravity on macOS. Polls watched repositories hourly at zero LLM token cost, checks out PRs into isolated git worktrees, builds and runs unit tests, posts polite actionable feedback, and notifies you when a PR is ready for manual review.",
+  "author": {
+    "name": "Sahin Nisar Raj",
+    "url": "https://github.com/sahinraj"
+  },
+  "homepage": "https://sahinraj.github.io/antigravity-swift-pr-reviewer/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sahinraj/antigravity-swift-pr-reviewer"
+  },
+  "license": "MIT",
+  "keywords": [
+    "ios",
+    "swift",
+    "swiftui",
+    "swiftdata",
+    "xcode",
+    "code-review",
+    "pull-request",
+    "automation",
+    "sidecar",
+    "macos"
+  ]
+}

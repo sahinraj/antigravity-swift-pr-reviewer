@@ -1,0 +1,29 @@
+name: Validate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check shell syntax
+        run: bash -n install.sh docs/install.sh scripts/*.sh
+      - name: Validate plugin manifests and structure
+        run: python3 tests/validate_repo.py
+      - name: Run Python unit tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Dry-run installer check
+        run: bash install.sh --dry-run
