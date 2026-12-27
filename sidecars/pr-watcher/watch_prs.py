@@ -235,17 +235,29 @@ def _backup_corrupt_file(path: Path, reason: str) -> None:
         print(f"[watch_prs] Damaged {path.name} ({reason}); move failed: {exc}", file=sys.stderr)
 
 
-def load_state(state_path: Path) -> dict[str, dict[str, Any]]:
+def load_state(
+    state_path: Path,
+    *,
+    backup_corrupt: bool = True,
+) -> dict[str, dict[str, Any]]:
     if not state_path.is_file():
         return {}
     try:
         raw = state_path.read_text(encoding="utf-8")
         data = json.loads(raw)
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError, OSError) as exc:
-        _backup_corrupt_file(state_path, f"{type(exc).__name__}: {exc}")
+        reason = f"{type(exc).__name__}: {exc}"
+        if backup_corrupt:
+            _backup_corrupt_file(state_path, reason)
+        else:
+            print(f"[watch_prs] Damaged {state_path.name} ({reason}); leaving in place (dry-run).", file=sys.stderr)
         return {}
     if not isinstance(data, dict):
-        _backup_corrupt_file(state_path, f"expected JSON object, got {type(data).__name__}")
+        reason = f"expected JSON object, got {type(data).__name__}"
+        if backup_corrupt:
+            _backup_corrupt_file(state_path, reason)
+        else:
+            print(f"[watch_prs] Damaged {state_path.name} ({reason}); leaving in place (dry-run).", file=sys.stderr)
         return {}
     return data
 
@@ -611,6 +623,12 @@ def build_review_prompt(
     )
     scheme_line = cfg.xcode_scheme or "auto-detect"
     lock_flag = f' --lock-owner "{lock_owner}"' if lock_owner else ""
+    heartbeat_line = (
+        f'0. For long builds/tests (>1h), run heartbeat before and after: '
+        f'`python3 "{watcher_script}" --heartbeat "{repo}#{number}" --sha "{head_sha}" --data-dir "{cfg.data_dir}"{lock_flag}`\n'
+        if lock_owner
+        else ""
+    )
 
     return f"""Act as the `swift-pr-reviewer` custom agent (or delegate to it if running under the default agent) to review GitHub pull request {cfg.github_host}/{repo}#{number} using the `swift-pr-review` skill and `rules/AGENTS.md`.
 Also activate any synced `ios-swift-master` skills relevant to the changed files.
@@ -642,7 +660,7 @@ Execution settings:
 - DATA_DIR: {cfg.data_dir}
 
 Required steps:
-1. Prepare isolated worktree (run literal path, no `$(...)`): `{worktree_script} prepare "{cfg.github_host}" "{repo}" "{number}" "{base_ref}" "{cfg.cache_root}"`
+{heartbeat_line}1. Prepare isolated worktree (run literal path, no `$(...)`): `{worktree_script} prepare "{cfg.github_host}" "{repo}" "{number}" "{base_ref}" "{cfg.cache_root}"`
 2. Run build/unit tests and perform the review using the `swift-pr-review` skill.
 3. Run `python3 "{notify_script}"` with `--status clean` (if no issues and checks passed), `--status issues` (if comments were drafted/posted), or `--status blocked` (if build/env blocked verification).
 4. Clean up the temporary git worktree: `{worktree_script} cleanup "{repo}" "{number}" "{cfg.cache_root}"`
@@ -658,25 +676,43 @@ def invoke_sidecar_agent(prompt: str) -> int:
     return subprocess.run([agentapi, "new-conversation", prompt], check=False).returncode
 
 
+def _process_group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except (PermissionError, OSError):
+        return False
+
+
 def _terminate_process_group(proc: subprocess.Popen[Any], grace_seconds: float = 5.0) -> None:
-    """Terminate an entire process group and reap the leader process."""
+    """Terminate an entire process group (even children ignoring SIGTERM) and reap the leader."""
+    deadline = time.monotonic() + max(0.0, grace_seconds)
     try:
         os.killpg(proc.pid, signal.SIGTERM)
     except (ProcessLookupError, PermissionError, OSError):
         pass
     try:
-        proc.wait(timeout=grace_seconds)
-        return
+        proc.wait(timeout=max(0.0, deadline - time.monotonic()))
     except subprocess.TimeoutExpired:
         pass
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        pass
-    try:
-        proc.wait(timeout=5.0)
-    except subprocess.TimeoutExpired:
-        pass
+    # Leader may exit before children that ignore SIGTERM; wait until the whole group exits or deadline passes.
+    while _process_group_alive(proc.pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    if proc.poll() is None or _process_group_alive(proc.pid):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            pass
+    kill_deadline = time.monotonic() + 5.0
+    while _process_group_alive(proc.pid) and time.monotonic() < kill_deadline:
+        time.sleep(0.05)
 
 
 def invoke_headless_agent(
@@ -788,6 +824,30 @@ def mark_reviewed(
         release_lock(data_dir / "review.lock", owner=lock_owner, pr_key=pr_key)
 
 
+def heartbeat(
+    data_dir: Path,
+    pr_key: str,
+    sha: str = "",
+    *,
+    lock_owner: str = "",
+    ttl_seconds: int = DEFAULT_STALE_LOCK_SECONDS,
+) -> bool:
+    """Refresh pending state timestamp and matching review.lock for an active long-running review."""
+    state_path = data_dir / "state.json"
+    refreshed = False
+    with _lock_guard(state_path):
+        latest = load_state(state_path)
+        prev = latest.get(pr_key)
+        if isinstance(prev, dict) and prev.get("status") == "pending":
+            if not sha or prev.get("head_sha") == sha:
+                latest[pr_key] = {**prev, "updated_at": int(time.time())}
+                save_state(state_path, latest)
+                refreshed = True
+    if lock_owner and refreshed:
+        refresh_lock(data_dir / "review.lock", lock_owner, ttl_seconds)
+    return refreshed
+
+
 def _record_failure(
     state_path: Path,
     pr_key: str,
@@ -865,7 +925,8 @@ def poll_once(cfg: Config, *, mode: str, dry_run: bool) -> int:
     if mode == "sidecar":
         warn_if_cache_root_not_permitted(cfg)
 
-    cfg.data_dir.mkdir(parents=True, exist_ok=True)
+    if not dry_run:
+        cfg.data_dir.mkdir(parents=True, exist_ok=True)
     state_path = cfg.data_dir / "state.json"
     lock_path = cfg.data_dir / "review.lock"
     ttl_seconds = cfg.lock_ttl_seconds
@@ -882,7 +943,7 @@ def poll_once(cfg: Config, *, mode: str, dry_run: bool) -> int:
     keep_lock = False
     repo_errors: list[str] = []
     try:
-        state = load_state(state_path)
+        state = load_state(state_path, backup_corrupt=not dry_run)
         candidates: list[tuple[int, int, str, str, str, dict[str, Any]]] = []
 
         for repo in cfg.watched_repos:
@@ -944,7 +1005,7 @@ def poll_once(cfg: Config, *, mode: str, dry_run: bool) -> int:
                     continue
                 repo_prs.append(pr)
 
-            state = load_state(state_path)
+            state = load_state(state_path, backup_corrupt=not dry_run)
             for pr in repo_prs:
                 number = _safe_int(pr.get("number"), -1)
                 head_sha = str(pr.get("headRefOid") or "")
@@ -1106,15 +1167,26 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--data-dir", default="", help="Override state/lock directory")
     parser.add_argument("--dry-run", action="store_true", help="List PRs that would be reviewed without launching")
     parser.add_argument("--mark-reviewed", default="", help="Mark owner/repo#PR as reviewed")
-    parser.add_argument("--sha", default="", help="HEAD SHA for --mark-reviewed")
+    parser.add_argument("--heartbeat", default="", help="Refresh pending state and lock for owner/repo#PR")
+    parser.add_argument("--sha", default="", help="HEAD SHA for --mark-reviewed or --heartbeat")
     parser.add_argument("--status", default="completed", help="Outcome status for --mark-reviewed")
-    parser.add_argument("--lock-owner", default="", help="Release review.lock only if owned by this ID")
+    parser.add_argument("--lock-owner", default="", help="Lock owner ID for --mark-reviewed or --heartbeat")
     parser.add_argument("--release-lock", action="store_true", help="Force-release review.lock")
     args = parser.parse_args(argv)
 
     cfg = load_config(repos_override=args.repos, data_dir_override=args.data_dir)
     if args.release_lock:
         release_lock(cfg.data_dir / "review.lock", force=True)
+        return 0
+    if args.heartbeat:
+        ok = heartbeat(
+            cfg.data_dir,
+            args.heartbeat,
+            args.sha,
+            lock_owner=args.lock_owner,
+            ttl_seconds=cfg.lock_ttl_seconds,
+        )
+        print(f"[watch_prs] Heartbeat {'refreshed' if ok else 'skipped'} for {args.heartbeat}")
         return 0
     if args.mark_reviewed:
         if not args.sha:

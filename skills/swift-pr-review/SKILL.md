@@ -57,6 +57,8 @@ Auto-detect the build system inside `$WORKTREE_DIR`:
 
 If tests fail due to an environment limitation (no matching simulator runtime, private dependency auth, provisioning error), record the exact error and clearly label verification as **partial / blocked** — never pretend tests passed.
 
+*(For long Xcode builds/tests in Antigravity App mode, if the prompt includes a `--heartbeat` command, run it right before and after the build/test step so the watcher knows this review is still active past the default 2-hour TTL.)*
+
 ## Step 4: Deep Principal-Level Code Review
 Read `references/review-checklist.md` and evaluate every changed file against:
 1. Correctness, edge cases, error handling, and behavioral regressions

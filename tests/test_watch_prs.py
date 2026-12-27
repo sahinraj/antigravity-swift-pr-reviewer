@@ -878,6 +878,192 @@ wait
         self.assertEqual(lock_info["owner"], "legacy-owner")
         self.assertFalse((legacy_dir / "review.lock").exists())
 
+    def test_placeholder_repos_fall_back_to_app_config(self) -> None:
+        env_file = Path(self.tmp.name) / "config.env"
+        agy_cfg = Path(self.tmp.name) / "config.json"
+        env_file.write_text(
+            "\n".join(
+                [
+                    'WATCHED_REPOS="owner/repo-one,owner/repo-two"',
+                    'GITHUB_HOST="github.com"',
+                    'REVIEW_MODE="draft"',
+                    'NOTIFY_CHANNEL="macos"',
+                    'INCLUDE_DRAFTS="false"',
+                    'MAX_PRS_PER_RUN="1"',
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        agy_cfg.write_text(
+            json.dumps(
+                {
+                    "sidecars": {
+                        "swift-pr-reviewer/pr-watcher": {
+                            "argumentValues": {
+                                "WATCHED_REPOS": "real/ios-app",
+                                "GITHUB_HOST": "ghe.example.com",
+                                "REVIEW_MODE": "dry-run",
+                                "NOTIFY_CHANNEL": "slack",
+                                "INCLUDE_DRAFTS": "true",
+                                "MAX_PRS_PER_RUN": "2",
+                            }
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        with mock.patch.object(notify, "CONFIG_ENV_PATH", env_file), mock.patch.object(
+            notify, "AGY_CONFIG_PATH", agy_cfg
+        ), mock.patch.dict(os.environ, {"WATCHED_REPOS": "owner/repo-one,owner/repo-two"}, clear=False):
+            for key in ("GITHUB_HOST", "REVIEW_MODE", "NOTIFY_CHANNEL", "INCLUDE_DRAFTS", "MAX_PRS_PER_RUN"):
+                os.environ.pop(key, None)
+            self.assertEqual(notify.load_watched_repos(), "real/ios-app")
+            self.assertEqual(notify.load_setting("GITHUB_HOST"), "ghe.example.com")
+            self.assertEqual(notify.load_setting("REVIEW_MODE"), "dry-run")
+            self.assertEqual(notify.load_setting("NOTIFY_CHANNEL"), "slack")
+            self.assertEqual(notify.load_setting("INCLUDE_DRAFTS"), "true")
+            self.assertEqual(notify.load_setting("MAX_PRS_PER_RUN"), "2")
+
+            # A real repo list (or non-default override) in config.env must still win over App settings.
+            env_file.write_text('WATCHED_REPOS="owner/repo-one,real/other"\nREVIEW_MODE="draft"\n', encoding="utf-8")
+            os.environ.pop("WATCHED_REPOS", None)
+            self.assertEqual(notify.load_watched_repos(), "owner/repo-one,real/other")
+            self.assertEqual(notify.load_setting("REVIEW_MODE"), "draft")
+
+    def test_heartbeat_prevents_relaunch_past_two_hours_and_respects_state(self) -> None:
+        now = int(time.time())
+        three_hours_ago = now - (3 * 3600)
+        lock_path = self.data_dir / "review.lock"
+        state_path = self.data_dir / "state.json"
+
+        owner = watch_prs.acquire_lock(lock_path, stale_seconds=self.cfg.lock_ttl_seconds)
+        assert owner is not None
+        watch_prs.register_active_pr(lock_path, owner, "acme/ios-app#70")
+        old_lock = json.loads(lock_path.read_text(encoding="utf-8"))
+        old_lock["acquired_at"] = three_hours_ago
+        watch_prs._write_lock_info(lock_path, old_lock)
+
+        watch_prs.save_state(
+            state_path,
+            {
+                "acme/ios-app#70": {
+                    "head_sha": "sha70",
+                    "status": "pending",
+                    "attempts": 1,
+                    "pr_state": "OPEN",
+                    "updated_at": three_hours_ago,
+                }
+            },
+        )
+
+        # Prompt in sidecar mode includes --heartbeat.
+        prompt = watch_prs.build_review_prompt(
+            "acme/ios-app",
+            {"number": 70, "headRefOid": "sha70", "title": "Long build"},
+            self.cfg,
+            lock_owner=owner,
+        )
+        self.assertIn("--heartbeat", prompt)
+
+        # Wrong SHA must not refresh state or lock.
+        self.assertFalse(watch_prs.heartbeat(self.data_dir, "acme/ios-app#70", "wrong-sha", lock_owner=owner))
+        self.assertEqual(json.loads(lock_path.read_text(encoding="utf-8"))["acquired_at"], three_hours_ago)
+
+        # Valid heartbeat refreshes both state updated_at and lock acquired_at.
+        self.assertTrue(
+            watch_prs.heartbeat(
+                self.data_dir,
+                "acme/ios-app#70",
+                "sha70",
+                lock_owner=owner,
+                ttl_seconds=self.cfg.lock_ttl_seconds,
+            )
+        )
+        self.assertGreater(json.loads(lock_path.read_text(encoding="utf-8"))["acquired_at"], three_hours_ago)
+        self.assertGreater(json.loads(state_path.read_text(encoding="utf-8"))["acme/ios-app#70"]["updated_at"], three_hours_ago)
+
+        # Wrong lock_owner must not refresh the lock.
+        stale_lock = json.loads(lock_path.read_text(encoding="utf-8"))
+        stale_lock["acquired_at"] = three_hours_ago
+        watch_prs._write_lock_info(lock_path, stale_lock)
+        watch_prs.heartbeat(self.data_dir, "acme/ios-app#70", "sha70", lock_owner="other-owner")
+        self.assertEqual(json.loads(lock_path.read_text(encoding="utf-8"))["acquired_at"], three_hours_ago)
+
+        # After heartbeat refreshes state & lock, a poll must not relaunch PR #70.
+        watch_prs.heartbeat(self.data_dir, "acme/ios-app#70", "sha70", lock_owner=owner)
+        with mock.patch.object(watch_prs, "invoke_sidecar_agent") as mocked_sidecar:
+            watch_prs.poll_once(self.cfg, mode="sidecar", dry_run=False)
+            mocked_sidecar.assert_not_called()
+
+        # Without heartbeat, an expired pending entry (>2h) is still retried once lock expires.
+        state = {"acme/ios-app#70": {"head_sha": "sha70", "status": "pending", "attempts": 1, "updated_at": three_hours_ago}}
+        self.assertTrue(
+            watch_prs.should_review_pr("acme/ios-app#70", "sha70", state, now=now, pending_ttl=self.cfg.lock_ttl_seconds)
+        )
+
+        # Once marked clean, heartbeat is a no-op and must not overwrite status.
+        watch_prs.mark_reviewed(self.data_dir, "acme/ios-app#70", "sha70", "clean", lock_owner=owner)
+        self.assertFalse(watch_prs.heartbeat(self.data_dir, "acme/ios-app#70", "sha70", lock_owner=owner))
+        self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["acme/ios-app#70"]["status"], "clean")
+
+    def test_timeout_kills_child_ignoring_sigterm_after_leader_exits(self) -> None:
+        child_pid_file = Path(self.tmp.name) / "stubborn_child.pid"
+        fake_agy = Path(self.tmp.name) / "fake_agy_term_exit.sh"
+        fake_agy.write_text(
+            f"""#!/usr/bin/env bash
+trap 'exit 0' TERM
+(
+  trap '' TERM
+  sleep 60
+) &
+echo $! > "{child_pid_file}"
+wait
+""",
+            encoding="utf-8",
+        )
+        fake_agy.chmod(0o755)
+
+        with mock.patch.object(watch_prs.shutil, "which", return_value=str(fake_agy)):
+            rc = watch_prs.invoke_headless_agent(
+                "review prompt",
+                timeout_minutes=1,
+                hard_timeout_seconds=1,
+            )
+        self.assertEqual(rc, 124)
+        self.assertTrue(child_pid_file.is_file())
+        child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+        for _ in range(20):
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.05)
+        os.kill(child_pid, 9)
+        self.fail(f"Child process {child_pid} ignoring SIGTERM survived timeout!")
+
+    def test_dry_run_leaves_damaged_state_in_place(self) -> None:
+        self.data_dir.mkdir(parents=True)
+        state_path = self.data_dir / "state.json"
+        state_path.write_text("{broken json", encoding="utf-8")
+
+        err = io.StringIO()
+        with mock.patch.object(watch_prs, "fetch_review_requests", return_value=[]), redirect_stderr(err):
+            rc = watch_prs.poll_once(self.cfg, mode="headless", dry_run=True)
+        self.assertEqual(rc, 0)
+        self.assertTrue(state_path.is_file(), "dry-run must not move damaged state.json")
+        self.assertEqual(list(self.data_dir.glob("state.json.corrupt.*")), [])
+        self.assertIn("leaving in place", err.getvalue())
+
+        # Normal run still backs up damaged state.json.
+        err2 = io.StringIO()
+        with mock.patch.object(watch_prs, "fetch_review_requests", return_value=[]), redirect_stderr(err2):
+            rc2 = watch_prs.poll_once(self.cfg, mode="headless", dry_run=False)
+        self.assertEqual(rc2, 0)
+        self.assertFalse(state_path.exists())
+        self.assertEqual(len(list(self.data_dir.glob("state.json.corrupt.*"))), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -46,6 +46,7 @@ if [ "${1:-}" = "--purge-cache" ]; then
   rmdir "$STATE_DIR" 2>/dev/null || true
   echo "Removed cache directory: $CACHE_ROOT"
   echo "Removed state/sidecar data and logs."
+  rm -f "$CONFIG_DIR/com.sahinraj.swift-pr-reviewer.plist"
   if [ -f "$CONFIG_ENV" ]; then
     rm -f "$CONFIG_ENV"
     echo "Removed config file: $CONFIG_ENV"
