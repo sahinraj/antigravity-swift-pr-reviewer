@@ -480,17 +480,22 @@ wait
             self.assertEqual(mocked_agent.call_count, 1)
 
     def test_poll_error_exits_nonzero_skips_empty_msg_and_rate_limits_alert(self) -> None:
-        buf = io.StringIO()
+        buf_err = io.StringIO()
+        buf_ok = io.StringIO()
         with mock.patch.object(
             watch_prs, "fetch_review_requests", side_effect=RuntimeError("HTTP 401: Bad credentials")
         ), mock.patch.object(watch_prs, "_notify") as mocked_notify:
-            with redirect_stdout(buf):
+            with redirect_stdout(buf_err):
                 rc1 = watch_prs.poll_once(self.cfg, mode="headless", dry_run=False)
+            # Intermittent success must NOT clear the alert cooldown.
+            with mock.patch.object(watch_prs, "fetch_review_requests", return_value=[]), redirect_stdout(buf_ok):
+                self.assertEqual(watch_prs.poll_once(self.cfg, mode="headless", dry_run=False), 0)
+            with redirect_stdout(buf_err):
                 rc2 = watch_prs.poll_once(self.cfg, mode="headless", dry_run=False)
 
         self.assertEqual(rc1, 1)
         self.assertEqual(rc2, 1)
-        self.assertNotIn("No new PRs requiring review.", buf.getvalue())
+        self.assertNotIn("No new PRs requiring review.", buf_err.getvalue())
         self.assertEqual(mocked_notify.call_count, 1)
 
     def test_poll_once_headless_exit_0_without_callback_marks_failed(self) -> None:
@@ -578,18 +583,35 @@ wait
                 "isDraft": False,
             },
         ]
+        call_count = 0
+
+        def dispatch_with_early_callback(prompt: str) -> int:
+            nonlocal call_count
+            call_count += 1
+            if call_count == 2:
+                # Simulate PR 21 finishing while PR 22 is being dispatched.
+                info = json.loads((self.data_dir / "review.lock").read_text(encoding="utf-8"))
+                watch_prs.mark_reviewed(
+                    self.data_dir,
+                    "acme/ios-app#21",
+                    "sha21",
+                    "clean",
+                    lock_owner=info["owner"],
+                )
+                # Lock MUST stay alive because __dispatching__ and PR 22 are registered.
+                self.assertTrue((self.data_dir / "review.lock").exists())
+            return 0
+
         with mock.patch.object(watch_prs, "fetch_review_requests", return_value=prs), mock.patch.object(
-            watch_prs, "invoke_sidecar_agent", return_value=0
+            watch_prs, "invoke_sidecar_agent", side_effect=dispatch_with_early_callback
         ):
             self.assertEqual(watch_prs.poll_once(cfg_two, mode="sidecar", dry_run=False), 0)
 
         lock_path = self.data_dir / "review.lock"
-        owner = json.loads(lock_path.read_text(encoding="utf-8"))["owner"]
-        # Finishing PR 21 must NOT release the lock while PR 22 is still active.
-        watch_prs.mark_reviewed(self.data_dir, "acme/ios-app#21", "sha21", "clean", lock_owner=owner)
         self.assertTrue(lock_path.exists())
-        remaining = json.loads(lock_path.read_text(encoding="utf-8"))["active_prs"]
-        self.assertEqual(remaining, ["acme/ios-app#22"])
+        lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
+        owner = lock_data["owner"]
+        self.assertEqual(lock_data["active_prs"], ["acme/ios-app#22"])
 
         # A subsequent poll must see the lock still held and NOT launch a 3rd PR.
         with mock.patch.object(watch_prs, "invoke_sidecar_agent") as mocked_agent:
@@ -646,6 +668,40 @@ wait
         }
         tracked = watch_prs._collect_tracked_pr_numbers("acme/ios-app", state, set(), now=now)
         self.assertEqual(tracked, [1, 4])
+
+        # Reopening at the same already-reviewed SHA must persist pr_state=OPEN and clear closed_at.
+        watch_prs.save_state(
+            self.data_dir / "state.json",
+            {
+                "acme/ios-app#1": {
+                    "head_sha": "same_sha",
+                    "status": "clean",
+                    "attempts": 1,
+                    "pr_state": "CLOSED",
+                    "closed_at": int(time.time()) - 3600,
+                    "updated_at": int(time.time()) - 3600,
+                }
+            },
+        )
+        with mock.patch.object(watch_prs, "fetch_review_requests", return_value=[]), mock.patch.object(
+            watch_prs,
+            "fetch_pr_status",
+            return_value={
+                "number": 1,
+                "state": "OPEN",
+                "headRefOid": "same_sha",
+                "title": "Reopened PR",
+                "author": {"login": "bob"},
+                "baseRefName": "main",
+                "headRefName": "fix/1",
+                "url": "https://github.com/acme/ios-app/pull/1",
+                "isDraft": False,
+            },
+        ):
+            self.assertEqual(watch_prs.poll_once(self.cfg, mode="sidecar", dry_run=False), 0)
+        updated = json.loads((self.data_dir / "state.json").read_text(encoding="utf-8"))["acme/ios-app#1"]
+        self.assertEqual(updated["pr_state"], "OPEN")
+        self.assertNotIn("closed_at", updated)
 
 
 if __name__ == "__main__":

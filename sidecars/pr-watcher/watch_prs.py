@@ -655,14 +655,6 @@ def _notify_poll_error_rate_limited(cfg: Config, repo_errors: list[str]) -> None
     save_meta(meta_path, meta)
 
 
-def _clear_poll_error_cooldown(cfg: Config) -> None:
-    meta_path = cfg.data_dir / "meta.json"
-    meta = load_meta(meta_path)
-    if "poll_error_notified_at" in meta:
-        meta.pop("poll_error_notified_at", None)
-        save_meta(meta_path, meta)
-
-
 def mark_reviewed(
     data_dir: Path,
     pr_key: str,
@@ -817,6 +809,12 @@ def poll_once(cfg: Config, *, mode: str, dry_run: bool) -> int:
                                 updated["closed_at"] = int(time.time())
                             _update_pr_state(state_path, pr_key, updated)
                     continue
+                if pr_state == "OPEN" and not dry_run:
+                    prev = load_state(state_path).get(pr_key, {})
+                    if isinstance(prev, dict) and str(prev.get("pr_state") or "").upper() == "CLOSED":
+                        reopened = {k: v for k, v in prev.items() if k != "closed_at"}
+                        reopened["pr_state"] = "OPEN"
+                        _update_pr_state(state_path, pr_key, reopened)
                 if not cfg.include_drafts and pr.get("isDraft"):
                     continue
                 repo_prs.append(pr)
@@ -867,94 +865,105 @@ def poll_once(cfg: Config, *, mode: str, dry_run: bool) -> int:
         # Prefer PRs with the fewest attempts so one stuck PR never starves the queue.
         candidates.sort(key=lambda item: (item[0], item[1]))
 
-        for prev_attempts, _number, repo, pr_key, head_sha, pr in candidates:
-            if launched >= cfg.max_prs_per_run:
-                break
+        # Hold a dispatch-phase reservation so an early callback cannot delete review.lock
+        # while subsequent PRs in the same sidecar batch are still launching.
+        dispatch_sentinel = "__dispatching__"
+        holding_dispatch = False
+        if mode == "sidecar" and not dry_run and lock_owner and candidates:
+            register_active_pr(lock_path, lock_owner, dispatch_sentinel)
+            holding_dispatch = True
 
-            # Pass lock_owner to the agent ONLY in sidecar mode (fire-and-forget);
-            # in headless mode the parent owns the lock and releases it on exit.
-            prompt_lock_owner = lock_owner if (mode == "sidecar" and lock_owner) else ""
-            prompt = build_review_prompt(repo, pr, cfg, lock_owner=prompt_lock_owner)
-            if dry_run:
-                print(f"[dry-run] Would review {pr_key} @ {head_sha[:7]} ({pr.get('title', '')})")
-                launched += 1
-                continue
+        try:
+            for prev_attempts, _number, repo, pr_key, head_sha, pr in candidates:
+                if launched >= cfg.max_prs_per_run:
+                    break
 
-            attempts = prev_attempts + 1
-            launched += 1  # Count every launch attempt toward MAX_PRS_PER_RUN, not just successes.
+                # Pass lock_owner to the agent ONLY in sidecar mode (fire-and-forget);
+                # in headless mode the parent owns the lock and releases it on exit.
+                prompt_lock_owner = lock_owner if (mode == "sidecar" and lock_owner) else ""
+                prompt = build_review_prompt(repo, pr, cfg, lock_owner=prompt_lock_owner)
+                if dry_run:
+                    print(f"[dry-run] Would review {pr_key} @ {head_sha[:7]} ({pr.get('title', '')})")
+                    launched += 1
+                    continue
 
-            _update_pr_state(
-                state_path,
-                pr_key,
-                {
-                    "head_sha": head_sha,
-                    "status": "pending",
-                    "attempts": attempts,
-                    "pr_state": "OPEN",
-                    "updated_at": int(time.time()),
-                },
-            )
+                attempts = prev_attempts + 1
+                launched += 1  # Count every launch attempt toward MAX_PRS_PER_RUN, not just successes.
 
-            if mode == "sidecar":
-                rc = invoke_sidecar_agent(prompt)
-                if rc == 0:
+                _update_pr_state(
+                    state_path,
+                    pr_key,
+                    {
+                        "head_sha": head_sha,
+                        "status": "pending",
+                        "attempts": attempts,
+                        "pr_state": "OPEN",
+                        "updated_at": int(time.time()),
+                    },
+                )
+
+                if mode == "sidecar":
                     if lock_owner:
                         register_active_pr(lock_path, lock_owner, pr_key)
-                    keep_lock = True
-                    print(f"[watch_prs] Dispatched sidecar review for {pr_key} @ {head_sha[:7]}")
+                    rc = invoke_sidecar_agent(prompt)
+                    if rc == 0:
+                        keep_lock = True
+                        print(f"[watch_prs] Dispatched sidecar review for {pr_key} @ {head_sha[:7]}")
+                    else:
+                        if lock_owner:
+                            release_lock(lock_path, owner=lock_owner, pr_key=pr_key)
+                        gave_up = attempts >= cfg.max_retry_attempts
+                        reason = f"agentapi exited {rc}."
+                        if gave_up:
+                            reason += f" Giving up after {attempts} attempts."
+                        print(f"[watch_prs] Failed to dispatch {pr_key} ({reason})", file=sys.stderr)
+                        _record_failure(state_path, pr_key, head_sha, attempts, reason, gave_up=gave_up)
+                        _notify_failure(cfg, repo, pr, reason)
                 else:
-                    gave_up = attempts >= cfg.max_retry_attempts
-                    reason = f"agentapi exited {rc}."
-                    if gave_up:
-                        reason += f" Giving up after {attempts} attempts."
-                    print(f"[watch_prs] Failed to dispatch {pr_key} ({reason})", file=sys.stderr)
-                    _record_failure(state_path, pr_key, head_sha, attempts, reason, gave_up=gave_up)
-                    _notify_failure(cfg, repo, pr, reason)
-            else:
-                if lock_owner:
-                    refresh_lock(lock_path, lock_owner, ttl_seconds)
-                rc = invoke_headless_agent(
-                    prompt,
-                    github_host=cfg.github_host,
-                    timeout_minutes=cfg.review_timeout_minutes,
-                )
-                # Reload state to preserve whatever status (clean/issues/blocked) the agent wrote.
-                latest_state = load_state(state_path)
-                latest_entry = latest_state.get(pr_key)
-                callback_completed = (
-                    isinstance(latest_entry, dict)
-                    and latest_entry.get("head_sha") == head_sha
-                    and latest_entry.get("status") not in ("pending", "failed", None)
-                )
-                if callback_completed:
-                    print(
-                        f"[watch_prs] Completed headless review for {pr_key} @ {head_sha[:7]} "
-                        f"(status: {latest_entry.get('status')})"
+                    if lock_owner:
+                        refresh_lock(lock_path, lock_owner, ttl_seconds)
+                    rc = invoke_headless_agent(
+                        prompt,
+                        github_host=cfg.github_host,
+                        timeout_minutes=cfg.review_timeout_minutes,
                     )
-                else:
-                    gave_up = attempts >= cfg.max_retry_attempts
-                    if rc == 124:
-                        reason = f"Headless review timed out after {cfg.review_timeout_minutes}m."
-                    elif rc == 0:
-                        reason = (
-                            "agy exited 0 without calling --mark-reviewed "
-                            "(check headless permissions in ~/.gemini/antigravity-cli/settings.json)."
+                    # Reload state to preserve whatever status (clean/issues/blocked) the agent wrote.
+                    latest_state = load_state(state_path)
+                    latest_entry = latest_state.get(pr_key)
+                    callback_completed = (
+                        isinstance(latest_entry, dict)
+                        and latest_entry.get("head_sha") == head_sha
+                        and latest_entry.get("status") not in ("pending", "failed", None)
+                    )
+                    if callback_completed:
+                        print(
+                            f"[watch_prs] Completed headless review for {pr_key} @ {head_sha[:7]} "
+                            f"(status: {latest_entry.get('status')})"
                         )
                     else:
-                        reason = f"Headless review exited {rc} without completing."
-                    if gave_up:
-                        reason += f" Giving up after {attempts} attempts."
-                    print(f"[watch_prs] {reason} ({pr_key})", file=sys.stderr)
-                    _record_failure(state_path, pr_key, head_sha, attempts, reason, gave_up=gave_up)
-                    _notify_failure(cfg, repo, pr, reason)
+                        gave_up = attempts >= cfg.max_retry_attempts
+                        if rc == 124:
+                            reason = f"Headless review timed out after {cfg.review_timeout_minutes}m."
+                        elif rc == 0:
+                            reason = (
+                                "agy exited 0 without calling --mark-reviewed "
+                                "(check headless permissions in ~/.gemini/antigravity-cli/settings.json)."
+                            )
+                        else:
+                            reason = f"Headless review exited {rc} without completing."
+                        if gave_up:
+                            reason += f" Giving up after {attempts} attempts."
+                        print(f"[watch_prs] {reason} ({pr_key})", file=sys.stderr)
+                        _record_failure(state_path, pr_key, head_sha, attempts, reason, gave_up=gave_up)
+                        _notify_failure(cfg, repo, pr, reason)
+        finally:
+            if holding_dispatch and lock_owner:
+                release_lock(lock_path, owner=lock_owner, pr_key=dispatch_sentinel)
 
         if repo_errors:
             if not dry_run:
                 _notify_poll_error_rate_limited(cfg, repo_errors)
             return 1
-
-        if not dry_run:
-            _clear_poll_error_cooldown(cfg)
 
         if launched == 0:
             print("[watch_prs] No new PRs requiring review.")
