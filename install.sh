@@ -5,12 +5,13 @@ set -euo pipefail
 # Usage:
 #   ./install.sh                    # Antigravity App plugin + scheduled sidecar (recommended)
 #   ./install.sh --with-swift-master # Also sync all 9 skills from sahinraj/ios-swift-master-copilot
-#   ./install.sh --headless         # Also create config.env + install macOS launchd agent
+#   ./install.sh --headless         # Also create config.env + stage macOS launchd plist
 #   ./install.sh --dry-run          # Verify prerequisites and print actions only
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 PLUGIN_NAME="swift-pr-reviewer"
-PLUGIN_DEST="${HOME}/.gemini/config/plugins/${PLUGIN_NAME}"
+PLUGINS_PARENT="${HOME}/.gemini/config/plugins"
+PLUGIN_DEST="${PLUGINS_PARENT}/${PLUGIN_NAME}"
 CACHE_ROOT="${HOME}/Library/Caches/agy-pr-reviewer"
 CONFIG_DIR="${HOME}/.config/swift-pr-reviewer"
 CONFIG_ENV="${CONFIG_DIR}/config.env"
@@ -50,6 +51,14 @@ check_cmd() {
   fi
 }
 
+realpath_py() {
+  python3 - "$1" <<'PY'
+import os
+import sys
+print(os.path.realpath(sys.argv[1]))
+PY
+}
+
 echo "==> Checking prerequisites"
 MISSING=0
 check_cmd python3 required
@@ -71,71 +80,155 @@ else
   echo "  [warn] gh is not authenticated yet. Run: gh auth login"
 fi
 
+SRC_REAL="$(realpath_py "$REPO_ROOT")"
+DEST_REAL="$(realpath_py "$PLUGIN_DEST")"
+if [ "$SRC_REAL" = "$DEST_REAL" ] || [[ "$SRC_REAL" == "${DEST_REAL}/"* ]]; then
+  echo "Error: cannot run install.sh from inside the installed plugin directory ($PLUGIN_DEST)." >&2
+  echo "Clone the repository elsewhere and run ./install.sh from that checkout." >&2
+  exit 1
+fi
+
 if [ "$DRY_RUN" = true ]; then
   echo "==> Dry run complete. Would install plugin to: $PLUGIN_DEST"
   echo "    Would create cache directories under: $CACHE_ROOT"
   [ "$WITH_SWIFT_MASTER" = true ] && echo "    Would sync skills from sahinraj/ios-swift-master-copilot"
-  [ "$HEADLESS" = true ] && echo "    Would configure launchd agent at: $PLIST_DEST"
+  [ "$HEADLESS" = true ] && echo "    Would stage launchd plist at: $PLIST_DEST (not loaded until WATCHED_REPOS is set)"
   exit 0
 fi
 
 echo "==> Creating isolated build/worktree cache under $CACHE_ROOT"
 mkdir -p "$CACHE_ROOT/bare" "$CACHE_ROOT/worktrees" "$CACHE_ROOT/DerivedData" "$CACHE_ROOT/logs" "$CACHE_ROOT/reviews"
 
-echo "==> Staging plugin to $PLUGIN_DEST"
-mkdir -p "$(dirname "$PLUGIN_DEST")"
-rm -rf "$PLUGIN_DEST"
-cp -R "$REPO_ROOT" "$PLUGIN_DEST"
-rm -rf "$PLUGIN_DEST/.git" "$PLUGIN_DEST/docs" "$PLUGIN_DEST/tests" "$PLUGIN_DEST/.github"
+echo "==> Staging plugin into temporary directory"
+mkdir -p "$PLUGINS_PARENT"
+STAGE_DIR="$(mktemp -d "${PLUGINS_PARENT}/.${PLUGIN_NAME}.staging.XXXXXX")"
+BACKUP_DIR=""
+cleanup_stage() {
+  if [ -d "${STAGE_DIR:-}" ]; then
+    rm -rf "$STAGE_DIR"
+  fi
+}
+trap cleanup_stage EXIT
+
+cp -R "$REPO_ROOT"/. "$STAGE_DIR/"
+rm -rf \
+  "$STAGE_DIR/.git" \
+  "$STAGE_DIR/docs" \
+  "$STAGE_DIR/tests" \
+  "$STAGE_DIR/.github" \
+  "$STAGE_DIR/install.sh"
 
 if [ "$WITH_SWIFT_MASTER" = true ]; then
   echo "==> Syncing Swift Master skills"
-  bash "$PLUGIN_DEST/scripts/sync-swift-master-skills.sh"
+  bash "$STAGE_DIR/scripts/sync-swift-master-skills.sh"
 fi
 
-# Inject the user's actual cache workspace URI into the installed sidecar.json.
-python3 - "$PLUGIN_DEST/sidecars/pr-watcher/sidecar.json" "$CACHE_ROOT" <<'PY'
+# Inject the user's actual cache workspace URI and resolved plugin path into sidecar.json.
+python3 - "$STAGE_DIR/sidecars/pr-watcher/sidecar.json" "$CACHE_ROOT" "$PLUGIN_DEST" <<'PY'
 import json
 import sys
 from pathlib import Path
 
 sidecar_path = Path(sys.argv[1])
 cache_root = Path(sys.argv[2]).resolve()
+plugin_dest = str(Path(sys.argv[3]).resolve())
 data = json.loads(sidecar_path.read_text(encoding="utf-8"))
 perms = data.setdefault("agent_permissions", {})
 perms["workspace_uris"] = [cache_root.as_uri()]
+grants = perms.get("access_grants", [])
+perms["access_grants"] = [
+    g.replace("${PLUGIN_ROOT}", plugin_dest) if isinstance(g, str) else g
+    for g in grants
+]
 sidecar_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 PY
 
-chmod +x "$PLUGIN_DEST/scripts/"*.sh "$PLUGIN_DEST/sidecars/pr-watcher/"*.py
+chmod +x "$STAGE_DIR/scripts/"*.sh "$STAGE_DIR/sidecars/pr-watcher/"*.py
 
 if command -v agy >/dev/null 2>&1; then
   echo "==> Validating plugin with agy"
-  agy plugin validate --strict "$PLUGIN_DEST" || true
+  if ! agy plugin validate --strict "$STAGE_DIR"; then
+    echo "Error: agy plugin validate --strict failed; leaving existing plugin untouched." >&2
+    exit 1
+  fi
 fi
 
+echo "==> Activating plugin at $PLUGIN_DEST"
+if [ -d "$PLUGIN_DEST" ]; then
+  BACKUP_DIR="${PLUGINS_PARENT}/.${PLUGIN_NAME}.backup.$$"
+  mv "$PLUGIN_DEST" "$BACKUP_DIR"
+fi
+
+if ! mv "$STAGE_DIR" "$PLUGIN_DEST"; then
+  if [ -n "$BACKUP_DIR" ] && [ -d "$BACKUP_DIR" ]; then
+    mv "$BACKUP_DIR" "$PLUGIN_DEST"
+  fi
+  echo "Error: failed to swap staged plugin into $PLUGIN_DEST; restored previous version." >&2
+  exit 1
+fi
+STAGE_DIR=""
+if [ -n "$BACKUP_DIR" ] && [ -d "$BACKUP_DIR" ]; then
+  rm -rf "$BACKUP_DIR"
+fi
+
+LAUNCHD_LOADED=false
 if [ "$HEADLESS" = true ]; then
-  echo "==> Configuring headless macOS launchd fallback"
+  echo "==> Staging headless macOS launchd fallback"
   mkdir -p "$CONFIG_DIR" "$(dirname "$PLIST_DEST")" "${HOME}/Library/Logs"
   if [ ! -f "$CONFIG_ENV" ]; then
     cat > "$CONFIG_ENV" <<'EOF'
 # Swift PR Auto-Reviewer configuration (headless launchd mode)
-WATCHED_REPOS="owner/repo-one,owner/repo-two"
-GITHUB_HOST="github.com"
-GITHUB_USERNAME=""
-REVIEW_MODE="draft"
-NOTIFY_CHANNEL="macos"
-WEBHOOK_URL=""
-XCODE_SCHEME=""
-INCLUDE_DRAFTS="false"
-MAX_PRS_PER_RUN="1"
+# Uncomment keys only when overriding Antigravity App settings.
+# Leaving keys commented lets ~/.gemini/config/config.json take effect.
+#
+# WATCHED_REPOS="org/ios-app,org/core-kit"
+# GITHUB_HOST="github.com"
+# GITHUB_USERNAME=""
+# REVIEW_MODE="draft"
+# NOTIFY_CHANNEL="macos"
+# WEBHOOK_URL=""
+# XCODE_SCHEME=""
+# REVIEW_TIMEOUT_MINUTES="45"
+# INCLUDE_DRAFTS="false"
+# MAX_PRS_PER_RUN="1"
 EOF
-    echo "  Created $CONFIG_ENV — edit WATCHED_REPOS before your first run."
+    chmod 600 "$CONFIG_ENV"
+    echo "  Created $CONFIG_ENV — uncomment WATCHED_REPOS before loading launchd."
   fi
+
   sed "s|__HOME__|${HOME}|g" "$PLIST_TEMPLATE" > "$PLIST_DEST"
-  launchctl unload "$PLIST_DEST" 2>/dev/null || true
-  launchctl load "$PLIST_DEST"
-  echo "  Loaded launchd agent: $PLIST_DEST"
+
+  # Only load launchd if WATCHED_REPOS is actually configured (ignore empty or v1.0.0 placeholders).
+  CONFIGURED_REPOS="$(
+    python3 - "$CONFIG_ENV" <<'PY'
+import sys
+from pathlib import Path
+
+PLACEHOLDERS = {"owner/repo-one", "owner/repo-two"}
+path = Path(sys.argv[1])
+if path.is_file():
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        if line.startswith("WATCHED_REPOS="):
+            value = line.split("=", 1)[1].strip().strip('"').strip("'")
+            repos = [r.strip() for r in value.split(",") if r.strip()]
+            if repos and not set(repos).issubset(PLACEHOLDERS):
+                print(",".join(repos))
+            break
+PY
+  )"
+  if [ -n "$CONFIGURED_REPOS" ]; then
+    launchctl unload "$PLIST_DEST" 2>/dev/null || true
+    launchctl load "$PLIST_DEST"
+    LAUNCHD_LOADED=true
+    echo "  Loaded launchd agent: $PLIST_DEST"
+  else
+    echo "  WATCHED_REPOS is not configured — skipped loading launchd agent."
+  fi
 fi
 
 cat <<EOF
@@ -145,7 +238,7 @@ Install complete!
 Next steps:
   1. Desktop Antigravity App (recommended):
      - Open Antigravity -> Plugins -> Installed -> Swift PR Auto-Reviewer -> Enable
-     - Fill in WATCHED_REPOS (e.g., org/ios-app-a,org/ios-app-b) and REVIEW_MODE (start with "draft")
+     - Fill in WATCHED_REPOS (e.g., org/ios-app,org/core-kit) and REVIEW_MODE (start with "draft")
      - Review & approve the scoped permissions dialog
      - Open Automations -> Swift PR Auto-Reviewer -> click "Run Now" once to verify
      - Turn on Settings -> General -> Application -> "Prevent sleep" and "Keep in menu bar"
@@ -156,3 +249,36 @@ Next steps:
   3. Test macOS notification banner:
      python3 "$PLUGIN_DEST/sidecars/pr-watcher/notify.py" --status clean --repo "owner/repo" --pr 1 --title "Smoke Test" --summary "Notifications are working."
 EOF
+
+if [ "$HEADLESS" = true ]; then
+  cat <<EOF
+
+Headless mode setup (~/.gemini/antigravity-cli/settings.json):
+  Headless \`agy -p\` does NOT use sidecar.json agent_permissions. Add these
+  scoped allow rules to ~/.gemini/antigravity-cli/settings.json so unattended
+  runs are not silently denied (exit 0 without calling --mark-reviewed):
+
+  {
+    "permissions": {
+      "allow": [
+        "command(gh pr view)",
+        "command(gh pr diff)",
+        "command(gh pr list)",
+        "command(gh api)",
+        "command(${PLUGIN_DEST}/scripts/pr-worktree.sh)",
+        "command(xcodebuild)",
+        "command(xcrun simctl)",
+        "command(swift test)",
+        "command(python3)"
+      ]
+    }
+  }
+EOF
+  if [ "$LAUNCHD_LOADED" = false ]; then
+    cat <<EOF
+
+  Once WATCHED_REPOS is set in $CONFIG_ENV, load the launchd agent:
+    launchctl load "$PLIST_DEST"
+EOF
+  fi
+fi

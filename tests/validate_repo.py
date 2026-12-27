@@ -28,9 +28,30 @@ def main() -> int:
     sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
     assert_true(sidecar.get("builtin") == "schedule", "sidecar must use builtin: schedule")
     assert_true(isinstance(sidecar.get("args"), list) and len(sidecar["args"]) >= 3, "sidecar args invalid")
-    assert_true(isinstance(sidecar.get("arguments"), list) and len(sidecar["arguments"]) >= 1, "sidecar arguments missing")
+
+    arguments = sidecar.get("arguments")
+    assert_true(isinstance(arguments, list) and len(arguments) >= 1, "sidecar arguments missing")
+    for entry in arguments:
+        assert_true(isinstance(entry, dict), "sidecar argument entry must be an object")
+        key = entry.get("key")
+        assert_true(bool(key), "sidecar argument missing key")
+        assert_true(key not in ("PLUGIN_ROOT", "PLUGIN_DATA"), f"reserved argument key used: {key}")
+        assert_true("label" not in entry, f"argument {key} uses unsupported 'label'; use 'description'")
+        assert_true(
+            "default_value" not in entry,
+            f"argument {key} uses top-level 'default_value'; nest inside 'string_arg'",
+        )
+        assert_true(bool(entry.get("description")), f"argument {key} missing description")
+        string_arg = entry.get("string_arg")
+        assert_true(isinstance(string_arg, dict), f"argument {key} missing string_arg object")
+        assert_true("default_value" in string_arg, f"argument {key} string_arg missing default_value")
+
     grants = sidecar.get("agent_permissions", {}).get("access_grants", [])
     assert_true(isinstance(grants, list) and grants, "sidecar access_grants missing")
+    assert_true(
+        any("pr-worktree.sh" in g for g in grants),
+        "sidecar access_grants must include pr-worktree.sh",
+    )
     for forbidden in ("gh pr merge", "gh pr review --approve", "git push"):
         assert_true(all(forbidden not in g for g in grants), f"forbidden grant found: {forbidden}")
 
@@ -39,12 +60,28 @@ def main() -> int:
     skill_text = skill_md.read_text(encoding="utf-8")
     assert_true(skill_text.startswith("---\n"), "SKILL.md missing YAML frontmatter")
     assert_true("name: swift-pr-review" in skill_text, "SKILL.md name mismatch")
+    assert_true("git -C " not in skill_text, "SKILL.md should use pr-worktree.sh instead of raw git -C")
+    assert_true(
+        "$PLUGIN_DIR/scripts/pr-worktree.sh" not in skill_text,
+        "SKILL.md must invoke literal WORKTREE_SCRIPT path without $PLUGIN_DIR",
+    )
+    assert_true("--hostname" in skill_text, "SKILL.md must pass --hostname for GHES gh api calls")
+    assert_true("${GITHUB_HOST}/${REPO}" in skill_text, "SKILL.md must pass HOST/OWNER/REPO to gh pr commands")
+    assert_true("--data-dir" in skill_text, "SKILL.md must pass --data-dir to --mark-reviewed")
 
     agent_md = ROOT / "agents" / "swift-pr-reviewer.md"
     assert_true(agent_md.is_file(), "agents/swift-pr-reviewer.md missing")
     agent_text = agent_md.read_text(encoding="utf-8")
     assert_true(agent_text.startswith("---\n"), "agent markdown missing YAML frontmatter")
     assert_true("name: swift-pr-reviewer" in agent_text, "agent name mismatch")
+
+    install_sh = (ROOT / "install.sh").read_text(encoding="utf-8")
+    assert_true("agy plugin validate --strict" in install_sh, "install.sh must run strict validation")
+    assert_true(
+        'agy plugin validate --strict "$PLUGIN_DEST" || true' not in install_sh
+        and 'agy plugin validate --strict "$STAGE_DIR" || true' not in install_sh,
+        "install.sh must not ignore agy plugin validate failures",
+    )
 
     for rel in (
         "rules/AGENTS.md",
@@ -54,6 +91,7 @@ def main() -> int:
         "docs/assets/social-preview.svg",
         "launchd/com.sahinraj.swift-pr-reviewer.plist.template",
         "install.sh",
+        "scripts/pr-worktree.sh",
         "scripts/run-headless.sh",
         "scripts/sync-swift-master-skills.sh",
         "scripts/uninstall.sh",
@@ -62,7 +100,7 @@ def main() -> int:
     ):
         assert_true((ROOT / rel).is_file(), f"required file missing: {rel}")
 
-    print("[ok] All plugin manifests, frontmatter, guardrails, and required files validated.")
+    print("[ok] All plugin manifests, sidecar schema, frontmatter, guardrails, and required files validated.")
     return 0
 
 
