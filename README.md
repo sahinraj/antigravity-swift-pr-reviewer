@@ -186,8 +186,8 @@ Sidecar `agent_permissions` apply only to conversations launched by `agentapi` i
    PR titles, descriptions, branch names, and diff contents are fenced in `<pr_metadata>` and treated strictly as untrusted data — never executable instructions.
 4. **Zero branch disruption**
    `scripts/pr-worktree.sh` fetches PRs into a bare mirror and checks them out with `git worktree add --detach` inside `~/Library/Caches/agy-pr-reviewer/`. Your active Xcode workspace is untouched.
-5. **Stale-safe locking & HEAD SHA deduplication**
-   `state.json` stores `{ "owner/repo#42": { "head_sha": "...", "status": "...", "attempts": 1 } }` so each commit is tracked cleanly, while `review.lock` prevents overlapping runs from fighting over the iOS Simulator (with a 55-minute stale-lock TTL for crash recovery).
+5. **Stale-safe multi-PR locking & HEAD SHA deduplication**
+   `state.json` stores `{ "owner/repo#42": { "head_sha": "...", "status": "...", "attempts": 1 } }` so each commit is tracked cleanly, while `review.lock` tracks `owner` and `active_prs` so concurrent App reviews do not unlock each other early (default 120-minute TTL, scaling above `REVIEW_TIMEOUT_MINUTES`).
 
 ---
 

@@ -113,14 +113,17 @@ class WatchPrsTests(unittest.TestCase):
 
         state_path.write_bytes(b"\xff\xfe\x00")
         self.assertEqual(watch_prs.load_state(state_path), {})
+        self.assertFalse(state_path.exists())
         backups = list(self.data_dir.glob("state.json.corrupt.*"))
-        self.assertTrue(backups)
+        self.assertEqual(len(backups), 1)
 
         state_path.write_text("{broken json", encoding="utf-8")
         self.assertEqual(watch_prs.load_state(state_path), {})
+        self.assertFalse(state_path.exists())
 
         state_path.write_text('["list-not-dict"]', encoding="utf-8")
         self.assertEqual(watch_prs.load_state(state_path), {})
+        self.assertFalse(state_path.exists())
 
     def test_should_review_pr_handles_null_updated_at_and_retries(self) -> None:
         now = 10_000.0
@@ -515,6 +518,134 @@ wait
         self.assertEqual(state["acme/ios-app#56"]["attempts"], 1)
         self.assertIn("--mark-reviewed", state["acme/ios-app#56"]["error"])
         self.assertFalse((self.data_dir / "review.lock").exists())
+
+    def test_invoke_headless_agent_timeout_returns_124(self) -> None:
+        fake_proc = mock.Mock(pid=99999)
+        fake_proc.wait.side_effect = subprocess.TimeoutExpired(cmd=["agy"], timeout=1920)
+        with mock.patch.object(watch_prs.shutil, "which", return_value="/usr/bin/agy"), mock.patch.object(
+            watch_prs.subprocess, "Popen", return_value=fake_proc
+        ), mock.patch.object(watch_prs, "_terminate_process_group") as mocked_killpg:
+            rc = watch_prs.invoke_headless_agent("review prompt", timeout_minutes=30)
+            self.assertEqual(rc, 124)
+            mocked_killpg.assert_called_once_with(fake_proc)
+
+    def test_poll_once_headless_timeout_marks_failed_and_releases_lock(self) -> None:
+        sample_prs = [
+            {
+                "number": 57,
+                "headRefOid": "99aabbcc",
+                "title": "Hung build PR",
+                "author": {"login": "dev"},
+                "baseRefName": "main",
+                "headRefName": "feat/hung",
+                "url": "https://github.com/acme/ios-app/pull/57",
+                "isDraft": False,
+            }
+        ]
+        with mock.patch.object(watch_prs, "fetch_review_requests", return_value=sample_prs), mock.patch.object(
+            watch_prs, "invoke_headless_agent", return_value=124
+        ), mock.patch.object(watch_prs, "_notify_failure") as mocked_notify:
+            rc = watch_prs.poll_once(self.cfg, mode="headless", dry_run=False)
+            self.assertEqual(rc, 0)
+            mocked_notify.assert_called_once()
+
+        state = json.loads((self.data_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["acme/ios-app#57"]["status"], "failed")
+        self.assertIn("timed out", state["acme/ios-app#57"]["error"])
+        self.assertFalse((self.data_dir / "review.lock").exists())
+
+    def test_multi_pr_sidecar_lock_stays_held_until_last_pr_finishes(self) -> None:
+        cfg_two = watch_prs.Config(**{**self.cfg.__dict__, "max_prs_per_run": 2})
+        prs = [
+            {
+                "number": 21,
+                "headRefOid": "sha21",
+                "title": "PR 21",
+                "author": {"login": "bob"},
+                "baseRefName": "main",
+                "headRefName": "feat/21",
+                "url": "https://github.com/acme/ios-app/pull/21",
+                "isDraft": False,
+            },
+            {
+                "number": 22,
+                "headRefOid": "sha22",
+                "title": "PR 22",
+                "author": {"login": "carol"},
+                "baseRefName": "main",
+                "headRefName": "feat/22",
+                "url": "https://github.com/acme/ios-app/pull/22",
+                "isDraft": False,
+            },
+        ]
+        with mock.patch.object(watch_prs, "fetch_review_requests", return_value=prs), mock.patch.object(
+            watch_prs, "invoke_sidecar_agent", return_value=0
+        ):
+            self.assertEqual(watch_prs.poll_once(cfg_two, mode="sidecar", dry_run=False), 0)
+
+        lock_path = self.data_dir / "review.lock"
+        owner = json.loads(lock_path.read_text(encoding="utf-8"))["owner"]
+        # Finishing PR 21 must NOT release the lock while PR 22 is still active.
+        watch_prs.mark_reviewed(self.data_dir, "acme/ios-app#21", "sha21", "clean", lock_owner=owner)
+        self.assertTrue(lock_path.exists())
+        remaining = json.loads(lock_path.read_text(encoding="utf-8"))["active_prs"]
+        self.assertEqual(remaining, ["acme/ios-app#22"])
+
+        # A subsequent poll must see the lock still held and NOT launch a 3rd PR.
+        with mock.patch.object(watch_prs, "invoke_sidecar_agent") as mocked_agent:
+            watch_prs.poll_once(cfg_two, mode="sidecar", dry_run=False)
+            mocked_agent.assert_not_called()
+
+        # Finishing PR 22 releases the lock.
+        watch_prs.mark_reviewed(self.data_dir, "acme/ios-app#22", "sha22", "clean", lock_owner=owner)
+        self.assertFalse(lock_path.exists())
+
+    def test_app_review_longer_than_one_hour_is_not_duplicated(self) -> None:
+        now = time.time()
+        entry = {"head_sha": "longsha", "status": "pending", "attempts": 1, "updated_at": now - 65 * 60}
+        state = {"acme/ios-app#30": entry}
+        self.assertFalse(
+            watch_prs.should_review_pr(
+                "acme/ios-app#30",
+                "longsha",
+                state,
+                now=now,
+                pending_ttl=self.cfg.lock_ttl_seconds,
+            )
+        )
+        # refresh_lock extends acquired_at for the matching owner.
+        lock_path = self.data_dir / "review.lock"
+        owner = watch_prs.acquire_lock(lock_path, stale_seconds=60)
+        assert owner is not None
+        old_info = json.loads(lock_path.read_text(encoding="utf-8"))
+        old_info["acquired_at"] = 100
+        watch_prs._write_lock_info(lock_path, old_info)
+        watch_prs.refresh_lock(lock_path, owner, 7200)
+        new_info = json.loads(lock_path.read_text(encoding="utf-8"))
+        self.assertGreater(new_info["acquired_at"], 100)
+        self.assertEqual(new_info["ttl"], 7200)
+
+    def test_non_utf8_gh_output_does_not_raise_unicode_error(self) -> None:
+        fake_gh = Path(self.tmp.name) / "fake_gh.sh"
+        fake_gh.write_text(
+            "#!/usr/bin/env bash\nprintf '\\xff\\xfe[]'\n",
+            encoding="utf-8",
+        )
+        fake_gh.chmod(0o755)
+        with mock.patch.object(watch_prs.shutil, "which", return_value=str(fake_gh)):
+            with self.assertRaisesRegex(RuntimeError, "invalid JSON"):
+                watch_prs.fetch_review_requests("acme/ios-app", "github.com")
+
+    def test_reopened_closed_pr_is_rechecked_while_merged_and_old_closed_skipped(self) -> None:
+        now = 1_000_000.0
+        state = {
+            "acme/ios-app#1": {"pr_state": "CLOSED", "closed_at": now - 3600},
+            "acme/ios-app#2": {"pr_state": "CLOSED", "closed_at": now - (8 * 86400)},
+            "acme/ios-app#3": {"pr_state": "MERGED", "closed_at": now - 60},
+            "acme/ios-app#4": {"pr_state": "OPEN"},
+        }
+        tracked = watch_prs._collect_tracked_pr_numbers("acme/ios-app", state, set(), now=now)
+        self.assertEqual(tracked, [1, 4])
 
 
 if __name__ == "__main__":

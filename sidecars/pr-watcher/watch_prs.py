@@ -30,13 +30,14 @@ from typing import Any
 from notify import dispatch, load_setting
 
 
-DEFAULT_STALE_LOCK_SECONDS = 55 * 60
-DEFAULT_PENDING_TTL_SECONDS = 55 * 60
+DEFAULT_STALE_LOCK_SECONDS = 120 * 60
+DEFAULT_PENDING_TTL_SECONDS = 120 * 60
 DEFAULT_GH_TIMEOUT_SECONDS = 60
 DEFAULT_REVIEW_TIMEOUT_MINUTES = 45
 HEADLESS_SUBPROCESS_GRACE_SECONDS = 120
 DEFAULT_MAX_RETRY_ATTEMPTS = 3
 DEFAULT_POLL_ERROR_COOLDOWN_SECONDS = 6 * 3600
+CLOSED_RECHECK_WINDOW_SECONDS = 7 * 86400
 
 
 @dataclass(frozen=True)
@@ -159,10 +160,10 @@ def load_config(
 def _backup_corrupt_file(path: Path, reason: str) -> None:
     backup = path.with_name(f"{path.name}.corrupt.{int(time.time())}")
     try:
-        shutil.copy2(path, backup)
-        print(f"[watch_prs] Damaged {path.name} ({reason}); backed up to {backup.name}.", file=sys.stderr)
+        path.replace(backup)
+        print(f"[watch_prs] Damaged {path.name} ({reason}); moved to {backup.name}.", file=sys.stderr)
     except OSError as exc:
-        print(f"[watch_prs] Damaged {path.name} ({reason}); backup failed: {exc}", file=sys.stderr)
+        print(f"[watch_prs] Damaged {path.name} ({reason}); move failed: {exc}", file=sys.stderr)
 
 
 def load_state(state_path: Path) -> dict[str, dict[str, Any]]:
@@ -258,6 +259,7 @@ def acquire_lock(
         "pid": os.getpid(),
         "acquired_at": int(now),
         "ttl": int(stale_seconds),
+        "active_prs": [],
     }
     try:
         fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -268,13 +270,47 @@ def acquire_lock(
         return None
 
 
+def _write_lock_info(lock_path: Path, info: dict[str, Any]) -> None:
+    tmp = lock_path.with_suffix(".lock.tmp")
+    tmp.write_text(json.dumps(info) + "\n", encoding="utf-8")
+    tmp.replace(lock_path)
+
+
+def register_active_pr(lock_path: Path, owner: str, pr_key: str) -> None:
+    if not lock_path.exists() or not owner:
+        return
+    info = _read_lock_info(lock_path)
+    if info.get("owner") != owner:
+        return
+    active = info.get("active_prs")
+    if not isinstance(active, list):
+        active = []
+    if pr_key not in active:
+        active.append(pr_key)
+    info["active_prs"] = active
+    info["acquired_at"] = int(time.time())
+    _write_lock_info(lock_path, info)
+
+
+def refresh_lock(lock_path: Path, owner: str, ttl_seconds: int) -> None:
+    if not lock_path.exists() or not owner:
+        return
+    info = _read_lock_info(lock_path)
+    if info.get("owner") != owner:
+        return
+    info["acquired_at"] = int(time.time())
+    info["ttl"] = max(_safe_int(info.get("ttl"), 0), int(ttl_seconds))
+    _write_lock_info(lock_path, info)
+
+
 def release_lock(
     lock_path: Path,
     *,
     owner: str | None = None,
+    pr_key: str | None = None,
     force: bool = False,
 ) -> bool:
-    """Release review.lock only when forced or when the caller matches the recorded owner."""
+    """Release review.lock when forced or when the last active PR for the owner finishes."""
     if not lock_path.exists():
         return False
     if not force:
@@ -283,6 +319,13 @@ def release_lock(
         info = _read_lock_info(lock_path)
         if info.get("owner") != owner:
             return False
+        active = info.get("active_prs")
+        if pr_key and isinstance(active, list) and active:
+            remaining = [item for item in active if item != pr_key]
+            if remaining:
+                info["active_prs"] = remaining
+                _write_lock_info(lock_path, info)
+                return False
     lock_path.unlink(missing_ok=True)
     return True
 
@@ -361,6 +404,8 @@ def fetch_review_requests(
             env=env,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=timeout_seconds,
         )
@@ -416,6 +461,8 @@ def fetch_pr_status(
             env=env,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=timeout_seconds,
         )
@@ -639,9 +686,9 @@ def mark_reviewed(
             "updated_at": int(time.time()),
         },
     )
-    # Only release the lock if the caller explicitly proves ownership.
+    # Only release the lock if the caller explicitly proves ownership (and last active PR finished).
     if lock_owner:
-        release_lock(data_dir / "review.lock", owner=lock_owner)
+        release_lock(data_dir / "review.lock", owner=lock_owner, pr_key=pr_key)
 
 
 def _record_failure(
@@ -668,14 +715,26 @@ def _record_failure(
     )
 
 
-def _collect_tracked_pr_numbers(repo: str, state: dict[str, dict[str, Any]], seen_numbers: set[int]) -> list[int]:
+def _collect_tracked_pr_numbers(
+    repo: str,
+    state: dict[str, dict[str, Any]],
+    seen_numbers: set[int],
+    *,
+    now: float | None = None,
+) -> list[int]:
     prefix = f"{repo}#"
+    current = time.time() if now is None else now
     tracked: list[int] = []
     for key, entry in state.items():
         if not key.startswith(prefix) or not isinstance(entry, dict):
             continue
-        if str(entry.get("pr_state") or "OPEN").upper() in ("CLOSED", "MERGED"):
+        pr_state = str(entry.get("pr_state") or "OPEN").upper()
+        if pr_state == "MERGED":
             continue
+        if pr_state == "CLOSED":
+            closed_at = _safe_float(entry.get("closed_at"), _safe_float(entry.get("updated_at"), 0.0))
+            if closed_at > 0 and (current - closed_at) > CLOSED_RECHECK_WINDOW_SECONDS:
+                continue
         try:
             num = int(key[len(prefix):])
         except ValueError:
@@ -752,8 +811,11 @@ def poll_once(cfg: Config, *, mode: str, dry_run: bool) -> int:
                 if pr_state in ("CLOSED", "MERGED"):
                     if not dry_run:
                         prev = load_state(state_path).get(pr_key, {})
-                        if isinstance(prev, dict):
-                            _update_pr_state(state_path, pr_key, {**prev, "pr_state": pr_state})
+                        if isinstance(prev, dict) and prev.get("pr_state") != pr_state:
+                            updated = {**prev, "pr_state": pr_state}
+                            if pr_state == "CLOSED":
+                                updated["closed_at"] = int(time.time())
+                            _update_pr_state(state_path, pr_key, updated)
                     continue
                 if not cfg.include_drafts and pr.get("isDraft"):
                     continue
@@ -836,6 +898,8 @@ def poll_once(cfg: Config, *, mode: str, dry_run: bool) -> int:
             if mode == "sidecar":
                 rc = invoke_sidecar_agent(prompt)
                 if rc == 0:
+                    if lock_owner:
+                        register_active_pr(lock_path, lock_owner, pr_key)
                     keep_lock = True
                     print(f"[watch_prs] Dispatched sidecar review for {pr_key} @ {head_sha[:7]}")
                 else:
@@ -847,6 +911,8 @@ def poll_once(cfg: Config, *, mode: str, dry_run: bool) -> int:
                     _record_failure(state_path, pr_key, head_sha, attempts, reason, gave_up=gave_up)
                     _notify_failure(cfg, repo, pr, reason)
             else:
+                if lock_owner:
+                    refresh_lock(lock_path, lock_owner, ttl_seconds)
                 rc = invoke_headless_agent(
                     prompt,
                     github_host=cfg.github_host,
