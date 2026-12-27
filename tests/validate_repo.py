@@ -69,11 +69,40 @@ def main() -> int:
     assert_true("${GITHUB_HOST}/${REPO}" in skill_text, "SKILL.md must pass HOST/OWNER/REPO to gh pr commands")
     assert_true("--data-dir" in skill_text, "SKILL.md must pass --data-dir to --mark-reviewed")
 
+    for required_arg in (
+        "WATCHED_REPOS",
+        "GITHUB_HOST",
+        "GITHUB_USERNAME",
+        "REVIEW_MODE",
+        "NOTIFY_CHANNEL",
+        "WEBHOOK_URL",
+        "XCODE_SCHEME",
+        "REVIEW_TIMEOUT_MINUTES",
+        "INCLUDE_DRAFTS",
+        "MAX_PRS_PER_RUN",
+        "CACHE_ROOT",
+        "COMMENT_FOOTER",
+    ):
+        assert_true(
+            any(e.get("key") == required_arg for e in arguments),
+            f"sidecar.json missing argument {required_arg}",
+        )
+
     agent_md = ROOT / "agents" / "swift-pr-reviewer.md"
     assert_true(agent_md.is_file(), "agents/swift-pr-reviewer.md missing")
     agent_text = agent_md.read_text(encoding="utf-8")
     assert_true(agent_text.startswith("---\n"), "agent markdown missing YAML frontmatter")
     assert_true("name: swift-pr-reviewer" in agent_text, "agent name mismatch")
+    assert_true("inheritMcp" not in agent_text, "remove undocumented inheritMcp from agent frontmatter")
+
+    docs_install = (ROOT / "docs" / "install.sh").read_text(encoding="utf-8")
+    assert_true("exec bash" not in docs_install, "docs/install.sh must not use exec (skips EXIT trap)")
+
+    sync_script = (ROOT / "scripts" / "sync-swift-master-skills.sh").read_text(encoding="utf-8")
+    assert_true(">/dev/null 2>&1" not in sync_script, "sync-swift-master-skills.sh must not hide git clone errors")
+
+    docs_html = (ROOT / "docs" / "index.html").read_text(encoding="utf-8")
+    assert_true("social-preview.png" in docs_html, "docs/index.html must reference social-preview.png")
 
     install_sh = (ROOT / "install.sh").read_text(encoding="utf-8")
     assert_true("agy plugin validate --strict" in install_sh, "install.sh must run strict validation")
@@ -89,6 +118,7 @@ def main() -> int:
         "docs/styles.css",
         "docs/install.sh",
         "docs/assets/social-preview.svg",
+        "docs/assets/social-preview.png",
         "launchd/com.sahinraj.swift-pr-reviewer.plist.template",
         "install.sh",
         "scripts/pr-worktree.sh",

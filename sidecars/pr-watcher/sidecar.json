@@ -74,6 +74,38 @@
         "default_value": "45",
         "placeholder": "45"
       }
+    },
+    {
+      "key": "INCLUDE_DRAFTS",
+      "description": "Set to true to also review draft pull requests (default: false).",
+      "string_arg": {
+        "default_value": "false",
+        "placeholder": "false"
+      }
+    },
+    {
+      "key": "MAX_PRS_PER_RUN",
+      "description": "Maximum review launch attempts per hourly cycle (default: 1).",
+      "string_arg": {
+        "default_value": "1",
+        "placeholder": "1"
+      }
+    },
+    {
+      "key": "CACHE_ROOT",
+      "description": "Optional custom directory for bare mirrors, worktrees, DerivedData, logs, and reviews.",
+      "string_arg": {
+        "default_value": "",
+        "placeholder": "~/Library/Caches/agy-pr-reviewer"
+      }
+    },
+    {
+      "key": "COMMENT_FOOTER",
+      "description": "Optional footer appended to review bodies (leave blank to omit).",
+      "string_arg": {
+        "default_value": "Automated pre-review via Antigravity `swift-pr-reviewer` · Final approval is manual.",
+        "placeholder": "Automated pre-review..."
+      }
     }
   ],
   "agent_permissions": {

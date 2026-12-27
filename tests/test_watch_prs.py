@@ -65,6 +65,65 @@ class NotifyTests(unittest.TestCase):
 
         self.assertFalse(notify.post_webhook("https://bad host:notaport/hook", {"text": "hi"}))
 
+    def test_env_parsing_export_inline_comments_and_empty_comment_footer(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / "config.env"
+            env_file.write_text(
+                "\n".join(
+                    [
+                        "export WATCHED_REPOS=org/app # inline comment",
+                        'COMMENT_FOOTER="" # cleared explicitly',
+                        'CUSTOM_TAG="value # keep hash"',
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            parsed = notify._parse_env_file(env_file)
+            self.assertEqual(parsed["WATCHED_REPOS"], "org/app")
+            self.assertEqual(parsed["COMMENT_FOOTER"], "")
+            self.assertEqual(parsed["CUSTOM_TAG"], "value # keep hash")
+
+            with mock.patch.object(notify, "CONFIG_ENV_PATH", env_file), mock.patch.dict(
+                os.environ, {}, clear=False
+            ):
+                os.environ.pop("COMMENT_FOOTER", None)
+                self.assertEqual(notify.load_setting_preserve_empty("COMMENT_FOOTER", "fallback"), "")
+
+    def test_webhook_http_delivery_success_and_error(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+
+        received: list[dict[str, object]] = []
+        status_code = [202]
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length).decode("utf-8")
+                received.append(json.loads(body))
+                self.send_response(status_code[0])
+                self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{port}/hook"
+            payload = notify.build_teams_payload("Ready", "All passed", "https://github.com/a/b/pull/1", "clean")
+            self.assertTrue(notify.post_webhook(url, payload))
+            self.assertEqual(received[0]["type"], "message")
+
+            status_code[0] = 500
+            self.assertFalse(notify.post_webhook(url, payload))
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_dispatch_dry_run(self) -> None:
         res = notify.dispatch(
             channels=["macos", "slack"],

@@ -172,6 +172,63 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("cannot run install.sh from inside", proc.stderr)
         self.assertTrue(copied_install.is_file())
 
+    def test_reinstall_preserves_synced_skills_and_custom_cache_root_purge(self) -> None:
+        custom_cache = Path(self.tmp.name) / "my-custom-cache"
+        env = self._env()
+        env["CACHE_ROOT"] = str(custom_cache)
+        _make_fake_bin(self.bin_dir, "agy", "exit 0")
+
+        proc = subprocess.run(
+            ["bash", str(REPO_ROOT / "install.sh")],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        plugin_dest = self.home / ".gemini" / "config" / "plugins" / "swift-pr-reviewer"
+        self.assertTrue((custom_cache / "worktrees").is_dir())
+        sidecar = json.loads((plugin_dest / "sidecars" / "pr-watcher" / "sidecar.json").read_text())
+        self.assertEqual(sidecar["agent_permissions"]["workspace_uris"], [custom_cache.resolve().as_uri()])
+
+        # Simulate a synced external skill from ios-swift-master-copilot.
+        synced_skill = plugin_dest / "skills" / "swift-concurrency" / "SKILL.md"
+        synced_skill.parent.mkdir(parents=True)
+        synced_skill.write_text("synced", encoding="utf-8")
+
+        # Reinstall WITHOUT --with-swift-master must preserve synced skill.
+        proc2 = subprocess.run(
+            ["bash", str(REPO_ROOT / "install.sh")],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+        self.assertTrue(synced_skill.is_file())
+
+        # Create state, sidecar data, logs, and config.env to verify full purge.
+        state_dir = self.home / ".local" / "state" / "swift-pr-reviewer"
+        sidecar_data = self.home / ".gemini" / "antigravity" / "sidecar_data" / "swift-pr-reviewer"
+        log_out = self.home / "Library" / "Logs" / "swift-pr-reviewer.log"
+        log_err = self.home / "Library" / "Logs" / "swift-pr-reviewer.err.log"
+        config_env = self.home / ".config" / "swift-pr-reviewer" / "config.env"
+        for d in (state_dir, sidecar_data, log_out.parent, config_env.parent):
+            d.mkdir(parents=True, exist_ok=True)
+        log_out.write_text("out", encoding="utf-8")
+        log_err.write_text("err", encoding="utf-8")
+        config_env.write_text(f'CACHE_ROOT="{custom_cache}"\n', encoding="utf-8")
+
+        subprocess.run(
+            ["bash", str(plugin_dest / "scripts" / "uninstall.sh"), "--purge-cache"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        for gone in (plugin_dest, custom_cache, state_dir, sidecar_data, log_out, log_err, config_env):
+            self.assertFalse(gone.exists(), f"Expected removed on --purge-cache: {gone}")
+
     def test_pr_worktree_prepare_stdout_is_only_path(self) -> None:
         upstream = Path(self.tmp.name) / "upstream"
         upstream.mkdir()

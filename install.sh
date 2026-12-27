@@ -12,7 +12,6 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 PLUGIN_NAME="swift-pr-reviewer"
 PLUGINS_PARENT="${HOME}/.gemini/config/plugins"
 PLUGIN_DEST="${PLUGINS_PARENT}/${PLUGIN_NAME}"
-CACHE_ROOT="${HOME}/Library/Caches/agy-pr-reviewer"
 CONFIG_DIR="${HOME}/.config/swift-pr-reviewer"
 CONFIG_ENV="${CONFIG_DIR}/config.env"
 PLIST_TEMPLATE="${REPO_ROOT}/launchd/com.sahinraj.swift-pr-reviewer.plist.template"
@@ -88,6 +87,17 @@ if [ "$SRC_REAL" = "$DEST_REAL" ] || [[ "$SRC_REAL" == "${DEST_REAL}/"* ]]; then
   exit 1
 fi
 
+# Honor custom CACHE_ROOT from env -> config.env -> Antigravity config.json.
+CACHE_ROOT="$(
+  python3 - "$REPO_ROOT/sidecars/pr-watcher" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import notify
+print(Path(notify.load_setting("CACHE_ROOT", str(Path.home() / "Library" / "Caches" / "agy-pr-reviewer"))).expanduser())
+PY
+)"
+
 if [ "$DRY_RUN" = true ]; then
   echo "==> Dry run complete. Would install plugin to: $PLUGIN_DEST"
   echo "    Would create cache directories under: $CACHE_ROOT"
@@ -121,6 +131,16 @@ rm -rf \
 if [ "$WITH_SWIFT_MASTER" = true ]; then
   echo "==> Syncing Swift Master skills"
   bash "$STAGE_DIR/scripts/sync-swift-master-skills.sh"
+elif [ -d "$PLUGIN_DEST/skills" ]; then
+  # Preserve previously synced external skills (e.g. ios-swift-master) across reinstalls.
+  for existing_skill in "$PLUGIN_DEST/skills"/*; do
+    [ -d "$existing_skill" ] || continue
+    skill_name="$(basename "$existing_skill")"
+    if [ ! -d "$STAGE_DIR/skills/$skill_name" ]; then
+      cp -R "$existing_skill" "$STAGE_DIR/skills/$skill_name"
+      echo "  [kept] synced skill: $skill_name"
+    fi
+  done
 fi
 
 # Inject the user's actual cache workspace URI and resolved plugin path into sidecar.json.

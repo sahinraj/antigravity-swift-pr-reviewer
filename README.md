@@ -132,7 +132,9 @@ cd antigravity-swift-pr-reviewer
 
 ## Configuration Reference
 
-Settings resolve in this order: **Environment variables → `~/.config/swift-pr-reviewer/config.env` → `~/.gemini/config/config.json` (`argumentValues`)**. Empty values (such as the default `WATCHED_REPOS=""` created by `--headless`) are skipped so App settings are never overridden.
+Settings resolve in this order: **Environment variables → `~/.config/swift-pr-reviewer/config.env` → `~/.gemini/config/config.json` (`argumentValues`)**. Empty values (such as unconfigured `WATCHED_REPOS`) are skipped so App settings are never overridden — except `COMMENT_FOOTER`, which honors an explicit empty string (`COMMENT_FOOTER=""`) to omit the footer. Both `export KEY=value` and trailing `# comments` are supported in `config.env`.
+
+App sidecar and headless `launchd` modes share `~/.local/state/swift-pr-reviewer` (override with `STATE_DIR`) so a PR is not reviewed twice if you switch modes.
 
 | Key | Default | Description |
 | :--- | :--- | :--- |
@@ -208,8 +210,8 @@ python3 ~/.gemini/config/plugins/swift-pr-reviewer/sidecars/pr-watcher/notify.py
 ## Uninstall
 
 ```bash
-./scripts/uninstall.sh                # Keeps worktree/DerivedData cache and config.env
-./scripts/uninstall.sh --purge-cache  # Removes plugin, launchd agent, cache, and config.env
+./scripts/uninstall.sh                # Keeps cache, state, logs, and config.env
+./scripts/uninstall.sh --purge-cache  # Removes plugin, launchd agent, cache, state, sidecar data, logs, and config.env
 ```
 
 ---

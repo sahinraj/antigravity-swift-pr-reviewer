@@ -9,9 +9,9 @@ permissions:
   contents: read
 
 jobs:
-  validate:
+  validate-linux:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
@@ -21,9 +21,32 @@ jobs:
           python-version: "3.12"
       - name: Check shell syntax
         run: bash -n install.sh docs/install.sh scripts/*.sh
+      - name: Run ShellCheck
+        run: shellcheck install.sh docs/install.sh scripts/*.sh
       - name: Validate plugin manifests and structure
         run: python3 tests/validate_repo.py
-      - name: Run Python unit tests
+      - name: Run Python unit and integration tests
         run: python3 -m unittest discover -s tests -v
+      - name: Dry-run installer check
+        run: bash install.sh --dry-run
+
+  validate-macos:
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.9"
+      - name: Check shell syntax
+        run: bash -n install.sh docs/install.sh scripts/*.sh
+      - name: Validate plugin manifests and structure (Python 3.9)
+        run: python3 tests/validate_repo.py
+      - name: Run Python unit and integration tests (Python 3.9)
+        run: python3 -m unittest discover -s tests -v
+      - name: Test Apple system python3 compatibility
+        run: /usr/bin/python3 tests/validate_repo.py && /usr/bin/python3 -m unittest discover -s tests -v
       - name: Dry-run installer check
         run: bash install.sh --dry-run
