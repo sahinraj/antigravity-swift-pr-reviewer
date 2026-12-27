@@ -144,6 +144,69 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("cannot run install.sh from inside", proc.stderr)
         self.assertTrue(copied_install.is_file())
 
+    def test_pr_worktree_prepare_stdout_is_only_path(self) -> None:
+        upstream = Path(self.tmp.name) / "upstream"
+        upstream.mkdir()
+        git_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        subprocess.run(["git", "init", "-b", "main", str(upstream)], env=git_env, check=True, capture_output=True)
+        (upstream / "README.md").write_text("hello\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(upstream), "add", "README.md"], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(upstream), "commit", "-m", "init"], env=git_env, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(upstream), "update-ref", "refs/pull/42/head", "HEAD"],
+            env=git_env,
+            check=True,
+        )
+
+        cache_root = Path(self.tmp.name) / "cache"
+        bare_dir = cache_root / "bare" / "acme__app.git"
+        bare_dir.parent.mkdir(parents=True)
+        subprocess.run(["git", "clone", "--bare", str(upstream), str(bare_dir)], check=True, capture_output=True)
+
+        proc = subprocess.run(
+            [
+                "bash",
+                str(REPO_ROOT / "scripts" / "pr-worktree.sh"),
+                "prepare",
+                "github.com",
+                "acme/app",
+                "42",
+                "main",
+                str(cache_root),
+            ],
+            env=self._env(),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        lines = [line for line in proc.stdout.splitlines() if line.strip()]
+        self.assertEqual(len(lines), 1, f"Expected single path on stdout, got: {proc.stdout!r}")
+        worktree_path = Path(lines[0])
+        self.assertTrue(worktree_path.is_dir())
+        self.assertTrue((worktree_path / "README.md").is_file())
+
+        subprocess.run(
+            [
+                "bash",
+                str(REPO_ROOT / "scripts" / "pr-worktree.sh"),
+                "cleanup",
+                "acme/app",
+                "42",
+                str(cache_root),
+            ],
+            env=self._env(),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertFalse(worktree_path.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

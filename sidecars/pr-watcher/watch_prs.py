@@ -33,6 +33,7 @@ DEFAULT_PENDING_TTL_SECONDS = 55 * 60
 DEFAULT_GH_TIMEOUT_SECONDS = 60
 DEFAULT_REVIEW_TIMEOUT_MINUTES = 45
 HEADLESS_SUBPROCESS_GRACE_SECONDS = 120
+DEFAULT_MAX_RETRY_ATTEMPTS = 3
 
 
 @dataclass(frozen=True)
@@ -52,6 +53,7 @@ class Config:
     plugin_dir: Path
     gh_timeout_seconds: int = DEFAULT_GH_TIMEOUT_SECONDS
     review_timeout_minutes: int = DEFAULT_REVIEW_TIMEOUT_MINUTES
+    max_retry_attempts: int = DEFAULT_MAX_RETRY_ATTEMPTS
 
 
 def default_data_dir() -> Path:
@@ -90,6 +92,10 @@ def load_config(
         load_setting("REVIEW_TIMEOUT_MINUTES", str(DEFAULT_REVIEW_TIMEOUT_MINUTES)),
         DEFAULT_REVIEW_TIMEOUT_MINUTES,
     )
+    max_retry_attempts = _parse_positive_int(
+        load_setting("MAX_RETRY_ATTEMPTS", str(DEFAULT_MAX_RETRY_ATTEMPTS)),
+        DEFAULT_MAX_RETRY_ATTEMPTS,
+    )
 
     review_mode = load_setting("REVIEW_MODE", "draft").strip().lower()
     if review_mode not in ("dry-run", "draft", "comment"):
@@ -114,6 +120,7 @@ def load_config(
         plugin_dir=plugin_dir,
         gh_timeout_seconds=gh_timeout,
         review_timeout_minutes=review_timeout_minutes,
+        max_retry_attempts=max_retry_attempts,
     )
 
 
@@ -167,8 +174,9 @@ def should_review_pr(
     *,
     now: float | None = None,
     pending_ttl: int = DEFAULT_PENDING_TTL_SECONDS,
+    max_attempts: int = DEFAULT_MAX_RETRY_ATTEMPTS,
 ) -> bool:
-    """Return True if this PR/HEAD SHA has not been reviewed or is no longer actively pending."""
+    """Return True if this PR/HEAD SHA is new, retryable after failure, or expired pending."""
     if not head_sha:
         return False
     entry = state.get(pr_key)
@@ -176,10 +184,14 @@ def should_review_pr(
         return True
     if entry.get("head_sha") != head_sha:
         return True
-    if entry.get("status") == "pending":
-        started_at = float(entry.get("updated_at", 0))
+    status = entry.get("status")
+    attempts = int(entry.get("attempts") or 0)
+    if status == "failed":
+        return attempts < max_attempts
+    if status == "pending":
+        started_at = float(entry.get("updated_at") or 0)
         current = time.time() if now is None else now
-        return (current - started_at) > pending_ttl
+        return (current - started_at) > pending_ttl and attempts < max_attempts
     return False
 
 
@@ -425,7 +437,12 @@ def poll_once(cfg: Config, *, mode: str, dry_run: bool) -> int:
                     if author.lower() == cfg.github_username.lower():
                         continue
 
-                if not should_review_pr(pr_key, head_sha, state):
+                if not should_review_pr(
+                    pr_key,
+                    head_sha,
+                    state,
+                    max_attempts=cfg.max_retry_attempts,
+                ):
                     continue
 
                 prompt = build_review_prompt(repo, pr, cfg)

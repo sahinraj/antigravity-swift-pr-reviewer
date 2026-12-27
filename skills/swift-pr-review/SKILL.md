@@ -28,6 +28,9 @@ Never check out PR branches in the user's primary working directory. Use the bun
 
 ```bash
 CACHE_ROOT="${CACHE_ROOT:-$HOME/Library/Caches/agy-pr-reviewer}"
+REPO_SLUG="${REPO//\//__}"
+DERIVED_DATA="$CACHE_ROOT/DerivedData/$REPO_SLUG"
+mkdir -p "$DERIVED_DATA" "$CACHE_ROOT/logs" "$CACHE_ROOT/reviews"
 WORKTREE_DIR="$("$PLUGIN_DIR/scripts/pr-worktree.sh" prepare "$GITHUB_HOST" "$REPO" "$PR_NUMBER" "$BASE_REF" "$CACHE_ROOT")"
 ```
 

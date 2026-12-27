@@ -38,13 +38,13 @@ case "$ACTION" in
 
     export GH_HOST="$GITHUB_HOST"
     if [ ! -d "$BARE_DIR" ]; then
-      gh repo clone "${GITHUB_HOST}/${REPO}" "$BARE_DIR" -- --bare
+      gh repo clone "${GITHUB_HOST}/${REPO}" "$BARE_DIR" -- --bare >&2
     fi
 
-    git -C "$BARE_DIR" fetch origin "pull/${PR_NUMBER}/head:refs/remotes/pr/${PR_NUMBER}" --force
-    git -C "$BARE_DIR" fetch origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}" --force
-    git -C "$BARE_DIR" worktree remove "$WORKTREE_DIR" --force 2>/dev/null || true
-    git -C "$BARE_DIR" worktree add --detach "$WORKTREE_DIR" "refs/remotes/pr/${PR_NUMBER}"
+    git -C "$BARE_DIR" fetch origin "pull/${PR_NUMBER}/head:refs/remotes/pr/${PR_NUMBER}" --force >&2
+    git -C "$BARE_DIR" fetch origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}" --force >&2
+    git -C "$BARE_DIR" worktree remove "$WORKTREE_DIR" --force >&2 2>/dev/null || true
+    git -C "$BARE_DIR" worktree add --quiet --detach "$WORKTREE_DIR" "refs/remotes/pr/${PR_NUMBER}" >&2
 
     echo "$WORKTREE_DIR"
     ;;

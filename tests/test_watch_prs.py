@@ -98,6 +98,13 @@ class WatchPrsTests(unittest.TestCase):
         self.assertFalse(watch_prs.should_review_pr("acme/ios-app#1", "sha2", state, now=now + 60, pending_ttl=300))
         self.assertTrue(watch_prs.should_review_pr("acme/ios-app#1", "sha2", state, now=now + 301, pending_ttl=300))
 
+        state["acme/ios-app#1"] = {"head_sha": "sha2", "status": "failed", "attempts": 1, "updated_at": now}
+        self.assertTrue(watch_prs.should_review_pr("acme/ios-app#1", "sha2", state, now=now, max_attempts=3))
+
+        state["acme/ios-app#1"] = {"head_sha": "sha2", "status": "failed", "attempts": 3, "updated_at": now}
+        self.assertFalse(watch_prs.should_review_pr("acme/ios-app#1", "sha2", state, now=now, max_attempts=3))
+        self.assertTrue(watch_prs.should_review_pr("acme/ios-app#1", "sha3", state, now=now, max_attempts=3))
+
     def test_lock_acquire_and_stale_recovery(self) -> None:
         lock_path = self.data_dir / "review.lock"
         self.assertTrue(watch_prs.acquire_lock(lock_path, stale_seconds=60))
