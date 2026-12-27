@@ -191,6 +191,67 @@ if [ -n "$BACKUP_DIR" ] && [ -d "$BACKUP_DIR" ]; then
   rm -rf "$BACKUP_DIR"
 fi
 
+# Migrate legacy v1.0.0 config.env on both App and --headless upgrades when WATCHED_REPOS is still placeholders.
+if [ -f "$CONFIG_ENV" ]; then
+  python3 - "$REPO_ROOT/sidecars/pr-watcher" "$CONFIG_ENV" <<'PY'
+import os
+import stat
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+import notify
+
+config_path = Path(sys.argv[2])
+env_vals = notify._parse_env_file(config_path)
+if not notify.is_placeholder_repos(env_vals.get("WATCHED_REPOS", "")):
+    raise SystemExit(0)
+
+try:
+    content = config_path.read_text(encoding="utf-8")
+except (UnicodeDecodeError, OSError):
+    raise SystemExit(0)
+
+changed = False
+commented_keys = []
+new_lines = []
+for line in content.splitlines(keepends=True):
+    stripped = line.strip()
+    if stripped and not stripped.startswith("#"):
+        body = stripped[len("export "):].strip() if stripped.startswith("export ") else stripped
+        if "=" in body:
+            key, val = body.split("=", 1)
+            key = key.strip()
+            parsed = notify._strip_inline_comment(val.strip())
+            if len(parsed) >= 2 and parsed[0] == parsed[-1] and parsed[0] in ("'", '"'):
+                parsed = parsed[1:-1]
+            is_legacy_repo = key == "WATCHED_REPOS" and notify.is_placeholder_repos(parsed)
+            is_legacy_default = key in notify.LEGACY_V1_DEFAULTS and parsed == notify.LEGACY_V1_DEFAULTS[key]
+            if is_legacy_repo or is_legacy_default:
+                new_lines.append("# " + line)
+                commented_keys.append(key)
+                changed = True
+                continue
+    new_lines.append(line)
+
+if changed:
+    mode = stat.S_IMODE(config_path.stat().st_mode)
+    fd, tmp_name = tempfile.mkstemp(prefix=f"{config_path.name}.", suffix=".tmp", dir=str(config_path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.writelines(new_lines)
+        os.chmod(tmp_name, mode)
+        Path(tmp_name).replace(config_path)
+    except Exception:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+    print(
+        f"  Commented out legacy v1.0.0 defaults in config.env ({', '.join(commented_keys)}) so App settings apply."
+    )
+PY
+fi
+
 LAUNCHD_LOADED=false
 if [ "$HEADLESS" = true ]; then
   echo "==> Staging headless macOS launchd fallback"
@@ -214,55 +275,6 @@ if [ "$HEADLESS" = true ]; then
 EOF
     chmod 600 "$CONFIG_ENV"
     echo "  Created $CONFIG_ENV — uncomment WATCHED_REPOS before loading launchd."
-  else
-    # Comment out legacy v1.0.0 placeholder WATCHED_REPOS so App settings aren't overridden (#18).
-    python3 - "$REPO_ROOT/sidecars/pr-watcher" "$CONFIG_ENV" <<'PY'
-import os
-import stat
-import sys
-import tempfile
-from pathlib import Path
-
-sys.path.insert(0, sys.argv[1])
-import notify
-
-config_path = Path(sys.argv[2])
-try:
-    content = config_path.read_text(encoding="utf-8")
-except (UnicodeDecodeError, OSError):
-    raise SystemExit(0)
-
-changed = False
-new_lines = []
-for line in content.splitlines(keepends=True):
-    stripped = line.strip()
-    if stripped and not stripped.startswith("#"):
-        body = stripped[len("export "):].strip() if stripped.startswith("export ") else stripped
-        if "=" in body:
-            key, val = body.split("=", 1)
-            if key.strip() == "WATCHED_REPOS":
-                parsed = notify._strip_inline_comment(val.strip())
-                if len(parsed) >= 2 and parsed[0] == parsed[-1] and parsed[0] in ("'", '"'):
-                    parsed = parsed[1:-1]
-                if notify.is_placeholder_repos(parsed):
-                    new_lines.append("# " + line)
-                    changed = True
-                    continue
-    new_lines.append(line)
-
-if changed:
-    mode = stat.S_IMODE(config_path.stat().st_mode)
-    fd, tmp_name = tempfile.mkstemp(prefix=f"{config_path.name}.", suffix=".tmp", dir=str(config_path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.writelines(new_lines)
-        os.chmod(tmp_name, mode)
-        Path(tmp_name).replace(config_path)
-    except Exception:
-        Path(tmp_name).unlink(missing_ok=True)
-        raise
-    print("  Commented out legacy v1.0.0 placeholder WATCHED_REPOS in config.env so App settings apply.")
-PY
   fi
 
   # Render outside ~/Library/LaunchAgents so macOS cannot auto-load an unconfigured agent at login (#19).

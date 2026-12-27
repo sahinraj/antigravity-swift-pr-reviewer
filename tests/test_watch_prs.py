@@ -881,13 +881,33 @@ wait
     def test_placeholder_repos_fall_back_to_app_config(self) -> None:
         env_file = Path(self.tmp.name) / "config.env"
         agy_cfg = Path(self.tmp.name) / "config.json"
-        env_file.write_text('WATCHED_REPOS="owner/repo-one,owner/repo-two"\n', encoding="utf-8")
+        env_file.write_text(
+            "\n".join(
+                [
+                    'WATCHED_REPOS="owner/repo-one,owner/repo-two"',
+                    'GITHUB_HOST="github.com"',
+                    'REVIEW_MODE="draft"',
+                    'NOTIFY_CHANNEL="macos"',
+                    'INCLUDE_DRAFTS="false"',
+                    'MAX_PRS_PER_RUN="1"',
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
         agy_cfg.write_text(
             json.dumps(
                 {
                     "sidecars": {
                         "swift-pr-reviewer/pr-watcher": {
-                            "argumentValues": {"WATCHED_REPOS": "real/ios-app"}
+                            "argumentValues": {
+                                "WATCHED_REPOS": "real/ios-app",
+                                "GITHUB_HOST": "ghe.example.com",
+                                "REVIEW_MODE": "dry-run",
+                                "NOTIFY_CHANNEL": "slack",
+                                "INCLUDE_DRAFTS": "true",
+                                "MAX_PRS_PER_RUN": "2",
+                            }
                         }
                     }
                 }
@@ -897,12 +917,20 @@ wait
         with mock.patch.object(notify, "CONFIG_ENV_PATH", env_file), mock.patch.object(
             notify, "AGY_CONFIG_PATH", agy_cfg
         ), mock.patch.dict(os.environ, {"WATCHED_REPOS": "owner/repo-one,owner/repo-two"}, clear=False):
+            for key in ("GITHUB_HOST", "REVIEW_MODE", "NOTIFY_CHANNEL", "INCLUDE_DRAFTS", "MAX_PRS_PER_RUN"):
+                os.environ.pop(key, None)
             self.assertEqual(notify.load_watched_repos(), "real/ios-app")
+            self.assertEqual(notify.load_setting("GITHUB_HOST"), "ghe.example.com")
+            self.assertEqual(notify.load_setting("REVIEW_MODE"), "dry-run")
+            self.assertEqual(notify.load_setting("NOTIFY_CHANNEL"), "slack")
+            self.assertEqual(notify.load_setting("INCLUDE_DRAFTS"), "true")
+            self.assertEqual(notify.load_setting("MAX_PRS_PER_RUN"), "2")
 
-            # A real repo list containing one custom repo must not be ignored.
-            env_file.write_text('WATCHED_REPOS="owner/repo-one,real/other"\n', encoding="utf-8")
+            # A real repo list (or non-default override) in config.env must still win over App settings.
+            env_file.write_text('WATCHED_REPOS="owner/repo-one,real/other"\nREVIEW_MODE="draft"\n', encoding="utf-8")
             os.environ.pop("WATCHED_REPOS", None)
             self.assertEqual(notify.load_watched_repos(), "owner/repo-one,real/other")
+            self.assertEqual(notify.load_setting("REVIEW_MODE"), "draft")
 
     def test_heartbeat_prevents_relaunch_past_two_hours_and_respects_state(self) -> None:
         now = int(time.time())

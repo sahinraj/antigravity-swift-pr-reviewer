@@ -90,6 +90,16 @@ def _load_agy_sidecar_args(path: Path) -> dict[str, str]:
 
 
 PLACEHOLDER_REPOS = frozenset({"owner/repo-one", "owner/repo-two"})
+LEGACY_V1_DEFAULTS: dict[str, str] = {
+    "GITHUB_HOST": "github.com",
+    "GITHUB_USERNAME": "",
+    "REVIEW_MODE": "draft",
+    "NOTIFY_CHANNEL": "macos",
+    "WEBHOOK_URL": "",
+    "XCODE_SCHEME": "",
+    "INCLUDE_DRAFTS": "false",
+    "MAX_PRS_PER_RUN": "1",
+}
 
 
 def is_placeholder_repos(value: str) -> bool:
@@ -120,8 +130,11 @@ def load_setting(key: str, default: str = "") -> str:
     if key in os.environ and os.environ[key] != "":
         return os.environ[key]
     env_vals = _parse_env_file(CONFIG_ENV_PATH)
+    legacy_unconfigured = is_placeholder_repos(env_vals.get("WATCHED_REPOS", ""))
     if key in env_vals and env_vals[key] != "":
-        return env_vals[key]
+        # Ignore unmodified v1.0.0 template defaults when config.env still has placeholder repos.
+        if not (legacy_unconfigured and env_vals[key] == LEGACY_V1_DEFAULTS.get(key)):
+            return env_vals[key]
     agy_vals = _load_agy_sidecar_args(AGY_CONFIG_PATH)
     if key in agy_vals and agy_vals[key] != "":
         return agy_vals[key]

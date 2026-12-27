@@ -110,7 +110,7 @@ class InstallerTests(unittest.TestCase):
             },
         )
 
-        # Legacy v1.0.0 placeholder config.env must NOT trigger launchctl load or override App repos (#18, #19).
+        # Legacy v1.0.0 --headless config.env must NOT trigger launchctl load or override ANY App setting (#18, #19).
         config_env = self.home / ".config" / "swift-pr-reviewer" / "config.env"
         self.assertTrue(config_env.is_file())
         plist_dest = self.home / "Library" / "LaunchAgents" / "com.sahinraj.swift-pr-reviewer.plist"
@@ -118,10 +118,25 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse(plist_dest.exists())
         self.assertTrue(plist_stage.is_file())
 
+        legacy_v1_env = "\n".join(
+            [
+                "# Swift PR Auto-Reviewer configuration (headless launchd mode)",
+                'WATCHED_REPOS="owner/repo-one,owner/repo-two"',
+                'GITHUB_HOST="github.com"',
+                'GITHUB_USERNAME=""',
+                'REVIEW_MODE="draft"',
+                'NOTIFY_CHANNEL="macos"',
+                'WEBHOOK_URL=""',
+                'XCODE_SCHEME=""',
+                'INCLUDE_DRAFTS="false"',
+                'MAX_PRS_PER_RUN="1"',
+            ]
+        ) + "\n"
+
         # Pre-create a stale LaunchAgents plist to confirm reinstall removes and unloads it when unconfigured.
         plist_dest.parent.mkdir(parents=True, exist_ok=True)
         plist_dest.write_text("<plist/>", encoding="utf-8")
-        config_env.write_text('WATCHED_REPOS="owner/repo-one,owner/repo-two"\n', encoding="utf-8")
+        config_env.write_text(legacy_v1_env, encoding="utf-8")
         config_env.chmod(0o600)
         self.fake_log.write_text("", encoding="utf-8")
         proc2 = subprocess.run(
@@ -139,18 +154,31 @@ class InstallerTests(unittest.TestCase):
         self.assertTrue(plist_stage.is_file())
         self.assertIn(f'cp "{plist_stage}" "{plist_dest}"', proc2.stdout)
 
-        # Placeholder line must be commented out while preserving 0600 permissions.
+        # All unmodified v1.0.0 default lines must be commented out while preserving 0600 permissions.
         upgraded_env = config_env.read_text(encoding="utf-8")
-        self.assertIn('# WATCHED_REPOS="owner/repo-one,owner/repo-two"', upgraded_env)
+        for expected_commented in (
+            '# WATCHED_REPOS="owner/repo-one,owner/repo-two"',
+            '# GITHUB_HOST="github.com"',
+            '# GITHUB_USERNAME=""',
+            '# REVIEW_MODE="draft"',
+            '# NOTIFY_CHANNEL="macos"',
+            '# WEBHOOK_URL=""',
+            '# XCODE_SCHEME=""',
+            '# INCLUDE_DRAFTS="false"',
+            '# MAX_PRS_PER_RUN="1"',
+        ):
+            self.assertIn(expected_commented, upgraded_env)
         self.assertEqual(stat.S_IMODE(config_env.stat().st_mode), 0o600)
 
-        # Loaded repos after upgrade must be the App's real/ios-app, not placeholders.
+        # ALL App settings (not just repos) must win over the migrated v1.0.0 file.
         check_after = subprocess.run(
             [
                 "python3",
                 "-c",
                 "import json, sys; sys.path.insert(0, sys.argv[1]); import watch_prs; "
-                "print(json.dumps(watch_prs.load_config().watched_repos))",
+                "c = watch_prs.load_config(); "
+                "print(json.dumps({'repos': c.watched_repos, 'host': c.github_host, 'mode': c.review_mode, "
+                "'notify': c.notify_channel, 'drafts': c.include_drafts, 'max_prs': c.max_prs_per_run}))",
                 str(plugin_dest / "sidecars" / "pr-watcher"),
             ],
             env=self._env(),
@@ -158,10 +186,38 @@ class InstallerTests(unittest.TestCase):
             text=True,
             check=True,
         )
-        self.assertEqual(json.loads(check_after.stdout), ["real/ios-app"])
+        self.assertEqual(
+            json.loads(check_after.stdout),
+            {
+                "repos": ["real/ios-app"],
+                "host": "ghe.example.com",
+                "mode": "dry-run",
+                "notify": "slack",
+                "drafts": False,
+                "max_prs": 1,
+            },
+        )
 
-        # Real WATCHED_REPOS must be left untouched and install + load LaunchAgents plist.
-        config_env.write_text('WATCHED_REPOS="org/real-app"\n', encoding="utf-8")
+        # Plain install.sh (without --headless) must also migrate a stale v1.0.0 file while keeping custom overrides.
+        config_env.write_text(
+            legacy_v1_env.replace('GITHUB_HOST="github.com"', 'GITHUB_HOST="custom.ghe.internal"'),
+            encoding="utf-8",
+        )
+        proc_app = subprocess.run(
+            ["bash", str(REPO_ROOT / "install.sh")],
+            env=self._env(),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_app.returncode, 0, proc_app.stderr)
+        migrated_app_env = config_env.read_text(encoding="utf-8")
+        self.assertIn('# REVIEW_MODE="draft"', migrated_app_env)
+        self.assertIn('\nGITHUB_HOST="custom.ghe.internal"\n', migrated_app_env)
+
+        # Real WATCHED_REPOS must be left untouched (including REVIEW_MODE="draft") and load LaunchAgents plist.
+        real_env = 'WATCHED_REPOS="org/real-app"\nREVIEW_MODE="draft"\n'
+        config_env.write_text(real_env, encoding="utf-8")
         self.fake_log.write_text("", encoding="utf-8")
         proc3 = subprocess.run(
             ["bash", str(REPO_ROOT / "install.sh"), "--headless"],
@@ -171,7 +227,7 @@ class InstallerTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc3.returncode, 0, proc3.stderr)
-        self.assertEqual(config_env.read_text(encoding="utf-8"), 'WATCHED_REPOS="org/real-app"\n')
+        self.assertEqual(config_env.read_text(encoding="utf-8"), real_env)
         self.assertTrue(plist_dest.is_file())
         self.assertIn("launchctl load", self.fake_log.read_text(encoding="utf-8"))
 
