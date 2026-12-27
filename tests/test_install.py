@@ -219,6 +219,34 @@ class InstallerTests(unittest.TestCase):
         self.assertTrue(worktree_path.is_dir())
         self.assertTrue((worktree_path / "README.md").is_file())
 
+        # Advance upstream main and confirm pr-worktree.sh updates refs/remotes/origin/main (#13).
+        (upstream / "README.md").write_text("updated\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(upstream), "add", "README.md"], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(upstream), "commit", "-m", "second"], env=git_env, check=True, capture_output=True)
+        upstream_head = subprocess.check_output(
+            ["git", "-C", str(upstream), "rev-parse", "main"], text=True
+        ).strip()
+        subprocess.run(
+            [
+                "bash",
+                str(REPO_ROOT / "scripts" / "pr-worktree.sh"),
+                "prepare",
+                "github.com",
+                "acme/app",
+                "42",
+                "main",
+                str(cache_root),
+            ],
+            env=self._env(),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        mirror_base = subprocess.check_output(
+            ["git", "-C", str(bare_dir), "rev-parse", "refs/remotes/origin/main"], text=True
+        ).strip()
+        self.assertEqual(mirror_base, upstream_head)
+
         subprocess.run(
             [
                 "bash",

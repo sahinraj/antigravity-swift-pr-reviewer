@@ -7,6 +7,7 @@ Stdlib-only so no pip installs are required on developer Macs or build agents.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import shutil
@@ -26,7 +27,12 @@ def _parse_env_file(path: Path) -> dict[str, str]:
     values: dict[str, str] = {}
     if not path.is_file():
         return values
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
+    try:
+        content = path.read_text(encoding="utf-8")
+    except (UnicodeDecodeError, OSError) as exc:
+        print(f"[notify] Could not read {path}: {exc}", file=sys.stderr)
+        return values
+    for raw_line in content.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -41,7 +47,9 @@ def _load_agy_sidecar_args(path: Path) -> dict[str, str]:
         return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, OSError):
+        return {}
+    if not isinstance(data, dict):
         return {}
     sidecars = data.get("sidecars")
     if not isinstance(sidecars, dict):
@@ -79,14 +87,15 @@ def escape_applescript_string(text: str) -> str:
 def format_notification(status: str, repo: str, pr: str, title: str, summary: str) -> tuple[str, str]:
     """Return (heading, body) for a review outcome."""
     normalized = status.strip().lower()
+    suffix = f"{repo}#{pr}" if pr else repo
     if normalized == "clean":
-        heading = f"Ready for Review: {repo}#{pr}"
+        heading = f"Ready for Review: {suffix}"
     elif normalized == "issues":
-        heading = f"Review Posted: {repo}#{pr}"
+        heading = f"Review Posted: {suffix}"
     elif normalized == "blocked":
-        heading = f"Review Blocked: {repo}#{pr}"
+        heading = f"Review Blocked: {suffix}"
     else:
-        heading = f"PR Review Update: {repo}#{pr}"
+        heading = f"PR Review Update: {suffix}"
 
     body = f"{title} — {summary}".strip(" —")
     return heading, body
@@ -119,28 +128,50 @@ def build_slack_payload(heading: str, body: str, url: str, status: str) -> dict[
 
 
 def build_teams_payload(heading: str, body: str, url: str, status: str) -> dict[str, Any]:
+    """Build a Teams Workflows webhook Adaptive Card payload (supports Action.OpenUrl)."""
     color = {
-        "clean": "2ECC71",
-        "issues": "3B82F6",
-        "blocked": "F59E0B",
-    }.get(status.strip().lower(), "6366F1")
-    payload: dict[str, Any] = {
-        "@type": "MessageCard",
-        "@context": "http://schema.org/extensions",
-        "themeColor": color,
-        "summary": heading,
-        "title": heading,
-        "text": body,
+        "clean": "Good",
+        "issues": "Accent",
+        "blocked": "Warning",
+    }.get(status.strip().lower(), "Default")
+    card: dict[str, Any] = {
+        "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+        "type": "AdaptiveCard",
+        "version": "1.4",
+        "body": [
+            {
+                "type": "TextBlock",
+                "text": heading,
+                "weight": "Bolder",
+                "size": "Medium",
+                "color": color,
+                "wrap": True,
+            },
+            {
+                "type": "TextBlock",
+                "text": body,
+                "wrap": True,
+            },
+        ],
     }
     if url:
-        payload["potentialAction"] = [
+        card["actions"] = [
             {
-                "@type": "OpenUri",
-                "name": "Open Pull Request",
-                "targets": [{"os": "default", "uri": url}],
+                "type": "Action.OpenUrl",
+                "title": "Open Pull Request",
+                "url": url,
             }
         ]
-    return payload
+    return {
+        "type": "message",
+        "attachments": [
+            {
+                "contentType": "application/vnd.microsoft.card.adaptive",
+                "contentUrl": None,
+                "content": card,
+            }
+        ],
+    }
 
 
 def send_macos(heading: str, body: str, url: str) -> bool:
@@ -170,19 +201,19 @@ def send_macos(heading: str, body: str, url: str) -> bool:
 
 def post_webhook(webhook_url: str, payload: dict[str, Any]) -> bool:
     """POST JSON payload to a Slack or Teams incoming webhook."""
-    if not webhook_url.startswith(("https://", "http://")):
+    if not isinstance(webhook_url, str) or not webhook_url.startswith(("https://", "http://")):
         print("[notify:webhook] Invalid webhook URL scheme", file=sys.stderr)
         return False
-    req = urllib.request.Request(
-        webhook_url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
     try:
+        req = urllib.request.Request(
+            webhook_url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
         with urllib.request.urlopen(req, timeout=15) as resp:
             return 200 <= resp.status < 300
-    except (urllib.error.URLError, TimeoutError) as exc:
+    except (ValueError, http.client.InvalidURL, urllib.error.URLError, TimeoutError, OSError) as exc:
         print(f"[notify:webhook] Delivery failed: {exc}", file=sys.stderr)
         return False
 

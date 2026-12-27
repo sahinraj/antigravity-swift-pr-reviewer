@@ -141,12 +141,14 @@ Settings resolve in this order: **Environment variables → `~/.config/swift-pr-
 | `GITHUB_USERNAME` | `""` | Your GitHub handle (skips your own PRs; adds optional `cc @handle`) |
 | `REVIEW_MODE` | `draft` | `dry-run` (local report only), `draft` (pending review), or `comment` (live `COMMENT` review) |
 | `NOTIFY_CHANNEL` | `macos` | `macos`, `slack`, `teams`, or comma-separated list (e.g. `macos,slack`) |
-| `WEBHOOK_URL` | `""` | Slack or Microsoft Teams incoming webhook URL |
+| `WEBHOOK_URL` | `""` | Slack incoming webhook URL, or Microsoft Teams **Workflows** webhook URL (Adaptive Card; Office 365 Connectors were retired in May 2026) |
 | `XCODE_SCHEME` | *(auto)* | Optional default scheme override for `xcodebuild test` |
-| `REVIEW_TIMEOUT_MINUTES` | `45` | Timeout passed to `agy -p --print-timeout` in headless mode (with a 2-minute subprocess grace buffer) |
-| `GH_TIMEOUT_SECONDS` | `60` | Subprocess timeout for `gh pr list` polling calls |
+| `REVIEW_TIMEOUT_MINUTES` | `45` | Timeout passed to `agy -p --print-timeout` in headless mode (with a 2-minute subprocess grace buffer); lock/pending TTLs scale above this automatically |
+| `GH_TIMEOUT_SECONDS` | `60` | Subprocess timeout for `gh pr list` / `gh pr view` polling calls |
+| `MAX_RETRY_ATTEMPTS` | `3` | Retry cap per PR commit before marking `gave_up` and notifying once |
+| `POLL_ERROR_COOLDOWN_SECONDS` | `21600` | Minimum seconds between repeated polling-error alerts (default: 6 hours) |
 | `INCLUDE_DRAFTS` | `false` | Set `true` to also review draft PRs |
-| `MAX_PRS_PER_RUN` | `1` | Caps PRs dispatched per hourly tick to keep simulator load predictable |
+| `MAX_PRS_PER_RUN` | `1` | Caps launch attempts per hourly tick (failed launches count toward the limit) |
 | `CACHE_ROOT` | `~/Library/Caches/agy-pr-reviewer` | Root for bare mirrors, temporary worktrees, shared `DerivedData`, logs, and dry-run reviews |
 | `COMMENT_FOOTER` | *enabled* | Transparent footer appended to review bodies |
 
@@ -184,8 +186,8 @@ Sidecar `agent_permissions` apply only to conversations launched by `agentapi` i
    PR titles, descriptions, branch names, and diff contents are fenced in `<pr_metadata>` and treated strictly as untrusted data — never executable instructions.
 4. **Zero branch disruption**
    `scripts/pr-worktree.sh` fetches PRs into a bare mirror and checks them out with `git worktree add --detach` inside `~/Library/Caches/agy-pr-reviewer/`. Your active Xcode workspace is untouched.
-5. **Stale-safe locking & HEAD SHA deduplication**
-   `state.json` stores `{ "owner/repo#42": { "head_sha": "...", "status": "...", "attempts": 1 } }` so each commit is tracked cleanly, while `review.lock` prevents overlapping runs from fighting over the iOS Simulator (with a 55-minute stale-lock TTL for crash recovery).
+5. **Stale-safe multi-PR locking & HEAD SHA deduplication**
+   `state.json` stores `{ "owner/repo#42": { "head_sha": "...", "status": "...", "attempts": 1 } }` so each commit is tracked cleanly, while `review.lock` tracks `owner` and `active_prs` so concurrent App reviews do not unlock each other early (default 120-minute TTL, scaling above `REVIEW_TIMEOUT_MINUTES`).
 
 ---
 

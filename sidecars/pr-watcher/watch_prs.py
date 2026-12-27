@@ -2,14 +2,14 @@
 """Zero-token hourly GitHub/GHES PR watcher for Antigravity Swift PR Auto-Reviewer.
 
 Polls watched repositories via `gh` for open pull requests where you are a
-requested reviewer. Tracks reviewed HEAD SHAs in state.json so Antigravity is
-only invoked when a new PR or new commit arrives.
+requested reviewer **and** checks open PRs already tracked in state.json so
+follow-up commits after a COMMENT review are re-reviewed.
 
 Supports:
   - Antigravity Sidecar mode (`--mode sidecar`, invokes `agentapi new-conversation`)
   - Headless macOS launchd/cron mode (`--mode headless`, invokes `agy -p`)
   - Dry-run inspection (`--dry-run`)
-  - Completion callback (`--mark-reviewed owner/repo#42 --sha <sha> --status <status>`)
+  - Completion callback (`--mark-reviewed owner/repo#42 --sha <sha> --status <status> [--lock-owner <id>]`)
 """
 
 from __future__ import annotations
@@ -22,19 +22,25 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+import fcntl
+import tempfile
 
 from notify import dispatch, load_setting
 
 
-DEFAULT_STALE_LOCK_SECONDS = 55 * 60
-DEFAULT_PENDING_TTL_SECONDS = 55 * 60
+DEFAULT_STALE_LOCK_SECONDS = 120 * 60
+DEFAULT_PENDING_TTL_SECONDS = 120 * 60
 DEFAULT_GH_TIMEOUT_SECONDS = 60
 DEFAULT_REVIEW_TIMEOUT_MINUTES = 45
 HEADLESS_SUBPROCESS_GRACE_SECONDS = 120
 DEFAULT_MAX_RETRY_ATTEMPTS = 3
+DEFAULT_POLL_ERROR_COOLDOWN_SECONDS = 6 * 3600
+CLOSED_RECHECK_WINDOW_SECONDS = 7 * 86400
 
 
 @dataclass(frozen=True)
@@ -55,6 +61,12 @@ class Config:
     gh_timeout_seconds: int = DEFAULT_GH_TIMEOUT_SECONDS
     review_timeout_minutes: int = DEFAULT_REVIEW_TIMEOUT_MINUTES
     max_retry_attempts: int = DEFAULT_MAX_RETRY_ATTEMPTS
+    poll_error_cooldown_seconds: int = DEFAULT_POLL_ERROR_COOLDOWN_SECONDS
+
+    @property
+    def lock_ttl_seconds(self) -> int:
+        """Keep lock and pending TTLs comfortably longer than the configured review timeout."""
+        return max(DEFAULT_STALE_LOCK_SECONDS, self.review_timeout_minutes * 60 + 600)
 
 
 def default_data_dir() -> Path:
@@ -67,6 +79,24 @@ def default_data_dir() -> Path:
 def _parse_positive_int(raw: str, default: int) -> int:
     try:
         return max(1, int(raw))
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    try:
+        if value is None or isinstance(value, bool):
+            return default
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    try:
+        if value is None or isinstance(value, bool):
+            return default
+        return int(value)
     except (TypeError, ValueError):
         return default
 
@@ -97,6 +127,10 @@ def load_config(
         load_setting("MAX_RETRY_ATTEMPTS", str(DEFAULT_MAX_RETRY_ATTEMPTS)),
         DEFAULT_MAX_RETRY_ATTEMPTS,
     )
+    poll_error_cooldown = _parse_positive_int(
+        load_setting("POLL_ERROR_COOLDOWN_SECONDS", str(DEFAULT_POLL_ERROR_COOLDOWN_SECONDS)),
+        DEFAULT_POLL_ERROR_COOLDOWN_SECONDS,
+    )
 
     review_mode = load_setting("REVIEW_MODE", "draft").strip().lower()
     if review_mode not in ("dry-run", "draft", "comment"):
@@ -122,50 +156,226 @@ def load_config(
         gh_timeout_seconds=gh_timeout,
         review_timeout_minutes=review_timeout_minutes,
         max_retry_attempts=max_retry_attempts,
+        poll_error_cooldown_seconds=poll_error_cooldown,
     )
+
+
+def _backup_corrupt_file(path: Path, reason: str) -> None:
+    backup = path.with_name(f"{path.name}.corrupt.{int(time.time())}")
+    try:
+        path.replace(backup)
+        print(f"[watch_prs] Damaged {path.name} ({reason}); moved to {backup.name}.", file=sys.stderr)
+    except OSError as exc:
+        print(f"[watch_prs] Damaged {path.name} ({reason}); move failed: {exc}", file=sys.stderr)
 
 
 def load_state(state_path: Path) -> dict[str, dict[str, Any]]:
     if not state_path.is_file():
         return {}
     try:
-        data = json.loads(state_path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
+        raw = state_path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, OSError) as exc:
+        _backup_corrupt_file(state_path, f"{type(exc).__name__}: {exc}")
         return {}
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        _backup_corrupt_file(state_path, f"expected JSON object, got {type(data).__name__}")
+        return {}
+    return data
 
 
 def save_state(state_path: Path, state: dict[str, dict[str, Any]]) -> None:
     state_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = state_path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    tmp.replace(state_path)
-
-
-def acquire_lock(lock_path: Path, stale_seconds: int = DEFAULT_STALE_LOCK_SECONDS) -> bool:
-    """Acquire an atomic file lock, clearing stale locks left by crashed runs."""
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    now = time.time()
-    if lock_path.exists():
-        try:
-            age = now - lock_path.stat().st_mtime
-            if age > stale_seconds:
-                lock_path.unlink(missing_ok=True)
-            else:
-                return False
-        except OSError:
-            return False
+    fd, tmp_name = tempfile.mkstemp(prefix=f"{state_path.name}.", suffix=".tmp", dir=str(state_path.parent))
     try:
-        fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(f"{os.getpid()} {int(now)}\n")
+            handle.write(json.dumps(state, indent=2, sort_keys=True) + "\n")
+        Path(tmp_name).replace(state_path)
+    except Exception:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+
+
+def _update_pr_state(state_path: Path, pr_key: str, entry: dict[str, Any]) -> dict[str, Any]:
+    """Reload state immediately before updating a single PR key to avoid clobbering concurrent writes."""
+    with _lock_guard(state_path):
+        latest = load_state(state_path)
+        latest[pr_key] = entry
+        save_state(state_path, latest)
+        return entry
+
+
+def load_meta(meta_path: Path) -> dict[str, Any]:
+    if not meta_path.is_file():
+        return {}
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, OSError):
+        return {}
+
+
+def save_meta(meta_path: Path, meta: dict[str, Any]) -> None:
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f"{meta_path.name}.", suffix=".tmp", dir=str(meta_path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(meta, indent=2, sort_keys=True) + "\n")
+        Path(tmp_name).replace(meta_path)
+    except Exception:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+
+
+def _read_lock_info(lock_path: Path) -> dict[str, Any]:
+    try:
+        raw = lock_path.read_text(encoding="utf-8").strip()
+    except (UnicodeDecodeError, OSError):
+        return {}
+    if raw.startswith("{"):
+        try:
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else {}
+        except (json.JSONDecodeError, ValueError):
+            return {}
+    # Legacy plain-text format: "<pid> <timestamp>"
+    parts = raw.split()
+    if len(parts) >= 2:
+        return {"owner": "", "pid": _safe_int(parts[0]), "acquired_at": _safe_float(parts[1])}
+    return {}
+
+
+@contextmanager
+def _lock_guard(lock_path: Path) -> Iterator[None]:
+    """Serialize read/modify/write operations on review.lock across processes."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    guard_path = lock_path.with_name(f"{lock_path.name}.guard")
+    with open(guard_path, "a+", encoding="utf-8") as guard_file:
+        fcntl.flock(guard_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(guard_file.fileno(), fcntl.LOCK_UN)
+
+
+def _write_lock_info(lock_path: Path, info: dict[str, Any]) -> None:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f"{lock_path.name}.", suffix=".tmp", dir=str(lock_path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(info) + "\n")
+        Path(tmp_name).replace(lock_path)
+    except Exception:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+
+
+def acquire_lock(
+    lock_path: Path,
+    stale_seconds: int = DEFAULT_STALE_LOCK_SECONDS,
+    *,
+    owner: str | None = None,
+) -> str | None:
+    """Acquire an atomic owner-tagged lockfile. Returns the owner ID on success, or None."""
+    with _lock_guard(lock_path):
+        now = time.time()
+        if lock_path.exists():
+            info = _read_lock_info(lock_path)
+            lock_ttl = _safe_float(info.get("ttl"), stale_seconds)
+            effective_ttl = max(stale_seconds, lock_ttl)
+            try:
+                acquired_at = _safe_float(info.get("acquired_at"), lock_path.stat().st_mtime)
+                if (now - acquired_at) > effective_ttl:
+                    lock_path.unlink(missing_ok=True)
+                else:
+                    return None
+            except OSError:
+                return None
+
+        owner_id = owner or f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        payload = {
+            "owner": owner_id,
+            "pid": os.getpid(),
+            "acquired_at": int(now),
+            "ttl": int(stale_seconds),
+            "active_prs": [],
+        }
+        _write_lock_info(lock_path, payload)
+        return owner_id
+
+
+def register_active_pr(lock_path: Path, owner: str, pr_key: str) -> None:
+    if not owner:
+        return
+    with _lock_guard(lock_path):
+        if not lock_path.exists():
+            return
+        info = _read_lock_info(lock_path)
+        if info.get("owner") != owner:
+            return
+        active = info.get("active_prs")
+        if not isinstance(active, list):
+            active = []
+        if pr_key not in active:
+            active.append(pr_key)
+        info["active_prs"] = active
+        info["acquired_at"] = int(time.time())
+        _write_lock_info(lock_path, info)
+
+
+def refresh_lock(lock_path: Path, owner: str, ttl_seconds: int) -> None:
+    if not owner:
+        return
+    with _lock_guard(lock_path):
+        if not lock_path.exists():
+            return
+        info = _read_lock_info(lock_path)
+        if info.get("owner") != owner:
+            return
+        info["acquired_at"] = int(time.time())
+        info["ttl"] = max(_safe_int(info.get("ttl"), 0), int(ttl_seconds))
+        _write_lock_info(lock_path, info)
+
+
+def release_lock(
+    lock_path: Path,
+    *,
+    owner: str | None = None,
+    pr_key: str | None = None,
+    force: bool = False,
+) -> bool:
+    """Release review.lock when forced or when the last active PR for the owner finishes."""
+    with _lock_guard(lock_path):
+        if not lock_path.exists():
+            return False
+        if not force:
+            if not owner:
+                return False
+            info = _read_lock_info(lock_path)
+            if info.get("owner") != owner:
+                return False
+            active = info.get("active_prs")
+            if pr_key and isinstance(active, list) and active:
+                remaining = [item for item in active if item != pr_key]
+                if remaining:
+                    info["active_prs"] = remaining
+                    _write_lock_info(lock_path, info)
+                    return False
+        lock_path.unlink(missing_ok=True)
         return True
-    except FileExistsError:
+
+
+def is_pending_expired(
+    entry: dict[str, Any],
+    *,
+    now: float | None = None,
+    pending_ttl: int = DEFAULT_PENDING_TTL_SECONDS,
+) -> bool:
+    if entry.get("status") != "pending":
         return False
-
-
-def release_lock(lock_path: Path) -> None:
-    lock_path.unlink(missing_ok=True)
+    started_at = _safe_float(entry.get("updated_at"), 0.0)
+    current = time.time() if now is None else now
+    return (current - started_at) > pending_ttl
 
 
 def should_review_pr(
@@ -186,13 +396,11 @@ def should_review_pr(
     if entry.get("head_sha") != head_sha:
         return True
     status = entry.get("status")
-    attempts = int(entry.get("attempts") or 0)
+    attempts = _safe_int(entry.get("attempts"), 0)
     if status == "failed":
         return attempts < max_attempts
     if status == "pending":
-        started_at = float(entry.get("updated_at") or 0)
-        current = time.time() if now is None else now
-        return (current - started_at) > pending_ttl and attempts < max_attempts
+        return is_pending_expired(entry, now=now, pending_ttl=pending_ttl) and attempts < max_attempts
     return False
 
 
@@ -231,6 +439,8 @@ def fetch_review_requests(
             env=env,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=timeout_seconds,
         )
@@ -240,12 +450,69 @@ def fetch_review_requests(
     if proc.returncode != 0:
         raise RuntimeError(f"gh pr list failed for {repo}: {proc.stderr.strip()}")
 
-    prs = json.loads(proc.stdout or "[]")
+    try:
+        prs = json.loads(proc.stdout or "[]")
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise RuntimeError(f"gh pr list returned invalid JSON for {repo}: {exc}") from exc
+
     if not isinstance(prs, list):
-        return []
+        raise RuntimeError(f"gh pr list returned unexpected JSON type for {repo}: {type(prs).__name__}")
     if not include_drafts:
-        prs = [p for p in prs if not p.get("isDraft")]
+        prs = [p for p in prs if isinstance(p, dict) and not p.get("isDraft")]
+    else:
+        prs = [p for p in prs if isinstance(p, dict)]
     return prs
+
+
+def fetch_pr_status(
+    repo: str,
+    pr_number: int,
+    github_host: str,
+    *,
+    timeout_seconds: int = DEFAULT_GH_TIMEOUT_SECONDS,
+) -> dict[str, Any] | None:
+    """Fetch a single tracked PR's current state and HEAD SHA so post-review commits are caught."""
+    gh = shutil.which("gh")
+    if not gh:
+        raise RuntimeError("gh CLI not found on PATH. Install GitHub CLI and run `gh auth login`.")
+
+    env = os.environ.copy()
+    if github_host and github_host != "github.com":
+        env["GH_HOST"] = github_host
+
+    cmd = [
+        gh,
+        "pr",
+        "view",
+        str(pr_number),
+        "--repo",
+        f"{github_host}/{repo}" if github_host else repo,
+        "--json",
+        "number,state,title,author,url,headRefOid,headRefName,baseRefName,isDraft,updatedAt",
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=timeout_seconds,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"gh pr view timed out after {timeout_seconds}s for {repo}#{pr_number}") from exc
+
+    if proc.returncode != 0:
+        raise RuntimeError(f"gh pr view failed for {repo}#{pr_number}: {proc.stderr.strip()}")
+
+    try:
+        data = json.loads(proc.stdout or "{}")
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise RuntimeError(f"gh pr view returned invalid JSON for {repo}#{pr_number}: {exc}") from exc
+
+    return data if isinstance(data, dict) else None
 
 
 def _clean_untrusted(value: Any, limit: int = 240) -> str:
@@ -254,7 +521,13 @@ def _clean_untrusted(value: Any, limit: int = 240) -> str:
     return text[:limit]
 
 
-def build_review_prompt(repo: str, pr: dict[str, Any], cfg: Config) -> str:
+def build_review_prompt(
+    repo: str,
+    pr: dict[str, Any],
+    cfg: Config,
+    *,
+    lock_owner: str = "",
+) -> str:
     """Build a self-contained prompt that keeps untrusted PR metadata clearly fenced."""
     number = str(pr.get("number", ""))
     head_sha = _clean_untrusted(pr.get("headRefOid", ""), 64)
@@ -271,6 +544,7 @@ def build_review_prompt(repo: str, pr: dict[str, Any], cfg: Config) -> str:
         f"cc @{cfg.github_username}" if cfg.github_username else "(no self-mention handle configured)"
     )
     scheme_line = cfg.xcode_scheme or "auto-detect"
+    lock_flag = f' --lock-owner "{lock_owner}"' if lock_owner else ""
 
     return f"""Review GitHub pull request {cfg.github_host}/{repo}#{number} using the `swift-pr-review` skill and `rules/AGENTS.md`.
 Also activate any synced `ios-swift-master` skills relevant to the changed files.
@@ -302,11 +576,11 @@ Execution settings:
 - DATA_DIR: {cfg.data_dir}
 
 Required steps:
-1. Prepare isolated worktree: `{worktree_script} prepare "{cfg.github_host}" "{repo}" "{number}" "{base_ref}" "{cfg.cache_root}"`
+1. Prepare isolated worktree (run literal path, no `$(...)`): `{worktree_script} prepare "{cfg.github_host}" "{repo}" "{number}" "{base_ref}" "{cfg.cache_root}"`
 2. Run build/unit tests and perform the review using the `swift-pr-review` skill.
 3. Run `python3 "{notify_script}"` with `--status clean` (if no issues and checks passed), `--status issues` (if comments were drafted/posted), or `--status blocked` (if build/env blocked verification).
 4. Clean up the temporary git worktree: `{worktree_script} cleanup "{repo}" "{number}" "{cfg.cache_root}"`
-5. Record completion (REQUIRED — without this call, headless mode treats the run as failed): `python3 "{watcher_script}" --mark-reviewed "{repo}#{number}" --sha "{head_sha}" --status <clean|issues|blocked> --data-dir "{cfg.data_dir}"`
+5. Record completion (REQUIRED — without this call, headless mode treats the run as failed): `python3 "{watcher_script}" --mark-reviewed "{repo}#{number}" --sha "{head_sha}" --status <clean|issues|blocked> --data-dir "{cfg.data_dir}"{lock_flag}`
 """
 
 
@@ -375,53 +649,126 @@ def invoke_headless_agent(
         return 124
 
 
-def _notify_failure(cfg: Config, repo: str, pr: dict[str, Any], summary: str) -> None:
+def _notify(cfg: Config, status: str, repo: str, pr_num: str, title: str, url: str, summary: str) -> None:
     channels = [c.strip() for c in cfg.notify_channel.split(",") if c.strip()]
     if not channels:
         return
     dispatch(
         channels=channels,
-        status="blocked",
+        status=status,
         repo=repo,
-        pr=str(pr.get("number", "")),
-        title=_clean_untrusted(pr.get("title", ""), 200),
-        url=_clean_untrusted(pr.get("url", ""), 300),
+        pr=pr_num,
+        title=_clean_untrusted(title, 200),
+        url=_clean_untrusted(url, 300),
         summary=summary,
         webhook_url=cfg.webhook_url,
     )
 
 
-def mark_reviewed(data_dir: Path, pr_key: str, sha: str, status: str) -> None:
+def _notify_failure(cfg: Config, repo: str, pr: dict[str, Any], summary: str) -> None:
+    _notify(
+        cfg,
+        "blocked",
+        repo,
+        str(pr.get("number", "")),
+        str(pr.get("title", "")),
+        str(pr.get("url", "")),
+        summary,
+    )
+
+
+def _notify_poll_error_rate_limited(cfg: Config, repo_errors: list[str]) -> None:
+    meta_path = cfg.data_dir / "meta.json"
+    meta = load_meta(meta_path)
+    last_sent = _safe_float(meta.get("poll_error_notified_at"), 0.0)
+    now = time.time()
+    if (now - last_sent) < cfg.poll_error_cooldown_seconds:
+        return
+    summary = f"Failed to poll {len(repo_errors)} repo(s): {repo_errors[0]}"
+    _notify(cfg, "blocked", cfg.watched_repos[0] if cfg.watched_repos else "watcher", "", "PR Polling Error", "", summary)
+    meta["poll_error_notified_at"] = int(now)
+    save_meta(meta_path, meta)
+
+
+def mark_reviewed(
+    data_dir: Path,
+    pr_key: str,
+    sha: str,
+    status: str,
+    *,
+    lock_owner: str = "",
+) -> None:
     state_path = data_dir / "state.json"
-    state = load_state(state_path)
-    prev = state.get(pr_key) if isinstance(state.get(pr_key), dict) else {}
-    attempts = prev.get("attempts", 0) if prev.get("head_sha") == sha else 0
-    state[pr_key] = {
-        "head_sha": sha,
-        "status": status,
-        "attempts": attempts,
-        "updated_at": int(time.time()),
-    }
-    save_state(state_path, state)
-    release_lock(data_dir / "review.lock")
+    latest = load_state(state_path)
+    prev = latest.get(pr_key) if isinstance(latest.get(pr_key), dict) else {}
+    attempts = _safe_int(prev.get("attempts"), 0) if prev.get("head_sha") == sha else 0
+    _update_pr_state(
+        state_path,
+        pr_key,
+        {
+            "head_sha": sha,
+            "status": status,
+            "attempts": attempts,
+            "pr_state": "OPEN",
+            "updated_at": int(time.time()),
+        },
+    )
+    # Only release the lock if the caller explicitly proves ownership (and last active PR finished).
+    if lock_owner:
+        release_lock(data_dir / "review.lock", owner=lock_owner, pr_key=pr_key)
 
 
-def _record_headless_failure(
+def _record_failure(
     state_path: Path,
     pr_key: str,
     head_sha: str,
     attempts: int,
     reason: str,
+    *,
+    gave_up: bool = False,
 ) -> None:
-    latest = load_state(state_path)
-    latest[pr_key] = {
-        "head_sha": head_sha,
-        "status": "failed",
-        "attempts": attempts,
-        "error": reason,
-        "updated_at": int(time.time()),
-    }
-    save_state(state_path, latest)
+    _update_pr_state(
+        state_path,
+        pr_key,
+        {
+            "head_sha": head_sha,
+            "status": "failed",
+            "attempts": attempts,
+            "error": reason,
+            "pr_state": "OPEN",
+            "gave_up": gave_up,
+            "updated_at": int(time.time()),
+        },
+    )
+
+
+def _collect_tracked_pr_numbers(
+    repo: str,
+    state: dict[str, dict[str, Any]],
+    seen_numbers: set[int],
+    *,
+    now: float | None = None,
+) -> list[int]:
+    prefix = f"{repo}#"
+    current = time.time() if now is None else now
+    tracked: list[int] = []
+    for key, entry in state.items():
+        if not key.startswith(prefix) or not isinstance(entry, dict):
+            continue
+        pr_state = str(entry.get("pr_state") or "OPEN").upper()
+        if pr_state == "MERGED":
+            continue
+        if pr_state == "CLOSED":
+            closed_at = _safe_float(entry.get("closed_at"), _safe_float(entry.get("updated_at"), 0.0))
+            if closed_at > 0 and (current - closed_at) > CLOSED_RECHECK_WINDOW_SECONDS:
+                continue
+        try:
+            num = int(key[len(prefix):])
+        except ValueError:
+            continue
+        if num not in seen_numbers:
+            tracked.append(num)
+    return sorted(tracked)
 
 
 def poll_once(cfg: Config, *, mode: str, dry_run: bool) -> int:
@@ -432,18 +779,25 @@ def poll_once(cfg: Config, *, mode: str, dry_run: bool) -> int:
     cfg.data_dir.mkdir(parents=True, exist_ok=True)
     state_path = cfg.data_dir / "state.json"
     lock_path = cfg.data_dir / "review.lock"
+    ttl_seconds = cfg.lock_ttl_seconds
 
-    if not dry_run and not acquire_lock(lock_path):
-        print("[watch_prs] Another review run holds the lock; skipping this cycle.")
-        return 0
+    lock_owner: str | None = None
+    if not dry_run:
+        lock_owner = acquire_lock(lock_path, stale_seconds=ttl_seconds)
+        if not lock_owner:
+            print("[watch_prs] Another review run holds the lock; skipping this cycle.")
+            return 0
 
-    triggered = 0
+    launched = 0
     keep_lock = False
+    repo_errors: list[str] = []
     try:
         state = load_state(state_path)
+        candidates: list[tuple[int, int, str, str, str, dict[str, Any]]] = []
+
         for repo in cfg.watched_repos:
-            if triggered >= cfg.max_prs_per_run:
-                break
+            seen_numbers: set[int] = set()
+            repo_prs: list[dict[str, Any]] = []
             try:
                 prs = fetch_review_requests(
                     repo,
@@ -451,74 +805,164 @@ def poll_once(cfg: Config, *, mode: str, dry_run: bool) -> int:
                     include_drafts=cfg.include_drafts,
                     timeout_seconds=cfg.gh_timeout_seconds,
                 )
+                for pr in prs:
+                    num = _safe_int(pr.get("number"), -1)
+                    if num > 0:
+                        seen_numbers.add(num)
+                        repo_prs.append(pr)
             except RuntimeError as exc:
-                print(f"[watch_prs] {exc}", file=sys.stderr)
+                msg = str(exc)
+                print(f"[watch_prs] {msg}", file=sys.stderr)
+                repo_errors.append(msg)
                 continue
 
-            for pr in prs:
-                if triggered >= cfg.max_prs_per_run:
-                    break
-                number = pr.get("number")
+            # Also check open PRs already tracked in state.json (GitHub removes review-requested:@me
+            # after a COMMENT review is submitted, so follow-up commits would otherwise be missed).
+            for num in _collect_tracked_pr_numbers(repo, state, seen_numbers):
+                try:
+                    pr = fetch_pr_status(
+                        repo,
+                        num,
+                        cfg.github_host,
+                        timeout_seconds=cfg.gh_timeout_seconds,
+                    )
+                except RuntimeError as exc:
+                    msg = str(exc)
+                    print(f"[watch_prs] {msg}", file=sys.stderr)
+                    repo_errors.append(msg)
+                    continue
+                if not pr:
+                    continue
+                pr_state = str(pr.get("state") or "OPEN").upper()
+                pr_key = f"{repo}#{num}"
+                if pr_state in ("CLOSED", "MERGED"):
+                    if not dry_run:
+                        prev = load_state(state_path).get(pr_key, {})
+                        if isinstance(prev, dict) and prev.get("pr_state") != pr_state:
+                            updated = {**prev, "pr_state": pr_state}
+                            if pr_state == "CLOSED":
+                                updated["closed_at"] = int(time.time())
+                            _update_pr_state(state_path, pr_key, updated)
+                    continue
+                if pr_state == "OPEN" and not dry_run:
+                    prev = load_state(state_path).get(pr_key, {})
+                    if isinstance(prev, dict) and str(prev.get("pr_state") or "").upper() == "CLOSED":
+                        reopened = {k: v for k, v in prev.items() if k != "closed_at"}
+                        reopened["pr_state"] = "OPEN"
+                        _update_pr_state(state_path, pr_key, reopened)
+                if not cfg.include_drafts and pr.get("isDraft"):
+                    continue
+                repo_prs.append(pr)
+
+            state = load_state(state_path)
+            for pr in repo_prs:
+                number = _safe_int(pr.get("number"), -1)
                 head_sha = str(pr.get("headRefOid") or "")
                 pr_key = f"{repo}#{number}"
+                if number <= 0 or not head_sha:
+                    continue
 
                 if cfg.github_username:
                     author = str((pr.get("author") or {}).get("login") or "")
                     if author.lower() == cfg.github_username.lower():
                         continue
 
+                entry = state.get(pr_key) if isinstance(state.get(pr_key), dict) else {}
+                same_sha = entry.get("head_sha") == head_sha
+                attempts = _safe_int(entry.get("attempts"), 0) if same_sha else 0
+
+                # Notify once if a PR has exhausted retries (either failed or expired pending).
+                if same_sha and attempts >= cfg.max_retry_attempts and not entry.get("gave_up"):
+                    expired_pending = is_pending_expired(entry, pending_ttl=ttl_seconds)
+                    if entry.get("status") == "failed" or expired_pending:
+                        reason = (
+                            f"Giving up on {pr_key} @ {head_sha[:7]} after "
+                            f"{attempts} attempts. Manual review needed."
+                        )
+                        print(f"[watch_prs] {reason}", file=sys.stderr)
+                        if not dry_run:
+                            _record_failure(state_path, pr_key, head_sha, attempts, reason, gave_up=True)
+                            _notify_failure(cfg, repo, pr, reason)
+                            state = load_state(state_path)
+                        continue
+
                 if not should_review_pr(
                     pr_key,
                     head_sha,
                     state,
+                    pending_ttl=ttl_seconds,
                     max_attempts=cfg.max_retry_attempts,
                 ):
                     continue
 
-                prompt = build_review_prompt(repo, pr, cfg)
+                candidates.append((attempts, number, repo, pr_key, head_sha, pr))
+
+        # Prefer PRs with the fewest attempts so one stuck PR never starves the queue.
+        candidates.sort(key=lambda item: (item[0], item[1]))
+
+        # Hold a dispatch-phase reservation so an early callback cannot delete review.lock
+        # while subsequent PRs in the same sidecar batch are still launching.
+        dispatch_sentinel = "__dispatching__"
+        holding_dispatch = False
+        if mode == "sidecar" and not dry_run and lock_owner and candidates:
+            register_active_pr(lock_path, lock_owner, dispatch_sentinel)
+            holding_dispatch = True
+
+        try:
+            for prev_attempts, _number, repo, pr_key, head_sha, pr in candidates:
+                if launched >= cfg.max_prs_per_run:
+                    break
+
+                # Pass lock_owner to the agent ONLY in sidecar mode (fire-and-forget);
+                # in headless mode the parent owns the lock and releases it on exit.
+                prompt_lock_owner = lock_owner if (mode == "sidecar" and lock_owner) else ""
+                prompt = build_review_prompt(repo, pr, cfg, lock_owner=prompt_lock_owner)
                 if dry_run:
                     print(f"[dry-run] Would review {pr_key} @ {head_sha[:7]} ({pr.get('title', '')})")
-                    triggered += 1
+                    launched += 1
                     continue
 
-                prev_entry = state.get(pr_key) if isinstance(state.get(pr_key), dict) else {}
-                prev_attempts = (
-                    int(prev_entry.get("attempts", 0))
-                    if prev_entry.get("head_sha") == head_sha
-                    else 0
-                )
                 attempts = prev_attempts + 1
+                launched += 1  # Count every launch attempt toward MAX_PRS_PER_RUN, not just successes.
 
-                # Record pending before launching so duplicate runs do not pile up.
-                state[pr_key] = {
-                    "head_sha": head_sha,
-                    "status": "pending",
-                    "attempts": attempts,
-                    "updated_at": int(time.time()),
-                }
-                save_state(state_path, state)
+                _update_pr_state(
+                    state_path,
+                    pr_key,
+                    {
+                        "head_sha": head_sha,
+                        "status": "pending",
+                        "attempts": attempts,
+                        "pr_state": "OPEN",
+                        "updated_at": int(time.time()),
+                    },
+                )
 
                 if mode == "sidecar":
+                    if lock_owner:
+                        register_active_pr(lock_path, lock_owner, pr_key)
                     rc = invoke_sidecar_agent(prompt)
                     if rc == 0:
                         keep_lock = True
-                        triggered += 1
                         print(f"[watch_prs] Dispatched sidecar review for {pr_key} @ {head_sha[:7]}")
                     else:
-                        print(f"[watch_prs] Failed to dispatch {pr_key} (exit {rc})", file=sys.stderr)
-                        _record_headless_failure(
-                            state_path, pr_key, head_sha, attempts, f"agentapi exited {rc}"
-                        )
-                        state = load_state(state_path)
+                        if lock_owner:
+                            release_lock(lock_path, owner=lock_owner, pr_key=pr_key)
+                        gave_up = attempts >= cfg.max_retry_attempts
+                        reason = f"agentapi exited {rc}."
+                        if gave_up:
+                            reason += f" Giving up after {attempts} attempts."
+                        print(f"[watch_prs] Failed to dispatch {pr_key} ({reason})", file=sys.stderr)
+                        _record_failure(state_path, pr_key, head_sha, attempts, reason, gave_up=gave_up)
+                        _notify_failure(cfg, repo, pr, reason)
                 else:
+                    if lock_owner:
+                        refresh_lock(lock_path, lock_owner, ttl_seconds)
                     rc = invoke_headless_agent(
                         prompt,
                         github_host=cfg.github_host,
                         timeout_minutes=cfg.review_timeout_minutes,
                     )
-                    # Only treat the review as complete if the agent explicitly called
-                    # `--mark-reviewed` for this HEAD SHA. `agy -p` exits 0 even when
-                    # unattended actions were denied by permissions.
+                    # Reload state to preserve whatever status (clean/issues/blocked) the agent wrote.
                     latest_state = load_state(state_path)
                     latest_entry = latest_state.get(pr_key)
                     callback_completed = (
@@ -527,36 +971,41 @@ def poll_once(cfg: Config, *, mode: str, dry_run: bool) -> int:
                         and latest_entry.get("status") not in ("pending", "failed", None)
                     )
                     if callback_completed:
-                        triggered += 1
                         print(
                             f"[watch_prs] Completed headless review for {pr_key} @ {head_sha[:7]} "
                             f"(status: {latest_entry.get('status')})"
                         )
-                    elif rc == 124:
-                        reason = f"Headless review timed out after {cfg.review_timeout_minutes}m."
-                        print(f"[watch_prs] {reason} ({pr_key})", file=sys.stderr)
-                        _record_headless_failure(state_path, pr_key, head_sha, attempts, reason)
-                        _notify_failure(cfg, repo, pr, reason)
-                    elif rc == 0:
-                        reason = (
-                            "agy exited 0 without calling --mark-reviewed "
-                            "(check headless permissions in ~/.gemini/antigravity-cli/settings.json)."
-                        )
-                        print(f"[watch_prs] {reason} ({pr_key})", file=sys.stderr)
-                        _record_headless_failure(state_path, pr_key, head_sha, attempts, reason)
-                        _notify_failure(cfg, repo, pr, reason)
                     else:
-                        reason = f"Headless review exited {rc} without completing."
+                        gave_up = attempts >= cfg.max_retry_attempts
+                        if rc == 124:
+                            reason = f"Headless review timed out after {cfg.review_timeout_minutes}m."
+                        elif rc == 0:
+                            reason = (
+                                "agy exited 0 without calling --mark-reviewed "
+                                "(check headless permissions in ~/.gemini/antigravity-cli/settings.json)."
+                            )
+                        else:
+                            reason = f"Headless review exited {rc} without completing."
+                        if gave_up:
+                            reason += f" Giving up after {attempts} attempts."
                         print(f"[watch_prs] {reason} ({pr_key})", file=sys.stderr)
-                        _record_headless_failure(state_path, pr_key, head_sha, attempts, reason)
+                        _record_failure(state_path, pr_key, head_sha, attempts, reason, gave_up=gave_up)
                         _notify_failure(cfg, repo, pr, reason)
-                    state = load_state(state_path)
-        if triggered == 0:
+        finally:
+            if holding_dispatch and lock_owner:
+                release_lock(lock_path, owner=lock_owner, pr_key=dispatch_sentinel)
+
+        if repo_errors:
+            if not dry_run:
+                _notify_poll_error_rate_limited(cfg, repo_errors)
+            return 1
+
+        if launched == 0:
             print("[watch_prs] No new PRs requiring review.")
         return 0
     finally:
-        if not dry_run and not keep_lock:
-            release_lock(lock_path)
+        if not dry_run and not keep_lock and lock_owner:
+            release_lock(lock_path, owner=lock_owner)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -565,20 +1014,27 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repos", default="", help="Override WATCHED_REPOS (comma-separated owner/repo)")
     parser.add_argument("--data-dir", default="", help="Override state/lock directory")
     parser.add_argument("--dry-run", action="store_true", help="List PRs that would be reviewed without launching")
-    parser.add_argument("--mark-reviewed", default="", help="Mark owner/repo#PR as reviewed and release lock")
+    parser.add_argument("--mark-reviewed", default="", help="Mark owner/repo#PR as reviewed")
     parser.add_argument("--sha", default="", help="HEAD SHA for --mark-reviewed")
     parser.add_argument("--status", default="completed", help="Outcome status for --mark-reviewed")
+    parser.add_argument("--lock-owner", default="", help="Release review.lock only if owned by this ID")
     parser.add_argument("--release-lock", action="store_true", help="Force-release review.lock")
     args = parser.parse_args(argv)
 
     cfg = load_config(repos_override=args.repos, data_dir_override=args.data_dir)
     if args.release_lock:
-        release_lock(cfg.data_dir / "review.lock")
+        release_lock(cfg.data_dir / "review.lock", force=True)
         return 0
     if args.mark_reviewed:
         if not args.sha:
             parser.error("--sha is required with --mark-reviewed")
-        mark_reviewed(cfg.data_dir, args.mark_reviewed, args.sha, args.status)
+        mark_reviewed(
+            cfg.data_dir,
+            args.mark_reviewed,
+            args.sha,
+            args.status,
+            lock_owner=args.lock_owner,
+        )
         print(f"[watch_prs] Marked {args.mark_reviewed} @ {args.sha[:7]} as {args.status}")
         return 0
     return poll_once(cfg, mode=args.mode, dry_run=args.dry_run)

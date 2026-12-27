@@ -43,14 +43,14 @@ Auto-detect the build system inside `$WORKTREE_DIR`:
   swift test --package-path "$WORKTREE_DIR"
   ```
 - **Xcode Workspace (`*.xcworkspace`) or Project (`*.xcodeproj`):**
-  Discover schemes via `xcodebuild -list -json`, pick the primary app/framework scheme matching the repo (or configured `XCODE_SCHEME`), pick an available iOS Simulator destination via `xcrun simctl list devices available -j`, and run:
+  Discover schemes via `xcodebuild -list -json`, pick the primary app/framework scheme matching the repo (or configured `XCODE_SCHEME`), pick an available iOS Simulator destination via `xcrun simctl list devices available -j`, and use a **unique timestamped `-resultBundlePath` per attempt** (so retries never collide with an existing `.xcresult` and no `rm` permission is needed):
   ```bash
   xcodebuild test \
     -workspace "$WORKSPACE" \
     -scheme "$SCHEME" \
     -destination "platform=iOS Simulator,name=$SIMULATOR_NAME" \
     -derivedDataPath "$DERIVED_DATA" \
-    -resultBundlePath "$CACHE_ROOT/logs/${REPO_SLUG}-pr-${PR_NUMBER}-${HEAD_SHA:0:7}.xcresult" \
+    -resultBundlePath "$CACHE_ROOT/logs/${REPO_SLUG}-pr-${PR_NUMBER}-${HEAD_SHA:0:7}-<YYYYMMDDHHMMSS>.xcresult" \
     CODE_SIGNING_ALLOWED=NO
   ```
   *(Use `-project` instead of `-workspace` when only a `.xcodeproj` exists.)*
@@ -77,7 +77,10 @@ Read `references/comment-style-guide.md`.
 
 ## Step 6: Publish According to `REVIEW_MODE`
 - **`dry-run`**: Save the full Markdown review to `$CACHE_ROOT/reviews/${REPO_SLUG}-pr-${PR_NUMBER}.md`. Do **not** call GitHub write APIs.
-- **`draft`**: Create a **pending** review via `gh api --hostname "$GITHUB_HOST" "repos/${REPO}/pulls/${PR_NUMBER}/reviews"` (omitting `event` leaves the review as a draft pending submission) so the user can inspect and submit it manually in GitHub. Save a local backup copy too.
+- **`draft`**: First list existing reviews via `gh api --hostname "$GITHUB_HOST" "repos/${REPO}/pulls/${PR_NUMBER}/reviews"` and inline review comments via `gh api --hostname "$GITHUB_HOST" "repos/${REPO}/pulls/${PR_NUMBER}/reviews/<REVIEW_ID>/comments"` for any `PENDING` review authored by you.
+  - Only delete and replace a `PENDING` review when you have a saved baseline copy at `<CACHE_ROOT>/reviews/<REPO_SLUG>-pr-<PR_NUMBER>.last-draft.json` **and** both the remote review `body` and inline `comments` match that saved baseline verbatim (proving no manual edits or comments were added).
+  - If no baseline exists, or if the pending review body or inline comments differ at all from the saved baseline, **leave the existing pending review untouched** — save the new review locally to `<CACHE_ROOT>/reviews/<REPO_SLUG>-pr-<PR_NUMBER>.md` and notify the user to reconcile manually.
+  - When creating a new pending review (omitting `event` keeps it pending), save its exact `body` and `comments` snapshot to `<CACHE_ROOT>/reviews/<REPO_SLUG>-pr-<PR_NUMBER>.last-draft.json` (plus a readable `.md` backup).
 - **`comment`**: Submit a single consolidated `COMMENT` review via `gh api --hostname "$GITHUB_HOST" "repos/${REPO}/pulls/${PR_NUMBER}/reviews"` with `event: "COMMENT"` (plus optional inline `comments[]`). **Never** send `event: "APPROVE"` or run `gh pr review --approve`.
 
 Include `cc @<GITHUB_USERNAME>` only if configured and team-appropriate, plus a concise transparent footer (`COMMENT_FOOTER`).
@@ -107,7 +110,7 @@ Run `notify.py` so the user gets alerted even when GitHub suppresses self-`@ment
   ```
 
 ## Step 8: Clean Up Worktree & Mark Reviewed (Required)
-Run the literal `WORKTREE_SCRIPT` cleanup path and `watch_prs.py` command provided in the prompt:
+Run the literal `WORKTREE_SCRIPT` cleanup path and `watch_prs.py` command provided in the prompt. Include `--lock-owner "<LOCK_OWNER>"` **only** if the prompt's Step 5 command includes it (sidecar mode passes it; headless mode keeps lock ownership in the parent process):
 
 ```bash
 /abs/path/to/plugins/swift-pr-reviewer/scripts/pr-worktree.sh cleanup <REPO> <PR_NUMBER> <CACHE_ROOT>
