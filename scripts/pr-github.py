@@ -210,7 +210,8 @@ def _capture_and_save_baseline(
     _save_snapshot(baseline_path, body, comments, commit_id=commit_id)
 
 
-def _restore_previous_draft(host: str, base: str, old_snapshot: dict[str, Any]) -> Any:
+def _restore_previous_draft(host: str, base: str, old_snapshot: dict[str, Any]) -> tuple[Any, list[dict[str, Any]]]:
+    """Recreate the previous draft. Returns the new review and the inline comments that were restored."""
     restore_payload: dict[str, Any] = {"body": str(old_snapshot.get("body") or "")}
     commit_id = old_snapshot.get("commit_id")
     if isinstance(commit_id, str) and commit_id.strip():
@@ -219,24 +220,28 @@ def _restore_previous_draft(host: str, base: str, old_snapshot: dict[str, Any]) 
         except ValueError:
             pass
     old_comments = old_snapshot.get("comments")
+    kept: list[dict[str, Any]] = []
     if isinstance(old_comments, list) and old_comments:
         restorable: list[dict[str, Any]] = []
         for item in old_comments:
             if not isinstance(item, dict) or not item.get("path") or "body" not in item:
                 continue
             entry = {k: v for k, v in item.items() if k in ALLOWED_COMMENT_KEYS and v is not None}
+            if "line" in entry:
+                entry.pop("position", None)  # GitHub rejects comments that carry both anchors.
             if "position" in entry or "line" in entry:
                 restorable.append(entry)
+                kept.append(item)
         if restorable:
             restore_payload["comments"] = restorable
     try:
-        return _run_gh_api(host, "POST", base, input_json=restore_payload)
+        return _run_gh_api(host, "POST", base, input_json=restore_payload), kept
     except RuntimeError:
         if "comments" not in restore_payload:
             raise
         # Retry body-only restore if inline line anchors cannot be recreated.
         body_only = {k: v for k, v in restore_payload.items() if k != "comments"}
-        return _run_gh_api(host, "POST", base, input_json=body_only)
+        return _run_gh_api(host, "POST", base, input_json=body_only), []
 
 
 def _current_user_login(host: str) -> str:
@@ -383,12 +388,21 @@ def main(argv: list[str] | None = None) -> int:
                 except (RuntimeError, json.JSONDecodeError, subprocess.TimeoutExpired, OSError) as post_exc:
                     print(f"[pr-github] Creating replacement draft failed: {post_exc}", file=sys.stderr)
                     try:
-                        restored = _restore_previous_draft(host, base, old_snapshot)
-                        _capture_and_save_baseline(host, base, baseline_path, restored, old_snapshot)
+                        restored, kept = _restore_previous_draft(host, base, old_snapshot)
+                        _capture_and_save_baseline(
+                            host, base, baseline_path, restored, {**old_snapshot, "comments": kept}
+                        )
                         print(
                             f"[pr-github] Restored previous draft on GitHub (local backup kept at {backup_path}).",
                             file=sys.stderr,
                         )
+                        dropped = len(old_snapshot["comments"]) - len(kept)
+                        if dropped:
+                            print(
+                                f"[pr-github] Warning: {dropped} inline comment(s) could not be restored and were "
+                                f"dropped from the draft; they are still in {backup_path}.",
+                                file=sys.stderr,
+                            )
                     except (RuntimeError, json.JSONDecodeError, subprocess.TimeoutExpired, OSError) as restore_exc:
                         print(
                             f"[pr-github] Failed to restore previous draft ({restore_exc}); "
