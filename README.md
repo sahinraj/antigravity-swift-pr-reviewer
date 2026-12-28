@@ -147,6 +147,7 @@ App sidecar and headless `launchd` modes share `~/.local/state/swift-pr-reviewer
 | `NOTIFY_CHANNEL` | `macos` | `macos`, `slack`, `teams`, or comma-separated list (e.g. `macos,slack`) |
 | `WEBHOOK_URL` | `""` | Slack incoming webhook URL, or Microsoft Teams **Workflows** webhook URL (Adaptive Card; Office 365 Connectors were retired in May 2026) |
 | `XCODE_SCHEME` | *(auto)* | Optional default scheme override for `xcodebuild test` |
+| `SIMULATOR_NAME` | *(auto)* | Optional iOS Simulator name override (otherwise picks an iPad simulator for iPad-only `TARGETED_DEVICE_FAMILY = 2` schemes, and iPhone otherwise) |
 | `TRUSTED_AUTHORS` | `""` | Optional comma-separated GitHub handles allowed to run builds/tests on cross-repository PRs (same-repository PRs are trusted by default) |
 | `REVIEW_TIMEOUT_MINUTES` | `45` | Timeout passed to `agy -p --print-timeout` in headless mode (with a 2-minute subprocess grace buffer); lock/pending TTLs scale above this automatically |
 | `BUILD_TIMEOUT_MINUTES` | `180` | Maximum run time for a single `scripts/pr-build.py test` run before stopping the build process group and heartbeats |
@@ -173,6 +174,7 @@ Sidecar `agent_permissions` apply only to conversations launched by `agentapi` i
       "command(gh pr diff)",
       "command(gh pr list)",
       "command(/Users/YOUR_USER/.gemini/config/plugins/swift-pr-reviewer/scripts/pr-worktree.sh prepare)",
+      "command(/Users/YOUR_USER/.gemini/config/plugins/swift-pr-reviewer/scripts/pr-worktree.sh diff)",
       "command(/Users/YOUR_USER/.gemini/config/plugins/swift-pr-reviewer/scripts/pr-worktree.sh cleanup)",
       "command(python3 /Users/YOUR_USER/.gemini/config/plugins/swift-pr-reviewer/scripts/pr-build.py list)",
       "command(python3 /Users/YOUR_USER/.gemini/config/plugins/swift-pr-reviewer/scripts/pr-build.py test)",
@@ -198,6 +200,12 @@ Sidecar `agent_permissions` apply only to conversations launched by `agentapi` i
   }
 }
 ```
+
+### Troubleshooting (Enterprise & macOS)
+
+- **`HTTP 403` OAuth App restriction on org repos:** If Antigravity's built-in **GitHub** plugin is enabled, its `gh` wrapper takes precedence over `/opt/homebrew/bin/gh` and may hit organization OAuth App access restrictions (`Access request pending`). Disable **Plugins → Installed → GitHub** in Antigravity so `gh` uses your local `/opt/homebrew/bin/gh` (first-party `gh auth login` or a fine-grained PAT without `contents: write`), then open a new conversation.
+- **Large PR diffs (>20,000 lines, `HTTP 406`):** `gh pr diff` hits GitHub's 20,000-line limit on very large PRs. Run `scripts/pr-worktree.sh diff <host> <owner/repo> <pr_number>` after `prepare` to generate `<CACHE_ROOT>/worktrees/<slug>-pr-<pr>.diff` locally (`cleanup` deletes it).
+- **Microsoft Teams Workflows setup:** Create a Power Automate flow with trigger **When a Teams webhook request is received** (**Who can trigger the flow?** set to **`Anyone`**) and one action **Post card in a chat or channel** (*Post as:* `Flow bot`, *Post in:* `Chat with Flow bot`, *Recipient:* your email). Set the **Adaptive Card** field using the expression `triggerOutputs()?['body']?['attachments']?[0]?['content']` (wrap with `string(...)` if your connector expects string input).
 
 ---
 

@@ -32,6 +32,12 @@ Never check out PR branches in the user's primary working directory. Invoke the 
 
 The script validates identifiers, looks up `baseRefName` from GitHub internally, fetches the PR into a bare mirror, creates a detached worktree, and prints the single `WORKTREE_DIR` path to stdout (all progress goes to stderr). Each PR gets its own `DerivedData` folder at `<CACHE_ROOT>/DerivedData/<REPO_SLUG>-pr-<PR_NUMBER>`.
 
+If `gh pr diff` fails with `HTTP 406` (`PullRequest.diff too_large` on >20,000-line PRs), generate the diff locally after `prepare` (it writes `<CACHE_ROOT>/worktrees/<REPO_SLUG>-pr-<PR_NUMBER>.diff` and prints its path; `cleanup` removes it):
+
+```bash
+/abs/path/to/plugins/swift-pr-reviewer/scripts/pr-worktree.sh diff <GITHUB_HOST> <REPO> <PR_NUMBER>
+```
+
 ## Step 3: Build & Run Unit Tests (Only for Trusted PRs)
 Invoke the bundled `BUILD_SCRIPT` using its literal path. It fetches `isCrossRepository` and `author` from GitHub itself, verifies the worktree `HEAD` matches `<HEAD_SHA>`, and refuses cross-repository PRs unless the author is listed in `TRUSTED_AUTHORS`:
 

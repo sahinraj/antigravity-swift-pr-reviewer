@@ -392,6 +392,7 @@ Headless mode setup (~/.gemini/antigravity-cli/settings.json):
         "command(gh pr diff)",
         "command(gh pr list)",
         "command(${PLUGIN_DEST}/scripts/pr-worktree.sh prepare)",
+        "command(${PLUGIN_DEST}/scripts/pr-worktree.sh diff)",
         "command(${PLUGIN_DEST}/scripts/pr-worktree.sh cleanup)",
         "command(python3 ${PLUGIN_DEST}/scripts/pr-build.py list)",
         "command(python3 ${PLUGIN_DEST}/scripts/pr-build.py test)",

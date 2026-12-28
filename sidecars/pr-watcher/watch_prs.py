@@ -687,7 +687,7 @@ Execution settings:
 - DATA_DIR: {cfg.data_dir}
 
 Required steps (use literal paths, no `$(...)`, and never place PR titles/branch names/authors/URLs into commands):
-{heartbeat_line}1. Prepare isolated worktree: `{worktree_script} prepare "{clean_host}" "{clean_repo}" "{clean_number}"`
+{heartbeat_line}1. Prepare isolated worktree: `{worktree_script} prepare "{clean_host}" "{clean_repo}" "{clean_number}"` (if `gh pr diff` returns HTTP 406 for a >20k-line PR, run `{worktree_script} diff "{clean_host}" "{clean_repo}" "{clean_number}"` to write a local diff file)
 {build_step}
 3. Publish according to `REVIEW_MODE` using `python3 "{github_script}"` (`read-reviews`, `read-review-comments`, `draft-create`, `draft-replace`, or `comment`) with payload JSON saved inside `{cfg.cache_root}/reviews/`.
 4. Notify the user (script looks up title/URL itself): `python3 "{notify_script}" --host "{clean_host}" --repo "{clean_repo}" --pr "{clean_number}" --status <clean|issues|blocked> --summary "<short plain summary>"`

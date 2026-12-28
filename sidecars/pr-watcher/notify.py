@@ -95,6 +95,7 @@ OPTIONAL_SENTINELS: dict[str, frozenset[str]] = {
     "WEBHOOK_URL": frozenset({"(none)"}),
     "TRUSTED_AUTHORS": frozenset({"(none)"}),
     "XCODE_SCHEME": frozenset({"auto", "(none)"}),
+    "SIMULATOR_NAME": frozenset({"auto", "(none)"}),
 }
 LEGACY_V1_DEFAULTS: dict[str, str] = {
     "GITHUB_HOST": "github.com",

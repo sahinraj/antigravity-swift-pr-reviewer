@@ -362,7 +362,54 @@ def _detect_project(worktree_dir: Path, project_path_override: str = "") -> tupl
     return "none", None
 
 
-def _pick_ios_simulator(xcrun: str) -> str:
+def _detect_device_family(xcodebuild: str, kind: str, target: Path, scheme: str) -> str:
+    """Return 'ipad' for iPad-only schemes (TARGETED_DEVICE_FAMILY = 2), otherwise 'iphone'."""
+    flag = "-workspace" if kind == "workspace" else "-project"
+    try:
+        proc = subprocess.run(
+            [xcodebuild, "-showBuildSettings", flag, str(target), "-scheme", scheme],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=60,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return "iphone"
+    if proc.returncode != 0:
+        return "iphone"
+
+    families: list[set[str]] = []
+    for raw_line in (proc.stdout or "").splitlines():
+        line = raw_line.strip()
+        if not line.startswith("TARGETED_DEVICE_FAMILY"):
+            continue
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        if key.strip() != "TARGETED_DEVICE_FAMILY":
+            continue
+        tokens = {tok.strip() for tok in val.split(",") if tok.strip()}
+        if tokens:
+            families.append(tokens)
+    if families and any(f == {"2"} for f in families) and not any(f == {"1"} for f in families):
+        return "ipad"
+    return "iphone"
+
+
+def _pick_ios_simulator(
+    xcrun: str,
+    *,
+    preferred_family: str = "iphone",
+    simulator_override: str = "",
+) -> str:
+    if simulator_override:
+        cleaned = validators.sanitize_control_chars(simulator_override, limit=120).strip()
+        if not cleaned or "," in cleaned:
+            raise ValueError(f"Invalid simulator name: {simulator_override!r}")
+        return cleaned
+
     proc = subprocess.run(
         [xcrun, "simctl", "list", "devices", "available", "-j"],
         capture_output=True,
@@ -381,6 +428,8 @@ def _pick_ios_simulator(xcrun: str) -> str:
     devices_map = data.get("devices")
     if not isinstance(devices_map, dict):
         return ""
+
+    preferred_token = "iPad" if preferred_family.lower() == "ipad" else "iPhone"
     for runtime in sorted(devices_map.keys(), reverse=True):
         if "iOS" not in runtime:
             continue
@@ -390,7 +439,7 @@ def _pick_ios_simulator(xcrun: str) -> str:
         for entry in entries:
             if isinstance(entry, dict) and entry.get("isAvailable") and entry.get("name"):
                 name = str(entry["name"])
-                if "iPhone" in name:
+                if preferred_token in name:
                     return name
         for entry in entries:
             if isinstance(entry, dict) and entry.get("isAvailable") and entry.get("name"):
@@ -465,6 +514,7 @@ def _run_test(
     pr_number: str,
     head_sha: str,
     scheme_override: str,
+    simulator_override: str = "",
     data_dir: Path | None = None,
     lock_owner: str = "",
     heartbeat_interval_seconds: float = DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
@@ -518,10 +568,13 @@ def _run_test(
             return 2
         scheme = str(schemes[0])
 
-    sim_name = _pick_ios_simulator(simctl)
+    sim_setting = simulator_override or notify.load_setting("SIMULATOR_NAME", "").strip()
+    preferred_family = "iphone" if sim_setting else _detect_device_family(xcodebuild, kind, target, scheme)
+    sim_name = _pick_ios_simulator(simctl, preferred_family=preferred_family, simulator_override=sim_setting)
     if not sim_name:
         print("No available iOS Simulator found.", file=sys.stderr)
         return 2
+    print(f"[pr-build] Selected simulator: {sim_name} (family: {preferred_family})", file=sys.stderr)
 
     derived_data = validators.resolve_derived_data_dir(cache_root, repo, pr_number)
     logs_dir = cache_root / "logs"
@@ -569,6 +622,7 @@ def main(argv: list[str] | None = None) -> int:
         sp.add_argument("--project-path", default="", help="Optional path relative to worktree root")
         if name == "test":
             sp.add_argument("--scheme", default="", help="Optional Xcode scheme override")
+            sp.add_argument("--simulator", default="", help="Optional iOS Simulator name override")
             sp.add_argument("--data-dir", default="", help="Optional watcher state directory for periodic heartbeats")
             sp.add_argument("--lock-owner", default="", help="Optional lock owner ID for periodic heartbeats")
 
@@ -600,6 +654,7 @@ def main(argv: list[str] | None = None) -> int:
             pr_number=args.pr_number,
             head_sha=str(pr_data.get("headRefOid") or args.sha),
             scheme_override=args.scheme,
+            simulator_override=args.simulator,
             data_dir=data_dir,
             lock_owner=args.lock_owner,
         )
