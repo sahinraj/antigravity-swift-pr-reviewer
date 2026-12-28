@@ -94,9 +94,28 @@ def main() -> int:
         "gh pr merge",
         "gh pr review",
         "git push",
+        "pr-config",
+        "mcp(",
     )
     for forbidden in broad_forbidden:
         assert_true(all(forbidden not in g for g in grants), f"broad/forbidden grant found: {forbidden}")
+
+    mcp_config_path = ROOT / "mcp_config.json"
+    assert_true(mcp_config_path.is_file(), "mcp_config.json missing")
+    mcp_config = json.loads(mcp_config_path.read_text(encoding="utf-8"))
+    settings_server = mcp_config.get("mcpServers", {}).get("settings")
+    assert_true(isinstance(settings_server, dict), "mcp_config.json missing mcpServers.settings")
+    assert_true(
+        settings_server.get("command") == "python3"
+        and any("${PLUGIN_ROOT}/scripts/pr-config-mcp.py" in str(a) for a in settings_server.get("args", [])),
+        "mcp_config.json settings server must launch ${PLUGIN_ROOT}/scripts/pr-config-mcp.py",
+    )
+
+    config_skill_md = ROOT / "skills" / "swift-pr-config" / "SKILL.md"
+    assert_true(config_skill_md.is_file(), "skills/swift-pr-config/SKILL.md missing")
+    config_skill_text = config_skill_md.read_text(encoding="utf-8")
+    assert_true(config_skill_text.startswith("---\n"), "swift-pr-config SKILL.md missing YAML frontmatter")
+    assert_true("name: swift-pr-config" in config_skill_text, "swift-pr-config SKILL.md name mismatch")
 
     skill_md = ROOT / "skills" / "swift-pr-review" / "SKILL.md"
     assert_true(skill_md.is_file(), "skills/swift-pr-review/SKILL.md missing")
@@ -212,6 +231,7 @@ def main() -> int:
         assert_true(f'"{forbidden}"' not in readme_text, f"README.md contains broad/forbidden grant: {forbidden}")
 
     for rel in (
+        "mcp_config.json",
         "rules/AGENTS.md",
         "docs/index.html",
         "docs/styles.css",
@@ -223,6 +243,9 @@ def main() -> int:
         "scripts/pr-worktree.sh",
         "scripts/pr-build.py",
         "scripts/pr-github.py",
+        "scripts/pr-config.py",
+        "scripts/pr-config-mcp.py",
+        "scripts/pr-config-ui.html",
         "scripts/run-headless.sh",
         "scripts/sync-swift-master-skills.sh",
         "scripts/uninstall.sh",

@@ -355,6 +355,7 @@ Next steps:
      - Review & approve the scoped permissions dialog
      - Check Automations -> Swift PR Auto-Reviewer (bundled sidecar scripts do not show a Run Now button;
        test immediately with steps 2-3 below or run "/swift-pr-review" in a New Conversation)
+     - Change settings live anytime without disabling via "/swift-pr-config" or the PR Reviewer Settings panel
      - Turn on Settings -> General -> Application -> "Prevent sleep" and "Keep in menu bar"
 
   2. Quick dry-run test from Terminal:
