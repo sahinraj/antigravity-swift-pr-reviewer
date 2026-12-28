@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -26,9 +27,10 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 import fcntl
 import tempfile
+import threading
 
 from notify import (
     dispatch,
@@ -50,6 +52,9 @@ HEADLESS_SUBPROCESS_GRACE_SECONDS = 120
 DEFAULT_MAX_RETRY_ATTEMPTS = 3
 DEFAULT_POLL_ERROR_COOLDOWN_SECONDS = 6 * 3600
 CLOSED_RECHECK_WINDOW_SECONDS = 7 * 86400
+REVIEW_REQUEST_LIMIT = 100  # gh defaults to 30
+SIGNAL_POLL_SECONDS = 0.2
+SHUTDOWN_EXIT_CODES = (128 + signal.SIGINT, 128 + signal.SIGTERM)
 
 
 @dataclass(frozen=True)
@@ -185,7 +190,12 @@ def load_config(
     data_dir_override: str = "",
 ) -> Config:
     raw_repos = repos_override or load_setting("WATCHED_REPOS", "")
-    watched = [r.strip() for r in raw_repos.split(",") if r.strip()]
+    # GitHub names are case-insensitive; keep the first spelling of each repo.
+    unique_repos: dict[str, str] = {}
+    for name in raw_repos.split(","):
+        if name.strip():
+            unique_repos.setdefault(name.strip().lower(), name.strip())
+    watched = list(unique_repos.values())
     cache_root = resolve_cache_root()
     data_dir = Path(data_dir_override).expanduser() if data_dir_override else default_data_dir()
     plugin_dir = Path(__file__).resolve().parents[2]
@@ -283,13 +293,39 @@ def save_state(state_path: Path, state: dict[str, dict[str, Any]]) -> None:
         raise
 
 
-def _update_pr_state(state_path: Path, pr_key: str, entry: dict[str, Any]) -> dict[str, Any]:
-    """Reload state immediately before updating a single PR key to avoid clobbering concurrent writes."""
+def _mutate_pr_state(
+    state_path: Path,
+    pr_key: str,
+    mutate: Callable[[dict[str, Any]], dict[str, Any] | None],
+) -> None:
+    """Read, change, and write one PR entry under a single lock. `mutate` returns None to skip the write."""
     with _lock_guard(state_path):
         latest = load_state(state_path)
-        latest[pr_key] = entry
-        save_state(state_path, latest)
-        return entry
+        prev = latest.get(pr_key)
+        entry = mutate(dict(prev) if isinstance(prev, dict) else {})
+        if entry is not None:
+            latest[pr_key] = entry
+            save_state(state_path, latest)
+
+
+def _update_pr_state(state_path: Path, pr_key: str, entry: dict[str, Any]) -> None:
+    """Replace a single PR entry without clobbering concurrent writes to other PRs."""
+    _mutate_pr_state(state_path, pr_key, lambda _prev: entry)
+
+
+def _set_pr_lifecycle(state_path: Path, pr_key: str, pr_state: str) -> None:
+    """Change only `pr_state`/`closed_at`, keeping whatever review result is currently recorded."""
+
+    def mutate(prev: dict[str, Any]) -> dict[str, Any] | None:
+        if not prev or str(prev.get("pr_state") or "OPEN").upper() == pr_state:
+            return None
+        updated = {k: v for k, v in prev.items() if k != "closed_at"}
+        updated["pr_state"] = pr_state
+        if pr_state == "CLOSED":
+            updated["closed_at"] = int(time.time())
+        return updated
+
+    _mutate_pr_state(state_path, pr_key, mutate)
 
 
 def load_meta(meta_path: Path) -> dict[str, Any]:
@@ -517,6 +553,8 @@ def fetch_review_requests(
         "open",
         "--search",
         "review-requested:@me",
+        "--limit",
+        str(REVIEW_REQUEST_LIMIT),
         "--json",
         "number,title,author,url,headRefOid,headRefName,baseRefName,isDraft,isCrossRepository,updatedAt",
     ]
@@ -549,6 +587,13 @@ def fetch_review_requests(
     else:
         prs = [p for p in prs if isinstance(p, dict)]
     return prs
+
+
+class PrNotFoundError(RuntimeError):
+    """The PR was deleted, transferred, or is no longer visible, so retrying will not help."""
+
+
+_PR_NOT_FOUND_RE = re.compile(r"Could not resolve to a PullRequest\b|\bHTTP 404\b", re.IGNORECASE)
 
 
 def fetch_pr_status(
@@ -592,7 +637,9 @@ def fetch_pr_status(
         raise RuntimeError(f"gh pr view timed out after {timeout_seconds}s for {repo}#{pr_number}") from exc
 
     if proc.returncode != 0:
-        raise RuntimeError(f"gh pr view failed for {repo}#{pr_number}: {proc.stderr.strip()}")
+        detail = proc.stderr.strip()
+        error_type = PrNotFoundError if _PR_NOT_FOUND_RE.search(detail) else RuntimeError
+        raise error_type(f"gh pr view failed for {repo}#{pr_number}: {detail}")
 
     try:
         data = json.loads(proc.stdout or "{}")
@@ -687,11 +734,11 @@ Execution settings:
 - DATA_DIR: {cfg.data_dir}
 
 Required steps (use literal paths, no `$(...)`, and never place PR titles/branch names/authors/URLs into commands):
-{heartbeat_line}1. Prepare isolated worktree: `{worktree_script} prepare "{clean_host}" "{clean_repo}" "{clean_number}"`
+{heartbeat_line}1. Prepare isolated worktree: `"{worktree_script}" prepare "{clean_host}" "{clean_repo}" "{clean_number}"`
 {build_step}
 3. Publish according to `REVIEW_MODE` using `python3 "{github_script}"` (`read-reviews`, `read-review-comments`, `draft-create`, `draft-replace`, or `comment`) with payload JSON saved inside `{cfg.cache_root}/reviews/`.
 4. Notify the user (script looks up title/URL itself): `python3 "{notify_script}" --host "{clean_host}" --repo "{clean_repo}" --pr "{clean_number}" --status <clean|issues|blocked> --summary "<short plain summary>"`
-5. Clean up the temporary git worktree and per-PR DerivedData: `{worktree_script} cleanup "{clean_repo}" "{clean_number}"`
+5. Clean up the temporary git worktree and per-PR DerivedData: `"{worktree_script}" cleanup "{clean_repo}" "{clean_number}"`
 6. Record completion (REQUIRED — without this call, headless mode treats the run as failed): `python3 "{watcher_script}" --mark-reviewed "{clean_repo}#{clean_number}" --sha "{clean_sha}" --status <clean|issues|blocked> --data-dir "{cfg.data_dir}"{lock_flag}`
 """
 
@@ -743,6 +790,29 @@ def _terminate_process_group(proc: subprocess.Popen[Any], grace_seconds: float =
         time.sleep(0.05)
 
 
+@contextmanager
+def trap_termination_signals() -> Iterator[list[int]]:
+    """Collect SIGTERM/SIGINT in the yielded list so callers can stop child processes before exiting."""
+    received: list[int] = []
+    if threading.current_thread() is not threading.main_thread():
+        yield received
+        return
+
+    previous: dict[int, Any] = {}
+    try:
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            previous[signum] = signal.getsignal(signum)
+            signal.signal(signum, lambda num, _frame: received.append(num))
+        yield received
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler if handler is not None else signal.SIG_DFL)
+
+
+def _exit_on_signal(signum: int, _frame: Any) -> None:
+    raise SystemExit(128 + signum)
+
+
 def invoke_headless_agent(
     prompt: str,
     *,
@@ -770,24 +840,38 @@ def invoke_headless_agent(
         else max(1, int(timeout_minutes)) * 60 + HEADLESS_SUBPROCESS_GRACE_SECONDS
     )
     cmd = [agy, "-p", prompt, "--print-timeout", print_timeout]
-    proc = subprocess.Popen(cmd, env=env, start_new_session=True)
-    try:
-        return proc.wait(timeout=hard_timeout)
-    except subprocess.TimeoutExpired:
-        print(
-            f"[watch_prs] agy -p timed out after {hard_timeout}s (--print-timeout {print_timeout}); "
-            "terminating process group.",
-            file=sys.stderr,
-        )
-        _terminate_process_group(proc)
-        return 124
+    # Trap signals before launching so the detached agy process group can never be orphaned.
+    with trap_termination_signals() as received:
+        proc = subprocess.Popen(cmd, env=env, start_new_session=True)
+        deadline = time.monotonic() + hard_timeout
+        while True:
+            if received:
+                print(
+                    f"[watch_prs] Received signal {received[0]}; terminating agy process group.",
+                    file=sys.stderr,
+                )
+                _terminate_process_group(proc)
+                return 128 + received[0]
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                print(
+                    f"[watch_prs] agy -p timed out after {hard_timeout}s (--print-timeout {print_timeout}); "
+                    "terminating process group.",
+                    file=sys.stderr,
+                )
+                _terminate_process_group(proc)
+                return 124
+            try:
+                return proc.wait(timeout=min(SIGNAL_POLL_SECONDS, remaining))
+            except subprocess.TimeoutExpired:
+                continue
 
 
-def _notify(cfg: Config, status: str, repo: str, pr_num: str, title: str, url: str, summary: str) -> None:
+def _notify(cfg: Config, status: str, repo: str, pr_num: str, title: str, url: str, summary: str) -> dict[str, bool]:
     channels = [c.strip() for c in cfg.notify_channel.split(",") if c.strip()]
     if not channels:
-        return
-    dispatch(
+        return {}
+    return dispatch(
         channels=channels,
         status=status,
         repo=repo,
@@ -811,15 +895,19 @@ def _notify_failure(cfg: Config, repo: str, pr: dict[str, Any], summary: str) ->
     )
 
 
-def _notify_poll_error_rate_limited(cfg: Config, repo_errors: list[str]) -> None:
+def _notify_poll_error_rate_limited(cfg: Config, repo_errors: list[tuple[str, str]]) -> None:
     meta_path = cfg.data_dir / "meta.json"
     meta = load_meta(meta_path)
     last_sent = _safe_float(meta.get("poll_error_notified_at"), 0.0)
     now = time.time()
     if (now - last_sent) < cfg.poll_error_cooldown_seconds:
         return
-    summary = f"Failed to poll {len(repo_errors)} repo(s): {repo_errors[0]}"
-    _notify(cfg, "blocked", cfg.watched_repos[0] if cfg.watched_repos else "watcher", "", "PR Polling Error", "", summary)
+    first_repo, first_error = repo_errors[0]
+    failing_repos = {repo.lower() for repo, _ in repo_errors}
+    summary = f"Failed to poll {len(failing_repos)} repo(s): {first_error}"
+    results = _notify(cfg, "blocked", first_repo, "", "PR Polling Error", "", summary)
+    if not any(results.values()):
+        return  # Nothing was delivered, so try again on the next poll.
     meta["poll_error_notified_at"] = int(now)
     save_meta(meta_path, meta)
 
@@ -833,20 +921,17 @@ def mark_reviewed(
     lock_owner: str = "",
 ) -> None:
     state_path = data_dir / "state.json"
-    latest = load_state(state_path)
-    prev = latest.get(pr_key) if isinstance(latest.get(pr_key), dict) else {}
-    attempts = _safe_int(prev.get("attempts"), 0) if prev.get("head_sha") == sha else 0
-    _update_pr_state(
-        state_path,
-        pr_key,
-        {
+
+    def mutate(prev: dict[str, Any]) -> dict[str, Any]:
+        return {
             "head_sha": sha,
             "status": status,
-            "attempts": attempts,
+            "attempts": _safe_int(prev.get("attempts"), 0) if prev.get("head_sha") == sha else 0,
             "pr_state": "OPEN",
             "updated_at": int(time.time()),
-        },
-    )
+        }
+
+    _mutate_pr_state(state_path, pr_key, mutate)
     # Only release the lock if the caller explicitly proves ownership (and last active PR finished).
     if lock_owner:
         release_lock(data_dir / "review.lock", owner=lock_owner, pr_key=pr_key)
@@ -935,7 +1020,7 @@ def _collect_tracked_pr_numbers(
         if not key.startswith(prefix) or not isinstance(entry, dict):
             continue
         pr_state = str(entry.get("pr_state") or "OPEN").upper()
-        if pr_state == "MERGED":
+        if pr_state in ("MERGED", "NOT_FOUND"):
             continue
         if pr_state == "CLOSED":
             closed_at = _safe_float(entry.get("closed_at"), _safe_float(entry.get("updated_at"), 0.0))
@@ -998,10 +1083,11 @@ def poll_once(cfg: Config, *, mode: str, dry_run: bool) -> int:
 
     launched = 0
     keep_lock = False
-    repo_errors: list[str] = []
+    repo_errors: list[tuple[str, str]] = []
     try:
         state = load_state(state_path, backup_corrupt=not dry_run)
         candidates: list[tuple[int, int, str, str, str, dict[str, Any]]] = []
+        candidate_keys: set[str] = set()
 
         for repo in cfg.watched_repos:
             seen_numbers: set[int] = set()
@@ -1018,15 +1104,21 @@ def poll_once(cfg: Config, *, mode: str, dry_run: bool) -> int:
                     if num > 0:
                         seen_numbers.add(num)
                         repo_prs.append(pr)
+                        # Resume tracking a PR that became visible again.
+                        pr_key = f"{repo}#{num}"
+                        entry = state.get(pr_key)
+                        if not dry_run and isinstance(entry, dict) and entry.get("pr_state") == "NOT_FOUND":
+                            _set_pr_lifecycle(state_path, pr_key, "OPEN")
             except RuntimeError as exc:
                 msg = str(exc)
                 print(f"[watch_prs] {msg}", file=sys.stderr)
-                repo_errors.append(msg)
+                repo_errors.append((repo, msg))
                 continue
 
             # Also check open PRs already tracked in state.json (GitHub removes review-requested:@me
             # after a COMMENT review is submitted, so follow-up commits would otherwise be missed).
             for num in _collect_tracked_pr_numbers(repo, state, seen_numbers):
+                pr_key = f"{repo}#{num}"
                 try:
                     pr = fetch_pr_status(
                         repo,
@@ -1034,30 +1126,23 @@ def poll_once(cfg: Config, *, mode: str, dry_run: bool) -> int:
                         cfg.github_host,
                         timeout_seconds=cfg.gh_timeout_seconds,
                     )
+                except PrNotFoundError as exc:
+                    print(f"[watch_prs] {exc}; no longer tracking {pr_key}.", file=sys.stderr)
+                    if not dry_run:
+                        _set_pr_lifecycle(state_path, pr_key, "NOT_FOUND")
+                    continue
                 except RuntimeError as exc:
                     msg = str(exc)
                     print(f"[watch_prs] {msg}", file=sys.stderr)
-                    repo_errors.append(msg)
+                    repo_errors.append((repo, msg))
                     continue
                 if not pr:
                     continue
                 pr_state = str(pr.get("state") or "OPEN").upper()
-                pr_key = f"{repo}#{num}"
+                if pr_state in ("OPEN", "CLOSED", "MERGED") and not dry_run:
+                    _set_pr_lifecycle(state_path, pr_key, pr_state)
                 if pr_state in ("CLOSED", "MERGED"):
-                    if not dry_run:
-                        prev = load_state(state_path).get(pr_key, {})
-                        if isinstance(prev, dict) and prev.get("pr_state") != pr_state:
-                            updated = {**prev, "pr_state": pr_state}
-                            if pr_state == "CLOSED":
-                                updated["closed_at"] = int(time.time())
-                            _update_pr_state(state_path, pr_key, updated)
                     continue
-                if pr_state == "OPEN" and not dry_run:
-                    prev = load_state(state_path).get(pr_key, {})
-                    if isinstance(prev, dict) and str(prev.get("pr_state") or "").upper() == "CLOSED":
-                        reopened = {k: v for k, v in prev.items() if k != "closed_at"}
-                        reopened["pr_state"] = "OPEN"
-                        _update_pr_state(state_path, pr_key, reopened)
                 if not cfg.include_drafts and pr.get("isDraft"):
                     continue
                 repo_prs.append(pr)
@@ -1103,6 +1188,9 @@ def poll_once(cfg: Config, *, mode: str, dry_run: bool) -> int:
                 ):
                     continue
 
+                if pr_key.lower() in candidate_keys:
+                    continue
+                candidate_keys.add(pr_key.lower())
                 candidates.append((attempts, number, repo, pr_key, head_sha, pr))
 
         # Prefer PRs with the fewest attempts so one stuck PR never starves the queue.
@@ -1184,6 +1272,12 @@ def poll_once(cfg: Config, *, mode: str, dry_run: bool) -> int:
                             f"[watch_prs] Completed headless review for {pr_key} @ {head_sha[:7]} "
                             f"(status: {latest_entry.get('status')})"
                         )
+                    elif rc in SHUTDOWN_EXIT_CODES:
+                        reason = f"Headless review stopped by signal {rc - 128}."
+                        print(f"[watch_prs] {reason} ({pr_key})", file=sys.stderr)
+                        # Skip notifications: launchd sends SIGKILL soon after SIGTERM, and the lock
+                        # must be released first. The next poll reports a PR that is out of retries.
+                        _record_failure(state_path, pr_key, head_sha, attempts, reason)
                     else:
                         gave_up = attempts >= cfg.max_retry_attempts
                         if rc == 124:
@@ -1200,6 +1294,8 @@ def poll_once(cfg: Config, *, mode: str, dry_run: bool) -> int:
                         print(f"[watch_prs] {reason} ({pr_key})", file=sys.stderr)
                         _record_failure(state_path, pr_key, head_sha, attempts, reason, gave_up=gave_up)
                         _notify_failure(cfg, repo, pr, reason)
+                    if rc in SHUTDOWN_EXIT_CODES:
+                        return rc
         finally:
             if holding_dispatch and lock_owner:
                 release_lock(lock_path, owner=lock_owner, pr_key=dispatch_sentinel)
@@ -1257,6 +1353,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(f"[watch_prs] Marked {args.mark_reviewed} @ {args.sha[:7]} as {args.status}")
         return 0
+    if args.mode == "headless":
+        # Unwind normally on SIGTERM while polling so review.lock is released.
+        signal.signal(signal.SIGTERM, _exit_on_signal)
     return poll_once(cfg, mode=args.mode, dry_run=args.dry_run)
 
 

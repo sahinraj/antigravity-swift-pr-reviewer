@@ -340,7 +340,7 @@ def send_macos(heading: str, body: str, url: str) -> bool:
     notifier = shutil.which("terminal-notifier")
     if notifier:
         cmd = [notifier, "-title", heading, "-message", body, "-sound", "default"]
-        if url:
+        if _is_http_url(url):
             cmd.extend(["-open", url])
         return subprocess.run(cmd, check=False).returncode == 0
 
@@ -370,7 +370,7 @@ def post_webhook(webhook_url: str, payload: dict[str, Any]) -> bool:
         )
         with urllib.request.urlopen(req, timeout=15) as resp:
             return 200 <= resp.status < 300
-    except (ValueError, http.client.InvalidURL, urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (ValueError, http.client.HTTPException, urllib.error.URLError, TimeoutError, OSError) as exc:
         print(f"[notify:webhook] Delivery failed: {exc}", file=sys.stderr)
         return False
 
