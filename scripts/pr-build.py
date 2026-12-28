@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -102,15 +103,67 @@ def verify_build_allowed(
     return True, f"Trusted PR ({reason})", worktree_dir, pr_data
 
 
-def _detect_project(worktree_dir: Path) -> tuple[str, Path | None]:
+_SKIP_DIRS = frozenset({".git", ".build", "DerivedData", "Pods", "Carthage", "SourcePackages"})
+
+
+def _validate_project_path(worktree_dir: Path, raw_path: str) -> tuple[str, Path]:
+    root = worktree_dir.resolve()
+    candidate = (root / raw_path).resolve()
+    try:
+        candidate.relative_to(root)
+    except ValueError as exc:
+        raise ValueError(f"--project-path must stay inside the worktree: {raw_path!r}") from exc
+    if candidate.name == "Package.swift" and candidate.is_file():
+        return "spm", candidate
+    if candidate.suffix == ".xcworkspace" and candidate.is_dir():
+        return "workspace", candidate
+    if candidate.suffix == ".xcodeproj" and candidate.is_dir():
+        return "project", candidate
+    raise ValueError(f"--project-path must point to Package.swift, *.xcworkspace, or *.xcodeproj: {raw_path!r}")
+
+
+def _detect_project(worktree_dir: Path, project_path_override: str = "") -> tuple[str, Path | None]:
+    if project_path_override:
+        return _validate_project_path(worktree_dir, project_path_override)
+
     if (worktree_dir / "Package.swift").is_file():
         return "spm", worktree_dir / "Package.swift"
-    workspaces = sorted(p for p in worktree_dir.glob("*.xcworkspace") if p.is_dir())
+
+    workspaces: list[tuple[int, str, Path]] = []
+    projects: list[tuple[int, str, Path]] = []
+    packages: list[tuple[int, str, Path]] = []
+    root = worktree_dir.resolve()
+    for dirpath, dirnames, filenames in os.walk(root):
+        current = Path(dirpath)
+        rel_parts = current.relative_to(root).parts
+        depth = len(rel_parts)
+        kept_dirs: list[str] = []
+        for name in sorted(dirnames):
+            if name in _SKIP_DIRS:
+                continue
+            full = current / name
+            if name.endswith(".xcworkspace"):
+                # Skip internal workspace embedded inside an .xcodeproj bundle.
+                if current.suffix != ".xcodeproj":
+                    workspaces.append((depth, str(full.relative_to(root)), full))
+                continue
+            if name.endswith(".xcodeproj"):
+                projects.append((depth, str(full.relative_to(root)), full))
+                continue
+            kept_dirs.append(name)
+        dirnames[:] = kept_dirs
+        if "Package.swift" in filenames:
+            packages.append((depth, str((current / "Package.swift").relative_to(root)), current / "Package.swift"))
+
     if workspaces:
-        return "workspace", workspaces[0]
-    projects = sorted(p for p in worktree_dir.glob("*.xcodeproj") if p.is_dir())
+        workspaces.sort()
+        return "workspace", workspaces[0][2]
     if projects:
-        return "project", projects[0]
+        projects.sort()
+        return "project", projects[0][2]
+    if packages:
+        packages.sort()
+        return "spm", packages[0][2]
     return "none", None
 
 
@@ -205,7 +258,8 @@ def _run_test(
         if not swift_bin:
             print("swift not found on PATH", file=sys.stderr)
             return 127
-        cmd = [swift_bin, "test", "--package-path", str(worktree_dir)]
+        pkg_dir = target.parent if target.name == "Package.swift" else worktree_dir
+        cmd = [swift_bin, "test", "--package-path", str(pkg_dir)]
         print(f"[pr-build] Running: {' '.join(cmd)}", file=sys.stderr)
         return subprocess.run(cmd, check=False).returncode
 
@@ -276,6 +330,7 @@ def main(argv: list[str] | None = None) -> int:
         sp.add_argument("repo", help="Repository in owner/repo format")
         sp.add_argument("pr_number", help="Pull request number")
         sp.add_argument("--sha", required=True, help="Expected PR HEAD commit SHA")
+        sp.add_argument("--project-path", default="", help="Optional path relative to worktree root")
         if name == "test":
             sp.add_argument("--scheme", default="", help="Optional Xcode scheme override")
 
@@ -292,7 +347,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[pr-build] {reason}", file=sys.stderr)
         return 4
 
-    kind, target = _detect_project(worktree_dir)
+    try:
+        kind, target = _detect_project(worktree_dir, args.project_path)
+    except ValueError as exc:
+        print(f"[pr-build] {exc}", file=sys.stderr)
+        return 2
+
     if args.command == "list":
         return _run_list(kind, target)
     return _run_test(

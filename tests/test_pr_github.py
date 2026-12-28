@@ -103,8 +103,15 @@ class PrGithubTests(unittest.TestCase):
                 self.assertEqual(pr_github.main(["draft-replace", "github.com", "acme/app", "12", "55", "--payload-file", str(updated)]), 4)
                 mocked_api.assert_not_called()
 
-            # Save baseline via draft-create.
-            with mock.patch.object(pr_github, "_run_gh_api", return_value={"id": 55}):
+            # Save baseline via draft-create (read-back returns created comment list).
+            def fake_create(host: str, method: str, endpoint: str, **kwargs: object) -> object:
+                if method == "POST":
+                    return {"id": 55}
+                if method == "GET" and endpoint.endswith("/reviews/55/comments"):
+                    return [{"path": "App.swift", "line": 10, "body": "Note"}]
+                return {}
+
+            with mock.patch.object(pr_github, "_run_gh_api", side_effect=fake_create):
                 self.assertEqual(pr_github.main(["draft-create", "github.com", "acme/app", "12", "--payload-file", str(initial)]), 0)
 
             # Edited remote body must refuse without DELETE.
@@ -137,6 +144,93 @@ class PrGithubTests(unittest.TestCase):
                 self.assertEqual(pr_github.main(["draft-replace", "github.com", "acme/app", "12", "55", "--payload-file", str(updated)]), 0)
             self.assertIn(("DELETE", "repos/acme/app/pulls/12/reviews/55"), calls)
             self.assertIn(("POST", "repos/acme/app/pulls/12/reviews"), calls)
+
+    def test_draft_replace_matches_github_null_line_fields_and_restores_on_post_failure(self) -> None:
+        initial = self._write_payload(
+            "draft_line.json",
+            {
+                "body": "Initial body",
+                "commit_id": VALID_SHA,
+                "comments": [{"path": "App.swift", "line": 42, "side": "RIGHT", "body": "Check this"}],
+            },
+        )
+        replacement = self._write_payload("draft_next.json", {"body": "Next body", "comments": []})
+        gh_comment_shape = [
+            {"path": "App.swift", "body": "Check this", "line": None, "original_line": None, "side": None, "position": 7}
+        ]
+
+        with mock.patch.object(pr_github.notify, "resolve_cache_root", return_value=self.cache_root), mock.patch.object(
+            pr_github.notify, "load_setting", return_value="draft"
+        ):
+            # Capture remote comment shape on create (where line/original_line/side are null).
+            def fake_create(host: str, method: str, endpoint: str, **kwargs: object) -> object:
+                if method == "POST":
+                    return {"id": 101}
+                if method == "GET" and endpoint.endswith("/101/comments"):
+                    return gh_comment_shape
+                return {}
+
+            with mock.patch.object(pr_github, "_run_gh_api", side_effect=fake_create):
+                self.assertEqual(
+                    pr_github.main(["draft-create", "github.com", "acme/app", "12", "--payload-file", str(initial)]),
+                    0,
+                )
+
+            # Simulate failed replacement POST after DELETE -> previous draft must be restored.
+            post_calls: list[dict[str, object]] = []
+
+            def fake_replace_fail_then_restore(host: str, method: str, endpoint: str, **kwargs: object) -> object:
+                if endpoint == "user":
+                    return {"login": "alice"}
+                if method == "GET" and endpoint.endswith("/reviews/101"):
+                    return {"state": "PENDING", "user": {"login": "alice"}, "body": "Initial body", "commit_id": VALID_SHA}
+                if method == "GET" and endpoint.endswith("/reviews/101/comments"):
+                    return gh_comment_shape
+                if method == "DELETE":
+                    return {}
+                if method == "POST":
+                    payload = kwargs.get("input_json")
+                    assert isinstance(payload, dict)
+                    post_calls.append(payload)
+                    if payload.get("body") == "Next body":
+                        raise RuntimeError("HTTP 502 Bad Gateway")
+                    return {"id": 102}
+                if method == "GET" and endpoint.endswith("/reviews/102/comments"):
+                    return gh_comment_shape
+                return {}
+
+            with mock.patch.object(pr_github, "_run_gh_api", side_effect=fake_replace_fail_then_restore):
+                rc = pr_github.main(
+                    ["draft-replace", "github.com", "acme/app", "12", "101", "--payload-file", str(replacement)]
+                )
+            self.assertEqual(rc, 1)
+            self.assertEqual([c["body"] for c in post_calls], ["Next body", "Initial body"])
+            backup = self.cache_root / "reviews" / "acme__app-pr-12.replaced-draft-backup.json"
+            self.assertTrue(backup.is_file())
+
+    def test_read_reviews_paginates_and_invalid_review_mode_is_consistent(self) -> None:
+        slurped = json.dumps([[{"id": 1}], [{"id": 2}]])
+        fake_proc = mock.Mock(returncode=0, stdout=slurped, stderr="")
+        with mock.patch.object(pr_github.shutil, "which", return_value="/usr/bin/gh"), mock.patch.object(
+            pr_github.subprocess, "run", return_value=fake_proc
+        ) as mocked_run:
+            data = pr_github._run_gh_api("github.com", "GET", "repos/acme/app/pulls/12/reviews", paginate=True)
+            self.assertEqual(data, [{"id": 1}, {"id": 2}])
+            cmd = mocked_run.call_args.args[0]
+            self.assertIn("--paginate", cmd)
+            self.assertIn("--slurp", cmd)
+
+        with mock.patch.object(pr_github.notify, "load_setting", return_value="typo-mode"):
+            self.assertEqual(pr_github.notify.load_review_mode(), "dry-run")
+            payload = self._write_payload("m.json", {"body": "x"})
+            with mock.patch.object(pr_github.notify, "resolve_cache_root", return_value=self.cache_root), mock.patch.object(
+                pr_github, "_run_gh_api"
+            ) as mocked_api:
+                self.assertEqual(
+                    pr_github.main(["draft-create", "github.com", "acme/app", "12", "--payload-file", str(payload)]),
+                    3,
+                )
+                mocked_api.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -32,6 +32,11 @@ def _draft_baseline_path(cache_root: Path, repo: str, pr_number: str) -> Path:
     return cache_root / "reviews" / f"{slug}-pr-{pr_number}.last-draft.json"
 
 
+def _backup_draft_path(cache_root: Path, repo: str, pr_number: str) -> Path:
+    slug = validators.repo_slug(repo)
+    return cache_root / "reviews" / f"{slug}-pr-{pr_number}.replaced-draft-backup.json"
+
+
 def _normalize_comment(raw: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key in ("path", "body", "side", "start_side"):
@@ -65,6 +70,8 @@ def _normalize_remote_comments(comments: Any) -> list[dict[str, Any]]:
             entry["start_line"] = start_line
         if item.get("start_side") is not None:
             entry["start_side"] = str(item["start_side"])
+        if item.get("position") is not None:
+            entry["position"] = item["position"]
         result.append(entry)
     return result
 
@@ -127,18 +134,30 @@ def _load_payload_file(path_str: str, cache_root: Path) -> dict[str, Any]:
         raise ValueError(f"Could not read payload JSON: {exc}") from exc
 
 
+def _flatten_slurped_pages(data: Any) -> list[Any]:
+    if not isinstance(data, list):
+        return []
+    if data and all(isinstance(page, list) for page in data):
+        return [item for page in data for item in page]
+    return data
+
+
 def _run_gh_api(
     host: str,
     method: str,
     endpoint: str,
     *,
     input_json: dict[str, Any] | None = None,
+    paginate: bool = False,
     timeout_seconds: int = 60,
 ) -> Any:
     gh = shutil.which("gh")
     if not gh:
         raise RuntimeError("gh CLI not found on PATH.")
-    cmd = [gh, "api", "--hostname", host, "--method", method, endpoint]
+    cmd = [gh, "api", "--hostname", host, "--method", method]
+    if paginate:
+        cmd.extend(["--paginate", "--slurp"])
+    cmd.append(endpoint)
     stdin_text: str | None = None
     if input_json is not None:
         cmd.extend(["--input", "-"])
@@ -157,34 +176,67 @@ def _run_gh_api(
     if proc.returncode != 0:
         raise RuntimeError(f"gh api {method} {endpoint} failed: {proc.stderr.strip()}")
     if not proc.stdout.strip():
-        return {}
-    return json.loads(proc.stdout)
+        return [] if paginate else {}
+    parsed = json.loads(proc.stdout)
+    return _flatten_slurped_pages(parsed) if paginate else parsed
 
 
-def _save_baseline(baseline_path: Path, payload: dict[str, Any]) -> None:
-    baseline_path.parent.mkdir(parents=True, exist_ok=True)
-    snapshot = {
-        "body": payload.get("body", ""),
-        "comments": [_normalize_comment(c) for c in payload.get("comments", [])],
-    }
-    baseline_path.write_text(json.dumps(snapshot, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+def _save_snapshot(path: Path, body: str, comments: list[dict[str, Any]], *, commit_id: str = "") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    snapshot: dict[str, Any] = {"body": body, "comments": comments}
+    if commit_id:
+        snapshot["commit_id"] = commit_id
+    path.write_text(json.dumps(snapshot, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def _comments_match_baseline(remote_comments: list[dict[str, Any]], baseline_comments: list[dict[str, Any]]) -> bool:
-    if len(remote_comments) != len(baseline_comments):
-        return False
-    for rem, base in zip(remote_comments, baseline_comments):
-        if rem.get("path") != base.get("path") or rem.get("body") != base.get("body"):
-            return False
-        if "line" in base and rem.get("line") != base.get("line"):
-            return False
-        if "side" in base and rem.get("side") != base.get("side"):
-            return False
-        if "start_line" in base and rem.get("start_line") != base.get("start_line"):
-            return False
-        if "start_side" in base and rem.get("start_side") != base.get("start_side"):
-            return False
-    return True
+def _capture_and_save_baseline(
+    host: str,
+    base: str,
+    baseline_path: Path,
+    result: Any,
+    fallback_payload: dict[str, Any],
+) -> None:
+    body = str(fallback_payload.get("body") or "")
+    commit_id = str(fallback_payload.get("commit_id") or "")
+    comments = _normalize_remote_comments(fallback_payload.get("comments", []))
+    review_id = result.get("id") if isinstance(result, dict) else None
+    if isinstance(review_id, int) and review_id > 0:
+        try:
+            remote_comments = _run_gh_api(host, "GET", f"{base}/{review_id}/comments", paginate=True)
+            if isinstance(remote_comments, list):
+                comments = _normalize_remote_comments(remote_comments)
+        except (RuntimeError, ValueError, json.JSONDecodeError):
+            pass
+    _save_snapshot(baseline_path, body, comments, commit_id=commit_id)
+
+
+def _restore_previous_draft(host: str, base: str, old_snapshot: dict[str, Any]) -> Any:
+    restore_payload: dict[str, Any] = {"body": str(old_snapshot.get("body") or "")}
+    commit_id = old_snapshot.get("commit_id")
+    if isinstance(commit_id, str) and commit_id.strip():
+        try:
+            restore_payload["commit_id"] = validators.validate_sha(commit_id)
+        except ValueError:
+            pass
+    old_comments = old_snapshot.get("comments")
+    if isinstance(old_comments, list) and old_comments:
+        restorable: list[dict[str, Any]] = []
+        for item in old_comments:
+            if not isinstance(item, dict) or not item.get("path") or "body" not in item:
+                continue
+            entry = {k: v for k, v in item.items() if k in ALLOWED_COMMENT_KEYS and v is not None}
+            if "position" in entry or "line" in entry:
+                restorable.append(entry)
+        if restorable:
+            restore_payload["comments"] = restorable
+    try:
+        return _run_gh_api(host, "POST", base, input_json=restore_payload)
+    except RuntimeError:
+        if "comments" not in restore_payload:
+            raise
+        # Retry body-only restore if inline line anchors cannot be recreated.
+        body_only = {k: v for k, v in restore_payload.items() if k != "comments"}
+        return _run_gh_api(host, "POST", base, input_json=body_only)
 
 
 def _current_user_login(host: str) -> str:
@@ -241,17 +293,18 @@ def main(argv: list[str] | None = None) -> int:
 
     base = f"repos/{repo}/pulls/{pr_number}/reviews"
     if args.command == "read-reviews":
-        data = _run_gh_api(host, "GET", base)
+        data = _run_gh_api(host, "GET", base, paginate=True)
         print(json.dumps(data, indent=2))
         return 0
     if args.command == "read-review-comments":
-        data = _run_gh_api(host, "GET", f"{base}/{review_id}/comments")
+        data = _run_gh_api(host, "GET", f"{base}/{review_id}/comments", paginate=True)
         print(json.dumps(data, indent=2))
         return 0
 
-    review_mode = notify.load_setting("REVIEW_MODE", "draft").strip().lower()
+    review_mode = notify.load_review_mode()
     cache_root = notify.resolve_cache_root()
     baseline_path = _draft_baseline_path(cache_root, repo, pr_number)
+    backup_path = _backup_draft_path(cache_root, repo, pr_number)
 
     if args.command in ("draft-create", "draft-replace"):
         if review_mode != "draft":
@@ -286,22 +339,53 @@ def main(argv: list[str] | None = None) -> int:
             if remote_author != current_user:
                 print("[pr-github] Refusing draft-replace: remote review is not authored by the current user.", file=sys.stderr)
                 return 4
-            if str(remote_review.get("body") or "") != str(baseline.get("body") or ""):
+            remote_body = str(remote_review.get("body") or "")
+            if remote_body != str(baseline.get("body") or ""):
                 print("[pr-github] Refusing draft-replace: remote review body differs from saved baseline.", file=sys.stderr)
                 return 4
 
             remote_comments = _normalize_remote_comments(
-                _run_gh_api(host, "GET", f"{base}/{review_id}/comments")
+                _run_gh_api(host, "GET", f"{base}/{review_id}/comments", paginate=True)
             )
-            base_comments = [_normalize_comment(c) for c in baseline.get("comments", []) if isinstance(c, dict)]
-            if not _comments_match_baseline(remote_comments, base_comments):
+            base_comments = _normalize_remote_comments(baseline.get("comments", []))
+            if remote_comments != base_comments:
                 print("[pr-github] Refusing draft-replace: remote inline comments differ from saved baseline.", file=sys.stderr)
                 return 4
 
+            old_snapshot = {
+                "body": remote_body,
+                "comments": remote_comments,
+                "commit_id": str(remote_review.get("commit_id") or baseline.get("commit_id") or ""),
+            }
+            _save_snapshot(backup_path, old_snapshot["body"], old_snapshot["comments"], commit_id=old_snapshot["commit_id"])
             _run_gh_api(host, "DELETE", f"{base}/{review_id}")
 
+            try:
+                result = _run_gh_api(host, "POST", base, input_json=payload)
+            except Exception as post_exc:
+                print(f"[pr-github] Creating replacement draft failed: {post_exc}", file=sys.stderr)
+                try:
+                    restored = _restore_previous_draft(host, base, old_snapshot)
+                    _capture_and_save_baseline(host, base, baseline_path, restored, old_snapshot)
+                    print(
+                        f"[pr-github] Restored previous draft on GitHub (local backup kept at {backup_path}).",
+                        file=sys.stderr,
+                    )
+                except Exception as restore_exc:
+                    print(
+                        f"[pr-github] Failed to restore previous draft ({restore_exc}); "
+                        f"saved locally at {backup_path}.",
+                        file=sys.stderr,
+                    )
+                return 1
+
+            backup_path.unlink(missing_ok=True)
+            _capture_and_save_baseline(host, base, baseline_path, result, payload)
+            print(json.dumps(result, indent=2))
+            return 0
+
         result = _run_gh_api(host, "POST", base, input_json=payload)
-        _save_baseline(baseline_path, payload)
+        _capture_and_save_baseline(host, base, baseline_path, result, payload)
         print(json.dumps(result, indent=2))
         return 0
 

@@ -32,6 +32,7 @@ import tempfile
 
 from notify import (
     dispatch,
+    load_review_mode,
     load_setting,
     load_setting_preserve_empty,
     load_trusted_authors,
@@ -207,9 +208,7 @@ def load_config(
         DEFAULT_POLL_ERROR_COOLDOWN_SECONDS,
     )
 
-    review_mode = load_setting("REVIEW_MODE", "draft").strip().lower()
-    if review_mode not in ("dry-run", "draft", "comment"):
-        review_mode = "draft"
+    review_mode = load_review_mode()
 
     return Config(
         watched_repos=watched,

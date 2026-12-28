@@ -328,7 +328,7 @@ Next steps:
      python3 "$PLUGIN_DEST/sidecars/pr-watcher/watch_prs.py" --repos "owner/repo" --dry-run
 
   3. Test macOS notification banner:
-     python3 "$PLUGIN_DEST/sidecars/pr-watcher/notify.py" --status clean --repo "owner/repo" --pr 1 --title "Smoke Test" --summary "Notifications are working." --dry-run
+     python3 "$PLUGIN_DEST/sidecars/pr-watcher/notify.py" --status clean --repo "owner/repo" --pr 1 --title "Smoke Test" --url "https://github.com/owner/repo/pull/1" --summary "Notifications are working."
 EOF
 
 if [ "$HEADLESS" = true ]; then

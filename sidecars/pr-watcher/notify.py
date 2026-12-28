@@ -180,6 +180,17 @@ def load_trusted_authors() -> set[str]:
     return {item.strip().lstrip("@").lower() for item in raw.split(",") if item.strip()}
 
 
+def load_review_mode() -> str:
+    """Resolve REVIEW_MODE consistently; unrecognized values fall back safely to 'dry-run'."""
+    raw = load_setting("REVIEW_MODE", "draft").strip().lower()
+    if raw in ("dry-run", "draft", "comment"):
+        return raw
+    if not raw:
+        return "draft"
+    print(f"[config] Unrecognized REVIEW_MODE {raw!r}; falling back to 'dry-run'.", file=sys.stderr)
+    return "dry-run"
+
+
 def escape_applescript_string(text: str) -> str:
     """Safely escape arbitrary text for use inside an AppleScript double-quoted string."""
     return (

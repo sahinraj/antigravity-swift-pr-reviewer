@@ -174,6 +174,24 @@ class PrBuildTests(unittest.TestCase):
         dd_idx = test_cmd.index("-derivedDataPath") + 1
         self.assertEqual(Path(test_cmd[dd_idx]), self.cache_root / "DerivedData" / "acme__app-pr-42")
 
+    def test_detects_nested_xcode_project_and_validates_project_path(self) -> None:
+        (self.worktree / "Package.swift").unlink()
+        nested = self.worktree / "ios" / "App.xcodeproj"
+        (nested / "project.xcworkspace").mkdir(parents=True)
+        # Ensure Pods/ nested projects are ignored.
+        ignored = self.worktree / "Pods" / "Pods.xcodeproj"
+        ignored.mkdir(parents=True)
+
+        kind, target = pr_build._detect_project(self.worktree)
+        self.assertEqual(kind, "project")
+        self.assertEqual(target, nested.resolve())
+
+        # Explicit relative path works; path traversal outside worktree is refused.
+        kind2, target2 = pr_build._detect_project(self.worktree, "ios/App.xcodeproj")
+        self.assertEqual((kind2, target2), ("project", nested.resolve()))
+        with self.assertRaises(ValueError):
+            pr_build._detect_project(self.worktree, "../escape.xcodeproj")
+
 
 if __name__ == "__main__":
     unittest.main()
