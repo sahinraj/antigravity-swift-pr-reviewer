@@ -666,6 +666,78 @@ class InstallerTests(unittest.TestCase):
             head_sha,
         )
 
+    def test_pr_worktree_diff_writes_and_cleanup_removes_diff_file(self) -> None:
+        upstream = Path(self.tmp.name) / "upstream_diff"
+        upstream.mkdir()
+        (upstream / "App.swift").write_text("let v = 1\n", encoding="utf-8")
+        git_env = {
+            **self._env(),
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        subprocess.run(["git", "init", "-b", "main", str(upstream)], env=git_env, check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(upstream), "add", "App.swift"], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(upstream), "commit", "-m", "base"], env=git_env, check=True, capture_output=True)
+        base_sha = subprocess.check_output(["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True).strip()
+
+        subprocess.run(["git", "-C", str(upstream), "checkout", "-b", "feature"], env=git_env, check=True, capture_output=True)
+        (upstream / "App.swift").write_text("let v = 2\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(upstream), "add", "App.swift"], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(upstream), "commit", "-m", "change"], env=git_env, check=True, capture_output=True)
+        pr_sha = subprocess.check_output(["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True).strip()
+        subprocess.run(["git", "-C", str(upstream), "update-ref", "refs/pull/42/head", pr_sha], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(upstream), "checkout", "main"], env=git_env, check=True, capture_output=True)
+        _make_fake_bin(
+            self.bin_dir,
+            "gh",
+            f'echo \'{{"baseRefName":"main","headRefOid":"{pr_sha}"}}\'',
+        )
+
+        cache_root = Path(self.tmp.name) / "cache_diff" / "agy-pr-reviewer"
+        state_dir = Path(self.tmp.name) / "state_diff"
+        bare_dir = state_dir / "bare" / "acme__app.git"
+        bare_dir.parent.mkdir(parents=True)
+        subprocess.run(["git", "clone", "--bare", str(upstream), str(bare_dir)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(bare_dir), "update-ref", "refs/remotes/origin/main", base_sha], check=True)
+
+        wt_env = {
+            **self._env(),
+            "GITHUB_HOST": "github.com",
+            "WATCHED_REPOS": "acme/app",
+            "CACHE_ROOT": str(cache_root),
+            "STATE_DIR": str(state_dir),
+        }
+        subprocess.run(
+            ["bash", str(REPO_ROOT / "scripts" / "pr-worktree.sh"), "prepare", "github.com", "acme/app", "42"],
+            env=wt_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        diff_proc = subprocess.run(
+            ["bash", str(REPO_ROOT / "scripts" / "pr-worktree.sh"), "diff", "github.com", "acme/app", "42"],
+            env=wt_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        diff_path = Path(diff_proc.stdout.strip())
+        self.assertTrue(diff_path.is_file())
+        diff_text = diff_path.read_text(encoding="utf-8")
+        self.assertIn("-let v = 1", diff_text)
+        self.assertIn("+let v = 2", diff_text)
+
+        subprocess.run(
+            ["bash", str(REPO_ROOT / "scripts" / "pr-worktree.sh"), "cleanup", "acme/app", "42"],
+            env=wt_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertFalse(diff_path.exists())
+
     def test_run_headless_does_not_execute_config_env_shell_syntax(self) -> None:
         config_dir = self.home / ".config" / "swift-pr-reviewer"
         config_dir.mkdir(parents=True)

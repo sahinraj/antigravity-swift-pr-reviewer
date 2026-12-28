@@ -65,6 +65,7 @@ def main() -> int:
         "command(gh pr diff)",
         "command(gh pr list)",
         "command(${PLUGIN_ROOT}/scripts/pr-worktree.sh prepare)",
+        "command(${PLUGIN_ROOT}/scripts/pr-worktree.sh diff)",
         "command(${PLUGIN_ROOT}/scripts/pr-worktree.sh cleanup)",
         "command(python3 ${PLUGIN_ROOT}/scripts/pr-build.py list)",
         "command(python3 ${PLUGIN_ROOT}/scripts/pr-build.py test)",

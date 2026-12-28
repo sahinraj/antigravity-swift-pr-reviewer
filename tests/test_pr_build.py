@@ -585,6 +585,49 @@ raise SystemExit(rc)
         for line in ls_v.splitlines():
             self.assertTrue(line.startswith("H "), f"Expected cleared flag for tracked file, got: {line!r}")
 
+    def test_detect_device_family_and_pick_ios_simulator(self) -> None:
+        proj = self.worktree / "PadApp.xcodeproj"
+        proj.mkdir()
+
+        def fake_ipad_settings(cmd: list[str], **kwargs: object) -> mock.Mock:
+            return mock.Mock(
+                returncode=0,
+                stdout="    PRODUCT_NAME = Vector\n    TARGETED_DEVICE_FAMILY = 2\n",
+                stderr="",
+            )
+
+        def fake_universal_settings(cmd: list[str], **kwargs: object) -> mock.Mock:
+            return mock.Mock(
+                returncode=0,
+                stdout="    TARGETED_DEVICE_FAMILY = 1,2\n",
+                stderr="",
+            )
+
+        with mock.patch.object(pr_build.subprocess, "run", side_effect=fake_ipad_settings):
+            self.assertEqual(pr_build._detect_device_family("xcodebuild", "project", proj, "Vector"), "ipad")
+        with mock.patch.object(pr_build.subprocess, "run", side_effect=fake_universal_settings):
+            self.assertEqual(pr_build._detect_device_family("xcodebuild", "project", proj, "Vector"), "iphone")
+
+        sim_json = json.dumps(
+            {
+                "devices": {
+                    "com.apple.CoreSimulator.SimRuntime.iOS-26-0": [
+                        {"name": "iPhone Duo", "isAvailable": True},
+                        {"name": "iPad Pro 13-inch (M5)", "isAvailable": True},
+                    ]
+                }
+            }
+        )
+        with mock.patch.object(
+            pr_build.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=sim_json, stderr="")
+        ):
+            self.assertEqual(pr_build._pick_ios_simulator("xcrun", preferred_family="ipad"), "iPad Pro 13-inch (M5)")
+            self.assertEqual(pr_build._pick_ios_simulator("xcrun", preferred_family="iphone"), "iPhone Duo")
+            self.assertEqual(
+                pr_build._pick_ios_simulator("xcrun", preferred_family="ipad", simulator_override="iPad Air 11-inch"),
+                "iPad Air 11-inch",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
