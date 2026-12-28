@@ -13,9 +13,10 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 WATCHER_DIR = Path(__file__).resolve().parents[1] / "sidecars" / "pr-watcher"
 if str(WATCHER_DIR) not in sys.path:
@@ -23,10 +24,71 @@ if str(WATCHER_DIR) not in sys.path:
 
 import notify  # noqa: E402
 import validators  # noqa: E402
+import watch_prs  # noqa: E402
+
+DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 900
 
 
 def _safe_git_cmd(git_bin: str, worktree_dir: Path, *args: str) -> list[str]:
     return [git_bin, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", str(worktree_dir), *args]
+
+
+def _reset_worktree(git_bin: str, worktree_dir: Path, commit_sha: str) -> tuple[bool, str]:
+    """Reset worktree to the expected PR commit and remove untracked/ignored files from prior commands."""
+    reset_proc = subprocess.run(
+        _safe_git_cmd(git_bin, worktree_dir, "reset", "--hard", commit_sha),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=30,
+    )
+    if reset_proc.returncode != 0:
+        return False, f"Could not reset worktree to PR HEAD: {reset_proc.stderr.strip()}"
+
+    clean_proc = subprocess.run(
+        _safe_git_cmd(git_bin, worktree_dir, "clean", "-fdx"),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=30,
+    )
+    if clean_proc.returncode != 0:
+        return False, f"Could not clean worktree: {clean_proc.stderr.strip()}"
+    return True, ""
+
+
+def _run_with_heartbeat(
+    cmd: list[str],
+    *,
+    heartbeat_fn: Callable[[], None] | None = None,
+    interval_seconds: float = DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
+) -> int:
+    """Run a build/test subprocess while periodically refreshing pending review state."""
+    stop_event = threading.Event()
+    thread: threading.Thread | None = None
+
+    def _beat_loop() -> None:
+        assert heartbeat_fn is not None
+        while not stop_event.wait(max(0.01, interval_seconds)):
+            try:
+                heartbeat_fn()
+            except Exception as exc:  # pragma: no cover - defensive guard
+                print(f"[pr-build] Heartbeat warning: {exc}", file=sys.stderr)
+
+    proc = subprocess.Popen(cmd)
+    try:
+        if heartbeat_fn is not None:
+            thread = threading.Thread(target=_beat_loop, name="pr-build-heartbeat", daemon=True)
+            thread.start()
+        return proc.wait()
+    finally:
+        stop_event.set()
+        if thread is not None:
+            thread.join(timeout=5.0)
 
 
 def verify_build_allowed(
@@ -38,6 +100,7 @@ def verify_build_allowed(
     cache_root: Path | None = None,
     trusted_authors: set[str] | None = None,
     check_configured_target: bool = True,
+    reset_worktree: bool = False,
 ) -> tuple[bool, str, Path, dict[str, Any]]:
     """Validate identifiers, confirm worktree is clean at PR HEAD, and check trust."""
     try:
@@ -103,6 +166,16 @@ def verify_build_allowed(
             pr_data,
         )
 
+    authors = trusted_authors if trusted_authors is not None else notify.load_trusted_authors()
+    trusted, reason = validators.is_trusted_pr(pr_data, authors)
+    if not trusted:
+        return False, f"Refusing build/test (diff-only review): {reason}", worktree_dir, pr_data
+
+    if reset_worktree:
+        reset_ok, reset_err = _reset_worktree(git_bin, worktree_dir, remote_sha)
+        if not reset_ok:
+            return False, reset_err, worktree_dir, pr_data
+
     status_proc = subprocess.run(
         _safe_git_cmd(git_bin, worktree_dir, "status", "--porcelain", "--ignored", "--untracked-files=all"),
         capture_output=True,
@@ -116,11 +189,6 @@ def verify_build_allowed(
         return False, f"Could not verify worktree cleanliness: {status_proc.stderr.strip()}", worktree_dir, pr_data
     if status_proc.stdout.strip():
         return False, "Refusing build/test: worktree contains modified, untracked, or ignored files.", worktree_dir, pr_data
-
-    authors = trusted_authors if trusted_authors is not None else notify.load_trusted_authors()
-    trusted, reason = validators.is_trusted_pr(pr_data, authors)
-    if not trusted:
-        return False, f"Refusing build/test (diff-only review): {reason}", worktree_dir, pr_data
 
     return True, f"Trusted PR ({reason})", worktree_dir, pr_data
 
@@ -260,6 +328,28 @@ def _run_list(kind: str, target: Path | None) -> int:
     return 0
 
 
+def _make_heartbeat_fn(data_dir: Path | None, repo: str, pr_number: str, head_sha: str, lock_owner: str) -> Callable[[], None] | None:
+    if data_dir is None:
+        return None
+    pr_key = f"{repo}#{pr_number}"
+    review_timeout_min = watch_prs._parse_positive_int(
+        notify.load_setting("REVIEW_TIMEOUT_MINUTES", str(watch_prs.DEFAULT_REVIEW_TIMEOUT_MINUTES)),
+        watch_prs.DEFAULT_REVIEW_TIMEOUT_MINUTES,
+    )
+    ttl_seconds = max(watch_prs.DEFAULT_STALE_LOCK_SECONDS, review_timeout_min * 60 + 600)
+
+    def _beat() -> None:
+        watch_prs.heartbeat(
+            data_dir,
+            pr_key,
+            head_sha,
+            lock_owner=lock_owner,
+            ttl_seconds=ttl_seconds,
+        )
+
+    return _beat
+
+
 def _run_test(
     kind: str,
     target: Path | None,
@@ -270,10 +360,15 @@ def _run_test(
     pr_number: str,
     head_sha: str,
     scheme_override: str,
+    data_dir: Path | None = None,
+    lock_owner: str = "",
+    heartbeat_interval_seconds: float = DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
 ) -> int:
     if kind == "none" or target is None:
         print("No Package.swift, .xcworkspace, or .xcodeproj found in worktree.", file=sys.stderr)
         return 2
+
+    heartbeat_fn = _make_heartbeat_fn(data_dir, repo, pr_number, head_sha, lock_owner)
 
     if kind == "spm":
         swift_bin = shutil.which("swift")
@@ -285,7 +380,7 @@ def _run_test(
         scratch_dir.mkdir(parents=True, exist_ok=True)
         cmd = [swift_bin, "test", "--package-path", str(pkg_dir), "--scratch-path", str(scratch_dir)]
         print(f"[pr-build] Running: {' '.join(cmd)}", file=sys.stderr)
-        return subprocess.run(cmd, check=False).returncode
+        return _run_with_heartbeat(cmd, heartbeat_fn=heartbeat_fn, interval_seconds=heartbeat_interval_seconds)
 
     xcodebuild = shutil.which("xcodebuild")
     simctl = shutil.which("xcrun")
@@ -341,7 +436,7 @@ def _run_test(
         "CODE_SIGNING_ALLOWED=NO",
     ]
     print(f"[pr-build] Running: {' '.join(cmd)}", file=sys.stderr)
-    return subprocess.run(cmd, check=False).returncode
+    return _run_with_heartbeat(cmd, heartbeat_fn=heartbeat_fn, interval_seconds=heartbeat_interval_seconds)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -357,6 +452,8 @@ def main(argv: list[str] | None = None) -> int:
         sp.add_argument("--project-path", default="", help="Optional path relative to worktree root")
         if name == "test":
             sp.add_argument("--scheme", default="", help="Optional Xcode scheme override")
+            sp.add_argument("--data-dir", default="", help="Optional watcher state directory for periodic heartbeats")
+            sp.add_argument("--lock-owner", default="", help="Optional lock owner ID for periodic heartbeats")
 
     args = parser.parse_args(argv)
     try:
@@ -367,6 +464,7 @@ def main(argv: list[str] | None = None) -> int:
             args.pr_number,
             args.sha,
             cache_root=cache_root,
+            reset_worktree=True,
         )
         if not allowed:
             print(f"[pr-build] {reason}", file=sys.stderr)
@@ -375,6 +473,7 @@ def main(argv: list[str] | None = None) -> int:
         kind, target = _detect_project(worktree_dir, args.project_path)
         if args.command == "list":
             return _run_list(kind, target)
+        data_dir = Path(args.data_dir).expanduser() if args.data_dir else notify.resolve_state_dir()
         return _run_test(
             kind,
             target,
@@ -384,6 +483,8 @@ def main(argv: list[str] | None = None) -> int:
             pr_number=args.pr_number,
             head_sha=str(pr_data.get("headRefOid") or args.sha),
             scheme_override=args.scheme,
+            data_dir=data_dir,
+            lock_owner=args.lock_owner,
         )
     except (RuntimeError, json.JSONDecodeError, subprocess.TimeoutExpired, OSError) as exc:
         print(f"[pr-build] Error: {exc}", file=sys.stderr)

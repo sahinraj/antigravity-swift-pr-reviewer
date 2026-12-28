@@ -202,9 +202,9 @@ fi
 
 # Migrate legacy v1.0.0 config.env on both App and --headless upgrades when WATCHED_REPOS is still placeholders.
 if [ -f "$CONFIG_ENV" ]; then
-  python3 - "$REPO_ROOT/sidecars/pr-watcher" "$CONFIG_ENV" <<'PY'
+  chmod 600 "$CONFIG_ENV"
+  python3 -I - "$REPO_ROOT/sidecars/pr-watcher" "$CONFIG_ENV" <<'PY'
 import os
-import stat
 import sys
 import tempfile
 from pathlib import Path
@@ -213,12 +213,13 @@ sys.path.insert(0, sys.argv[1])
 import notify
 
 config_path = Path(sys.argv[2])
-env_vals = notify._parse_env_file(config_path)
+target_path = config_path.resolve()
+env_vals = notify._parse_env_file(target_path)
 if not notify.is_placeholder_repos(env_vals.get("WATCHED_REPOS", "")):
     raise SystemExit(0)
 
 try:
-    content = config_path.read_text(encoding="utf-8")
+    content = target_path.read_text(encoding="utf-8")
 except (UnicodeDecodeError, OSError):
     raise SystemExit(0)
 
@@ -245,13 +246,12 @@ for line in content.splitlines(keepends=True):
     new_lines.append(line)
 
 if changed:
-    mode = stat.S_IMODE(config_path.stat().st_mode)
-    fd, tmp_name = tempfile.mkstemp(prefix=f"{config_path.name}.", suffix=".tmp", dir=str(config_path.parent))
+    fd, tmp_name = tempfile.mkstemp(prefix=f"{target_path.name}.", suffix=".tmp", dir=str(target_path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.writelines(new_lines)
-        os.chmod(tmp_name, mode)
-        Path(tmp_name).replace(config_path)
+        os.chmod(tmp_name, 0o600)
+        Path(tmp_name).replace(target_path)
     except Exception:
         Path(tmp_name).unlink(missing_ok=True)
         raise
@@ -321,6 +321,28 @@ PY
   fi
 fi
 
+SMOKE_TEST_REPO="$(
+  python3 -I - "$REPO_ROOT/sidecars/pr-watcher" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import notify
+
+raw = notify.load_watched_repos()
+repos = [r.strip() for r in raw.split(",") if r.strip()]
+if repos:
+    print(repos[0])
+PY
+)"
+SMOKE_TEST_HOST="$(
+  python3 -I - "$REPO_ROOT/sidecars/pr-watcher" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import notify
+
+print(notify.load_setting("GITHUB_HOST", "github.com").strip() or "github.com")
+PY
+)"
+
 cat <<EOF
 
 Install complete!
@@ -334,11 +356,22 @@ Next steps:
      - Turn on Settings -> General -> Application -> "Prevent sleep" and "Keep in menu bar"
 
   2. Quick dry-run test from Terminal:
-     python3 "$PLUGIN_DEST/sidecars/pr-watcher/watch_prs.py" --repos "owner/repo" --dry-run
+     python3 "$PLUGIN_DEST/sidecars/pr-watcher/watch_prs.py" --repos "${SMOKE_TEST_REPO:-owner/repo}" --dry-run
+EOF
+
+if [ -n "$SMOKE_TEST_REPO" ]; then
+  cat <<EOF
 
   3. Test macOS notification banner:
-     python3 "$PLUGIN_DEST/sidecars/pr-watcher/notify.py" --status clean --repo "owner/repo" --pr 1 --title "Smoke Test" --url "https://github.com/owner/repo/pull/1" --summary "Notifications are working."
+     python3 "$PLUGIN_DEST/sidecars/pr-watcher/notify.py" --status clean --host "$SMOKE_TEST_HOST" --repo "$SMOKE_TEST_REPO" --pr 1 --summary "Notifications are working."
 EOF
+else
+  cat <<'EOF'
+
+  3. Test macOS notification banner:
+     Skipped (configure WATCHED_REPOS first, then run notify.py with a repo from WATCHED_REPOS).
+EOF
+fi
 
 if [ "$HEADLESS" = true ]; then
   cat <<EOF

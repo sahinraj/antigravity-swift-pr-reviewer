@@ -234,17 +234,39 @@ def format_notification(status: str, repo: str, pr: str, title: str, summary: st
     return heading, body
 
 
+def escape_slack_mrkdwn(text: str) -> str:
+    """Escape Slack mrkdwn control characters so external text renders literally."""
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def escape_teams_markdown(text: str) -> str:
+    """Neutralize Markdown link syntax in Teams Adaptive Card TextBlock text."""
+    return (
+        text.replace("\\", "\\\\")
+        .replace("[", "\\[")
+        .replace("]", "\\]")
+        .replace("<", "\\<")
+        .replace(">", "\\>")
+    )
+
+
+def _is_http_url(url: str) -> bool:
+    return isinstance(url, str) and url.startswith(("https://", "http://"))
+
+
 def build_slack_payload(heading: str, body: str, url: str, status: str) -> dict[str, Any]:
     emoji = {
         "clean": ":white_check_mark:",
         "issues": ":memo:",
         "blocked": ":warning:",
     }.get(status.strip().lower(), ":mag:")
-    text = f"{emoji} *{heading}*\n{body}"
+    safe_heading = escape_slack_mrkdwn(heading)
+    safe_body = escape_slack_mrkdwn(body)
+    text = f"{emoji} *{safe_heading}*\n{safe_body}"
     blocks: list[dict[str, Any]] = [
         {"type": "section", "text": {"type": "mrkdwn", "text": text}}
     ]
-    if url:
+    if _is_http_url(url):
         blocks.append(
             {
                 "type": "actions",
@@ -257,7 +279,7 @@ def build_slack_payload(heading: str, body: str, url: str, status: str) -> dict[
                 ],
             }
         )
-    return {"text": f"{heading}: {body}", "blocks": blocks}
+    return {"text": f"{safe_heading}: {safe_body}", "blocks": blocks}
 
 
 def build_teams_payload(heading: str, body: str, url: str, status: str) -> dict[str, Any]:
@@ -267,6 +289,8 @@ def build_teams_payload(heading: str, body: str, url: str, status: str) -> dict[
         "issues": "Accent",
         "blocked": "Warning",
     }.get(status.strip().lower(), "Default")
+    safe_heading = escape_teams_markdown(heading)
+    safe_body = escape_teams_markdown(body)
     card: dict[str, Any] = {
         "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
         "type": "AdaptiveCard",
@@ -274,7 +298,7 @@ def build_teams_payload(heading: str, body: str, url: str, status: str) -> dict[
         "body": [
             {
                 "type": "TextBlock",
-                "text": heading,
+                "text": safe_heading,
                 "weight": "Bolder",
                 "size": "Medium",
                 "color": color,
@@ -282,12 +306,12 @@ def build_teams_payload(heading: str, body: str, url: str, status: str) -> dict[
             },
             {
                 "type": "TextBlock",
-                "text": body,
+                "text": safe_body,
                 "wrap": True,
             },
         ],
     }
-    if url:
+    if _is_http_url(url):
         card["actions"] = [
             {
                 "type": "Action.OpenUrl",

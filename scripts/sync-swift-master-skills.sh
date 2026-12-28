@@ -7,11 +7,24 @@ set -euo pipefail
 PLUGIN_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TARGET_SKILLS="$PLUGIN_ROOT/skills"
 UPSTREAM_REPO="${IOS_SWIFT_MASTER_REPO:-sahinraj/ios-swift-master-copilot}"
+# Pinned upstream commit. To update:
+#   git ls-remote https://github.com/sahinraj/ios-swift-master-copilot.git HEAD
+# then update PINNED_REF below (or pass IOS_SWIFT_MASTER_REF=<sha> for a one-off sync).
+PINNED_REF="070557e4eee020772faf12a293f5464cf6f9c127"
+UPSTREAM_REF="${IOS_SWIFT_MASTER_REF:-$PINNED_REF}"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-echo "Syncing skills from https://github.com/${UPSTREAM_REPO} ..."
-git clone --depth 1 "https://github.com/${UPSTREAM_REPO}.git" "$TMP_DIR/upstream"
+echo "Syncing skills from https://github.com/${UPSTREAM_REPO} @ ${UPSTREAM_REF} ..."
+git init -q "$TMP_DIR/upstream"
+git -C "$TMP_DIR/upstream" remote add origin "https://github.com/${UPSTREAM_REPO}.git"
+git -C "$TMP_DIR/upstream" fetch --depth 1 origin "$UPSTREAM_REF"
+git -C "$TMP_DIR/upstream" checkout --quiet --detach FETCH_HEAD
+ACTUAL_SHA="$(git -C "$TMP_DIR/upstream" rev-parse HEAD)"
+if [ "$UPSTREAM_REF" = "$PINNED_REF" ] && [ "$ACTUAL_SHA" != "$PINNED_REF" ]; then
+  echo "Error: fetched commit ${ACTUAL_SHA} does not match pinned commit ${PINNED_REF}." >&2
+  exit 1
+fi
 
 if [ ! -d "$TMP_DIR/upstream/skills" ]; then
   echo "Error: upstream skills/ directory not found in ${UPSTREAM_REPO}." >&2

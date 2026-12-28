@@ -654,7 +654,7 @@ def build_review_prompt(
     if trusted:
         build_step = (
             f'2. Run build/tests via the bundled helper (checks repo trust and worktree HEAD): '
-            f'`python3 "{build_script}" test "{clean_host}" "{clean_repo}" "{clean_number}" --sha "{clean_sha}"` '
+            f'`python3 "{build_script}" test "{clean_host}" "{clean_repo}" "{clean_number}" --sha "{clean_sha}" --data-dir "{cfg.data_dir}"{lock_flag}` '
             f'(use `list` first if needed). Then perform the review using the `swift-pr-review` skill.'
         )
     else:
@@ -760,7 +760,7 @@ def invoke_headless_agent(
     if github_host:
         env["GH_HOST"] = github_host
     if cache_root:
-        # run-headless.sh exports the raw setting; the agent must use the resolved folder.
+        # Pass the resolved cache folder to the agent subprocess.
         env["CACHE_ROOT"] = str(cache_root)
 
     print_timeout = f"{max(1, int(timeout_minutes))}m"
@@ -862,18 +862,39 @@ def heartbeat(
 ) -> bool:
     """Refresh pending state timestamp and matching review.lock for an active long-running review."""
     state_path = data_dir / "state.json"
-    refreshed = False
+    lock_path = data_dir / "review.lock"
+    now = int(time.time())
+
+    if lock_owner:
+        with _lock_guard(lock_path):
+            if not lock_path.exists():
+                return False
+            info = _read_lock_info(lock_path)
+            if info.get("owner") != lock_owner:
+                return False
+            with _lock_guard(state_path):
+                latest = load_state(state_path)
+                prev = latest.get(pr_key)
+                if not (isinstance(prev, dict) and prev.get("status") == "pending"):
+                    return False
+                if sha and prev.get("head_sha") != sha:
+                    return False
+                latest[pr_key] = {**prev, "updated_at": now}
+                save_state(state_path, latest)
+            info["acquired_at"] = now
+            info["ttl"] = max(_safe_int(info.get("ttl"), 0), int(ttl_seconds))
+            _write_lock_info(lock_path, info)
+            return True
+
     with _lock_guard(state_path):
         latest = load_state(state_path)
         prev = latest.get(pr_key)
         if isinstance(prev, dict) and prev.get("status") == "pending":
             if not sha or prev.get("head_sha") == sha:
-                latest[pr_key] = {**prev, "updated_at": int(time.time())}
+                latest[pr_key] = {**prev, "updated_at": now}
                 save_state(state_path, latest)
-                refreshed = True
-    if lock_owner and refreshed:
-        refresh_lock(data_dir / "review.lock", lock_owner, ttl_seconds)
-    return refreshed
+                return True
+    return False
 
 
 def _record_failure(

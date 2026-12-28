@@ -133,9 +133,9 @@ cd antigravity-swift-pr-reviewer
 
 ## Configuration Reference
 
-Settings resolve in this order: **Environment variables → `~/.config/swift-pr-reviewer/config.env` → `~/.gemini/config/config.json` (`argumentValues`)**. Empty values (such as unconfigured `WATCHED_REPOS`) are skipped so App settings are never overridden — except `COMMENT_FOOTER`, which honors an explicit empty string (`COMMENT_FOOTER=""`) to omit the footer. Both `export KEY=value` and trailing `# comments` are supported in `config.env`.
+Settings resolve in this order: **Environment variables → `~/.config/swift-pr-reviewer/config.env` → `~/.gemini/config/config.json` (`argumentValues`)**. Empty values (such as unconfigured `WATCHED_REPOS`) are skipped so App settings are never overridden — except `COMMENT_FOOTER`, which honors an explicit empty string (`COMMENT_FOOTER=""`) to omit the footer. `config.env` is parsed as plain data (never sourced by the shell); both `export KEY=value` and trailing `# comments` are supported.
 
-App sidecar and headless `launchd` modes share `~/.local/state/swift-pr-reviewer` (override with `STATE_DIR` in `config.env`) so a PR is not reviewed twice if you switch modes.
+App sidecar and headless `launchd` modes share `~/.local/state/swift-pr-reviewer` (override with `STATE_DIR` in `config.env`) so a PR is not reviewed twice if you switch modes. When syncing optional Swift Master skills, `scripts/sync-swift-master-skills.sh` fetches a pinned commit SHA (`PINNED_REF`); to update it, run `git ls-remote https://github.com/sahinraj/ios-swift-master-copilot.git HEAD` and update `PINNED_REF` (or pass `IOS_SWIFT_MASTER_REF=<sha>` for a one-off sync).
 
 | Key | Default | Description |
 | :--- | :--- | :--- |

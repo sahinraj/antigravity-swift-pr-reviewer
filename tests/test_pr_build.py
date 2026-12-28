@@ -205,10 +205,15 @@ class PrBuildTests(unittest.TestCase):
     def test_xcodebuild_uses_per_pr_derived_data_and_spm_uses_scratch_path(self) -> None:
         # Check SwiftPM uses --scratch-path under per-PR DerivedData.
         spm_cmds: list[list[str]] = []
+
+        def fake_spm_popen(cmd: list[str], **kw: object) -> mock.Mock:
+            spm_cmds.append(cmd)
+            proc = mock.Mock(returncode=0)
+            proc.wait.return_value = 0
+            return proc
+
         with mock.patch.object(pr_build.shutil, "which", return_value="/usr/bin/swift"), mock.patch.object(
-            pr_build.subprocess,
-            "run",
-            side_effect=lambda cmd, **kw: spm_cmds.append(cmd) or mock.Mock(returncode=0),
+            pr_build.subprocess, "Popen", side_effect=fake_spm_popen
         ):
             rc_spm = pr_build._run_test(
                 "spm",
@@ -250,8 +255,16 @@ class PrBuildTests(unittest.TestCase):
                 )
             return mock.Mock(returncode=0, stdout="", stderr="")
 
+        def fake_popen(cmd: list[str], **kwargs: object) -> mock.Mock:
+            captured_cmds.append(cmd)
+            proc = mock.Mock(returncode=0)
+            proc.wait.return_value = 0
+            return proc
+
         with mock.patch.object(pr_build.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"), mock.patch.object(
             pr_build.subprocess, "run", side_effect=fake_run
+        ), mock.patch.object(
+            pr_build.subprocess, "Popen", side_effect=fake_popen
         ), mock.patch.object(pr_build.notify, "load_setting", return_value=""):
             rc = pr_build._run_test(
                 "project",
@@ -299,6 +312,98 @@ class PrBuildTests(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertNotIn("Traceback", err.getvalue())
             self.assertIn("[pr-build] Error:", err.getvalue())
+
+    def test_list_then_test_and_repeat_test_reset_leftover_files(self) -> None:
+        pr_data = {
+            "number": 42,
+            "headRefOid": self.actual_head,
+            "isCrossRepository": False,
+            "author": {"login": "teammate"},
+            "state": "OPEN",
+        }
+        calls: list[str] = []
+
+        def fake_list(kind: str, target: Path | None) -> int:
+            calls.append("list")
+            (self.worktree / "Package.resolved").write_text("{}\n", encoding="utf-8")
+            return 0
+
+        def fake_test(kind: str, target: Path | None, **kwargs: object) -> int:
+            calls.append("test")
+            (self.worktree / "Package.resolved").write_text('{"run": 2}\n', encoding="utf-8")
+            (self.worktree / "temp.log").write_text("leftover\n", encoding="utf-8")
+            return 0
+
+        with mock.patch.object(pr_build.notify, "resolve_cache_root", return_value=self.cache_root), mock.patch.object(
+            pr_build.notify, "validate_configured_target", return_value=("github.com", "acme/app")
+        ), mock.patch.object(pr_build.notify, "load_trusted_authors", return_value=set()), mock.patch.object(
+            pr_build.validators, "fetch_pr_metadata", return_value=pr_data
+        ), mock.patch.object(pr_build, "_run_list", side_effect=fake_list), mock.patch.object(
+            pr_build, "_run_test", side_effect=fake_test
+        ):
+            self.assertEqual(pr_build.main(["list", "github.com", "acme/app", "42", "--sha", self.actual_head]), 0)
+            self.assertTrue((self.worktree / "Package.resolved").exists())
+            self.assertEqual(pr_build.main(["test", "github.com", "acme/app", "42", "--sha", self.actual_head]), 0)
+            self.assertTrue((self.worktree / "temp.log").exists())
+            self.assertEqual(pr_build.main(["test", "github.com", "acme/app", "42", "--sha", self.actual_head]), 0)
+
+        self.assertEqual(calls, ["list", "test", "test"])
+
+    def test_run_test_sends_periodic_heartbeats_while_running(self) -> None:
+        data_dir = Path(self.tmp.name) / "state"
+        data_dir.mkdir()
+        old_ts = 1700000000
+        pr_build.watch_prs.save_state(
+            data_dir / "state.json",
+            {
+                "acme/app#42": {
+                    "head_sha": self.actual_head,
+                    "status": "pending",
+                    "attempts": 1,
+                    "pr_state": "OPEN",
+                    "updated_at": old_ts,
+                }
+            },
+        )
+        pr_build.watch_prs._write_lock_info(
+            data_dir / "review.lock",
+            {"owner": "owner-1", "pid": 1, "acquired_at": old_ts, "ttl": 7200, "active_prs": ["acme/app#42"]},
+        )
+
+        fake_swift = Path(self.tmp.name) / "fake_swift.sh"
+        fake_swift.write_text("#!/usr/bin/env bash\nsleep 0.25\nexit 0\n", encoding="utf-8")
+        fake_swift.chmod(0o755)
+
+        beats = 0
+        orig_heartbeat = pr_build.watch_prs.heartbeat
+
+        def counting_heartbeat(*args: object, **kwargs: object) -> bool:
+            nonlocal beats
+            beats += 1
+            return orig_heartbeat(*args, **kwargs)  # type: ignore[arg-type]
+
+        with mock.patch.object(pr_build.shutil, "which", return_value=str(fake_swift)), mock.patch.object(
+            pr_build.watch_prs, "heartbeat", side_effect=counting_heartbeat
+        ):
+            rc = pr_build._run_test(
+                "spm",
+                self.worktree / "Package.swift",
+                worktree_dir=self.worktree,
+                cache_root=self.cache_root,
+                repo="acme/app",
+                pr_number="42",
+                head_sha=self.actual_head,
+                scheme_override="",
+                data_dir=data_dir,
+                lock_owner="owner-1",
+                heartbeat_interval_seconds=0.05,
+            )
+        self.assertEqual(rc, 0)
+        self.assertGreaterEqual(beats, 2, f"Expected multiple heartbeats during build, got {beats}")
+        self.assertGreater(
+            pr_build.watch_prs.load_state(data_dir / "state.json")["acme/app#42"]["updated_at"], old_ts
+        )
+        self.assertGreater(pr_build.watch_prs._read_lock_info(data_dir / "review.lock")["acquired_at"], old_ts)
 
 
 if __name__ == "__main__":

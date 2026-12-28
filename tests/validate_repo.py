@@ -136,11 +136,46 @@ def main() -> int:
 
     sync_script = (ROOT / "scripts" / "sync-swift-master-skills.sh").read_text(encoding="utf-8")
     assert_true(">/dev/null 2>&1" not in sync_script, "sync-swift-master-skills.sh must not hide git clone errors")
+    import re
+    assert_true(
+        re.search(r'^PINNED_REF="[0-9a-f]{40}"$', sync_script, re.MULTILINE) is not None,
+        "sync-swift-master-skills.sh must define a 40-character PINNED_REF commit SHA",
+    )
+
+    run_headless = (ROOT / "scripts" / "run-headless.sh").read_text(encoding="utf-8")
+    run_headless_code = "\n".join(
+        line for line in run_headless.splitlines() if line.strip() and not line.lstrip().startswith("#")
+    )
+    assert_true(
+        re.search(r"(^|[;&|]\s*)(source|\.)\s+", run_headless_code, re.MULTILINE) is None,
+        "run-headless.sh must not source config.env",
+    )
+
+    for wf_name in ("validate.yml", "pages.yml"):
+        wf_text = (ROOT / ".github" / "workflows" / wf_name).read_text(encoding="utf-8")
+        uses_refs = re.findall(r"uses:\s*([^\s#]+)", wf_text)
+        assert_true(bool(uses_refs), f"{wf_name} has no action references")
+        for ref in uses_refs:
+            assert_true(
+                re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$", ref) is not None,
+                f"{wf_name} action must be pinned to a full commit SHA: {ref}",
+            )
+    pages_wf = (ROOT / ".github" / "workflows" / "pages.yml").read_text(encoding="utf-8")
+    assert_true("workflow_run:" in pages_wf and 'workflows: ["Validate"]' in pages_wf, "pages.yml must wait for Validate")
+    assert_true(
+        "github.event.workflow_run.conclusion == 'success'" in pages_wf,
+        "pages.yml must require Validate success",
+    )
+    assert_true(
+        "github.event.workflow_run.head_sha" in pages_wf,
+        "pages.yml must check out the validated head_sha",
+    )
 
     worktree_sh = (ROOT / "scripts" / "pr-worktree.sh").read_text(encoding="utf-8")
     assert_true("python3 - " not in worktree_sh, "pr-worktree.sh must use python3 -I - for inline Python")
     assert_true("core.hooksPath=/dev/null" in worktree_sh, "pr-worktree.sh must disable git hooks")
     assert_true("core.fsmonitor=false" in worktree_sh, "pr-worktree.sh must disable git fsmonitor")
+    assert_true('rm -rf "$WORKTREE_DIR"' in worktree_sh, "pr-worktree.sh prepare must clear stale worktree folder")
 
     docs_html = (ROOT / "docs" / "index.html").read_text(encoding="utf-8")
     assert_true("social-preview.png" in docs_html, "docs/index.html must reference social-preview.png")
