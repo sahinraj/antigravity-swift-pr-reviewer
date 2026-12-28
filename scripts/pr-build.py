@@ -10,12 +10,13 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
-import signal
 import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 
@@ -117,16 +118,9 @@ def _run_with_heartbeat(
     interval_seconds: float = DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
     timeout_seconds: float | None = None,
 ) -> int:
-    """Run a build/test subprocess with periodic heartbeats, timeout, and SIGTERM forwarding."""
+    """Run a build/test subprocess with periodic heartbeats, timeout, and SIGTERM/SIGINT forwarding."""
     stop_event = threading.Event()
     thread: threading.Thread | None = None
-    terminated_sig: int | None = None
-    prev_sigterm: Any = None
-    can_handle_signal = threading.current_thread() is threading.main_thread()
-
-    def _on_sigterm(signum: int, _frame: Any) -> None:
-        nonlocal terminated_sig
-        terminated_sig = signum
 
     def _beat_loop() -> None:
         assert heartbeat_fn is not None
@@ -145,55 +139,50 @@ def _run_with_heartbeat(
             thread.join(timeout=5.0)
             thread = None
 
-    if can_handle_signal:
-        prev_sigterm = signal.getsignal(signal.SIGTERM)
-        signal.signal(signal.SIGTERM, _on_sigterm)
+    with watch_prs.trap_termination_signals() as received:
+        proc = subprocess.Popen(cmd, start_new_session=True)
+        timed_out = False
+        try:
+            if heartbeat_fn is not None:
+                thread = threading.Thread(target=_beat_loop, name="pr-build-heartbeat", daemon=True)
+                thread.start()
+            deadline = (time.monotonic() + max(0.0, timeout_seconds)) if timeout_seconds is not None else None
+            while True:
+                if received:
+                    _stop_heartbeat()
+                    # Shorter than watch_prs._terminate_process_group (5s) so child processes
+                    # are cleaned up before a parent SIGKILL arrives on headless timeout.
+                    watch_prs._terminate_process_group(proc, grace_seconds=2.5)
+                    print(
+                        f"[pr-build] Build/test terminated by signal {received[0]}; stopped build process group.",
+                        file=sys.stderr,
+                    )
+                    return 128 + received[0]
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        timed_out = True
+                        break
+                    slice_wait = min(0.1, remaining)
+                else:
+                    slice_wait = 0.1
+                try:
+                    return proc.wait(timeout=slice_wait)
+                except subprocess.TimeoutExpired:
+                    continue
 
-    proc = subprocess.Popen(cmd, start_new_session=True)
-    timed_out = False
-    try:
-        if heartbeat_fn is not None:
-            thread = threading.Thread(target=_beat_loop, name="pr-build-heartbeat", daemon=True)
-            thread.start()
-        deadline = (time.monotonic() + max(0.0, timeout_seconds)) if timeout_seconds is not None else None
-        while True:
-            if terminated_sig is not None:
+            if timed_out:
                 _stop_heartbeat()
-                # Shorter than watch_prs._terminate_process_group (5s) so child processes
-                # are cleaned up before a parent SIGKILL arrives on headless timeout.
-                watch_prs._terminate_process_group(proc, grace_seconds=2.5)
+                label = _format_timeout(timeout_seconds if timeout_seconds is not None else 0.0)
                 print(
-                    f"[pr-build] Build/test terminated by signal {terminated_sig}; stopped build process group.",
+                    f"[pr-build] Build/test timed out after {label}; terminating build process group.",
                     file=sys.stderr,
                 )
-                return 128 + terminated_sig
-            if deadline is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    timed_out = True
-                    break
-                slice_wait = min(0.1, remaining)
-            else:
-                slice_wait = 0.1
-            try:
-                return proc.wait(timeout=slice_wait)
-            except subprocess.TimeoutExpired:
-                continue
-
-        if timed_out:
+                watch_prs._terminate_process_group(proc, grace_seconds=5.0)
+                return 124
+            return proc.returncode if proc.returncode is not None else 1
+        finally:
             _stop_heartbeat()
-            label = _format_timeout(timeout_seconds if timeout_seconds is not None else 0.0)
-            print(
-                f"[pr-build] Build/test timed out after {label}; terminating build process group.",
-                file=sys.stderr,
-            )
-            watch_prs._terminate_process_group(proc, grace_seconds=5.0)
-            return 124
-        return proc.returncode if proc.returncode is not None else 1
-    finally:
-        _stop_heartbeat()
-        if can_handle_signal and prev_sigterm is not None:
-            signal.signal(signal.SIGTERM, prev_sigterm)
 
 
 def verify_build_allowed(
@@ -298,7 +287,7 @@ def verify_build_allowed(
     return True, f"Trusted PR ({reason})", worktree_dir, pr_data
 
 
-_SKIP_DIRS = frozenset({".git", ".build", "DerivedData", "Pods", "Carthage", "SourcePackages"})
+_SKIP_DIRS = frozenset({".git", ".build", "DerivedData", "Pods", "Carthage", "SourcePackages", ".swiftpm"})
 
 
 def _validate_project_path(worktree_dir: Path, raw_path: str) -> tuple[str, Path]:
@@ -317,11 +306,17 @@ def _validate_project_path(worktree_dir: Path, raw_path: str) -> tuple[str, Path
     raise ValueError(f"--project-path must point to Package.swift, *.xcworkspace, or *.xcodeproj: {raw_path!r}")
 
 
-def _detect_project(worktree_dir: Path, project_path_override: str = "") -> tuple[str, Path | None]:
+def _detect_project(
+    worktree_dir: Path,
+    project_path_override: str = "",
+    *,
+    prefer_xcode: bool = False,
+) -> tuple[str, Path | None]:
+    """Find what to build. A root Package.swift wins unless an Xcode scheme is configured (prefer_xcode)."""
     if project_path_override:
         return _validate_project_path(worktree_dir, project_path_override)
 
-    if (worktree_dir / "Package.swift").is_file():
+    if not prefer_xcode and (worktree_dir / "Package.swift").is_file():
         return "spm", worktree_dir / "Package.swift"
 
     workspaces: list[tuple[int, str, Path]] = []
@@ -362,7 +357,20 @@ def _detect_project(worktree_dir: Path, project_path_override: str = "") -> tupl
     return "none", None
 
 
+def _runtime_version(runtime: str) -> tuple[int, ...]:
+    """Parse `...SimRuntime.iOS-18-2` as (18, 2) so newer runtimes sort correctly."""
+    match = re.search(r"iOS-([0-9]+(?:-[0-9]+)*)$", runtime)
+    return tuple(int(part) for part in match.group(1).split("-")) if match else ()
+
+
+def _simulator_specifier(entry: dict[str, Any]) -> str:
+    """Prefer the UDID because several runtimes can share one device name."""
+    udid = entry.get("udid")
+    return f"id={udid}" if udid else f"name={entry['name']}"
+
+
 def _pick_ios_simulator(xcrun: str) -> str:
+    """Return a `-destination` specifier (`id=...` or `name=...`) for the newest iOS runtime, or ''."""
     proc = subprocess.run(
         [xcrun, "simctl", "list", "devices", "available", "-j"],
         capture_output=True,
@@ -381,7 +389,7 @@ def _pick_ios_simulator(xcrun: str) -> str:
     devices_map = data.get("devices")
     if not isinstance(devices_map, dict):
         return ""
-    for runtime in sorted(devices_map.keys(), reverse=True):
+    for runtime in sorted(devices_map.keys(), key=_runtime_version, reverse=True):
         if "iOS" not in runtime:
             continue
         entries = devices_map.get(runtime)
@@ -389,12 +397,11 @@ def _pick_ios_simulator(xcrun: str) -> str:
             continue
         for entry in entries:
             if isinstance(entry, dict) and entry.get("isAvailable") and entry.get("name"):
-                name = str(entry["name"])
-                if "iPhone" in name:
-                    return name
+                if "iPhone" in str(entry["name"]):
+                    return _simulator_specifier(entry)
         for entry in entries:
             if isinstance(entry, dict) and entry.get("isAvailable") and entry.get("name"):
-                return str(entry["name"])
+                return _simulator_specifier(entry)
     return ""
 
 
@@ -518,8 +525,8 @@ def _run_test(
             return 2
         scheme = str(schemes[0])
 
-    sim_name = _pick_ios_simulator(simctl)
-    if not sim_name:
+    simulator = _pick_ios_simulator(simctl)
+    if not simulator:
         print("No available iOS Simulator found.", file=sys.stderr)
         return 2
 
@@ -529,7 +536,7 @@ def _run_test(
     logs_dir.mkdir(parents=True, exist_ok=True)
     ts = time.strftime("%Y%m%d%H%M%S", time.gmtime())
     slug = validators.repo_slug(repo)
-    result_bundle = logs_dir / f"{slug}-pr-{pr_number}-{head_sha[:7]}-{ts}.xcresult"
+    result_bundle = logs_dir / f"{slug}-pr-{pr_number}-{head_sha[:7]}-{ts}-{uuid.uuid4().hex[:8]}.xcresult"
 
     flag = "-workspace" if kind == "workspace" else "-project"
     cmd = [
@@ -540,7 +547,7 @@ def _run_test(
         "-scheme",
         scheme,
         "-destination",
-        f"platform=iOS Simulator,name={sim_name}",
+        f"platform=iOS Simulator,{simulator}",
         "-derivedDataPath",
         str(derived_data),
         "-resultBundlePath",
@@ -587,7 +594,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[pr-build] {reason}", file=sys.stderr)
             return 4
 
-        kind, target = _detect_project(worktree_dir, args.project_path)
+        scheme = getattr(args, "scheme", "") or notify.load_setting("XCODE_SCHEME", "").strip()
+        kind, target = _detect_project(worktree_dir, args.project_path, prefer_xcode=bool(scheme))
         if args.command == "list":
             return _run_list(kind, target)
         data_dir = Path(args.data_dir).expanduser() if args.data_dir else notify.resolve_state_dir()
