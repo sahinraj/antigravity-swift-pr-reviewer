@@ -174,6 +174,39 @@ def resolve_state_dir() -> Path:
     return _setting_path("STATE_DIR", Path.home() / ".local" / "state" / "swift-pr-reviewer")
 
 
+def load_trusted_authors() -> set[str]:
+    """Return normalized GitHub logins explicitly trusted for cross-repository builds."""
+    raw = load_setting("TRUSTED_AUTHORS", "")
+    return {item.strip().lstrip("@").lower() for item in raw.split(",") if item.strip()}
+
+
+def load_review_mode() -> str:
+    """Resolve REVIEW_MODE consistently; unrecognized values fall back safely to 'dry-run'."""
+    raw = load_setting("REVIEW_MODE", "draft").strip().lower()
+    if raw in ("dry-run", "draft", "comment"):
+        return raw
+    if not raw:
+        return "draft"
+    print(f"[config] Unrecognized REVIEW_MODE {raw!r}; falling back to 'dry-run'.", file=sys.stderr)
+    return "dry-run"
+
+
+def validate_configured_target(host: str, repo: str, *, check_host: bool = True) -> tuple[str, str]:
+    """Validate host and repo against configured GITHUB_HOST and WATCHED_REPOS."""
+    import validators
+
+    allowed_host = load_setting("GITHUB_HOST", "github.com").strip() or "github.com"
+    raw_repos = load_watched_repos()
+    allowed_repos = [r.strip() for r in raw_repos.split(",") if r.strip()]
+    return validators.validate_allowed_target(
+        host,
+        repo,
+        allowed_host=allowed_host,
+        allowed_repos=allowed_repos,
+        check_host=check_host,
+    )
+
+
 def escape_applescript_string(text: str) -> str:
     """Safely escape arbitrary text for use inside an AppleScript double-quoted string."""
     return (
@@ -367,15 +400,44 @@ def dispatch(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Send Swift PR Auto-Reviewer notifications.")
     parser.add_argument("--status", required=True, choices=["clean", "issues", "blocked", "info"])
+    parser.add_argument("--host", default="", help="GitHub hostname (defaults to GITHUB_HOST setting)")
     parser.add_argument("--repo", required=True, help="Repository in owner/repo format")
     parser.add_argument("--pr", required=True, help="Pull request number")
-    parser.add_argument("--title", default="", help="Pull request title")
-    parser.add_argument("--url", default="", help="Pull request URL")
+    parser.add_argument("--title", default="", help="Optional pull request title (looked up automatically when omitted)")
+    parser.add_argument("--url", default="", help="Optional pull request URL (looked up automatically when omitted)")
     parser.add_argument("--summary", required=True, help="Short status summary")
     parser.add_argument("--channel", default="", help="Override NOTIFY_CHANNEL (comma-separated)")
-    parser.add_argument("--webhook-url", default="", help="Override WEBHOOK_URL")
+    parser.add_argument("--webhook-url", default="", help="Override WEBHOOK_URL (allowed with --dry-run only)")
     parser.add_argument("--dry-run", action="store_true", help="Print notification instead of sending")
     args = parser.parse_args(argv)
+
+    import validators
+
+    if args.webhook_url and not args.dry_run:
+        print("[notify] --webhook-url is only allowed with --dry-run; configure WEBHOOK_URL in settings.", file=sys.stderr)
+        return 2
+
+    host = args.host or load_setting("GITHUB_HOST", "github.com")
+    try:
+        clean_host, clean_repo = validate_configured_target(host, args.repo, check_host=True)
+        clean_pr = validators.validate_pr_number(args.pr)
+    except ValueError as exc:
+        print(f"[notify] {exc}", file=sys.stderr)
+        return 2
+
+    title = validators.sanitize_control_chars(args.title, limit=200) if args.title else ""
+    url = validators.sanitize_control_chars(args.url, limit=300) if args.url else ""
+    if not title or not url:
+        try:
+            meta = validators.fetch_pr_metadata(clean_host, clean_repo, clean_pr, fields="title,url")
+            if not title:
+                title = validators.sanitize_control_chars(meta.get("title", ""), limit=200)
+            if not url:
+                url = validators.sanitize_control_chars(meta.get("url", ""), limit=300)
+        except RuntimeError as exc:
+            print(f"[notify] Could not fetch PR metadata ({exc}); sending without remote title/URL.", file=sys.stderr)
+            if not url:
+                url = f"https://{clean_host}/{clean_repo}/pull/{clean_pr}"
 
     channel_str = args.channel or load_setting("NOTIFY_CHANNEL", "macos")
     webhook_url = args.webhook_url or load_setting("WEBHOOK_URL", "")
@@ -383,11 +445,11 @@ def main(argv: list[str] | None = None) -> int:
     results = dispatch(
         channels=channels,
         status=args.status,
-        repo=args.repo,
-        pr=str(args.pr),
-        title=args.title,
-        url=args.url,
-        summary=args.summary,
+        repo=clean_repo,
+        pr=clean_pr,
+        title=title,
+        url=url,
+        summary=validators.sanitize_control_chars(args.summary, limit=500),
         webhook_url=webhook_url,
         dry_run=args.dry_run,
     )

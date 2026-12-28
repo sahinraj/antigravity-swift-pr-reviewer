@@ -93,10 +93,18 @@
     },
     {
       "key": "CACHE_ROOT",
-      "description": "Folder for bare mirrors, worktrees, DerivedData, logs, and reviews. A custom location gets its own agy-pr-reviewer subfolder. Run install.sh again after changing this so the agent is allowed to use it.",
+      "description": "Folder for bare mirrors, worktrees, per-PR DerivedData, logs, and reviews. A custom location gets its own agy-pr-reviewer subfolder. Run install.sh again after changing this so the agent is allowed to use it.",
       "string_arg": {
         "default_value": "~/Library/Caches/agy-pr-reviewer",
         "placeholder": "~/Library/Caches/agy-pr-reviewer"
+      }
+    },
+    {
+      "key": "TRUSTED_AUTHORS",
+      "description": "Optional comma-separated GitHub handles allowed to run builds/tests on cross-repository PRs (same-repository PRs are trusted by default).",
+      "string_arg": {
+        "default_value": "",
+        "placeholder": "alice,bob"
       }
     },
     {
@@ -114,12 +122,20 @@
       "command(gh pr view)",
       "command(gh pr diff)",
       "command(gh pr list)",
-      "command(gh api)",
-      "command(${PLUGIN_ROOT}/scripts/pr-worktree.sh)",
-      "command(xcodebuild)",
-      "command(xcrun simctl)",
-      "command(swift test)",
-      "command(python3)"
+      "command(${PLUGIN_ROOT}/scripts/pr-worktree.sh prepare)",
+      "command(${PLUGIN_ROOT}/scripts/pr-worktree.sh cleanup)",
+      "command(python3 ${PLUGIN_ROOT}/scripts/pr-build.py list)",
+      "command(python3 ${PLUGIN_ROOT}/scripts/pr-build.py test)",
+      "command(python3 ${PLUGIN_ROOT}/scripts/pr-github.py read-reviews)",
+      "command(python3 ${PLUGIN_ROOT}/scripts/pr-github.py read-review-comments)",
+      "command(python3 ${PLUGIN_ROOT}/scripts/pr-github.py draft-create)",
+      "command(python3 ${PLUGIN_ROOT}/scripts/pr-github.py draft-replace)",
+      "command(python3 ${PLUGIN_ROOT}/scripts/pr-github.py comment)",
+      "command(python3 ${PLUGIN_ROOT}/sidecars/pr-watcher/notify.py)",
+      "command(python3 ${PLUGIN_ROOT}/sidecars/pr-watcher/watch_prs.py --mark-reviewed)",
+      "command(python3 ${PLUGIN_ROOT}/sidecars/pr-watcher/watch_prs.py --heartbeat)",
+      "read_file(${CACHE_ROOT}/worktrees)",
+      "write_file(${CACHE_ROOT}/reviews)"
     ]
   }
 }
