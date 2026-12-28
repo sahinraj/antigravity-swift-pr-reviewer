@@ -196,6 +196,7 @@ if ! mv "$STAGE_DIR" "$PLUGIN_DEST"; then
   exit 1
 fi
 STAGE_DIR=""
+rm -f "$CONFIG_DIR/pinned-version" # The settings panel writes it again when a release is chosen there.
 if [ -n "$BACKUP_DIR" ] && [ -d "$BACKUP_DIR" ]; then
   rm -rf "$BACKUP_DIR"
 fi

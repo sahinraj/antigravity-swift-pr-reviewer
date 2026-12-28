@@ -52,4 +52,7 @@ python3 ~/.gemini/config/plugins/swift-pr-reviewer/scripts/pr-config.py reset-pr
 python3 ~/.gemini/config/plugins/swift-pr-reviewer/scripts/pr-config.py test-notify
 ```
 
+### Update the plugin or change its release
+Open the panel and let the user click **Update**, or pick a release in the dropdown and click **Install this release**. Don't install releases from chat.
+
 Changes are saved atomically to `~/.config/swift-pr-reviewer/config.env` (mode `600`) and take effect immediately on the next review run.

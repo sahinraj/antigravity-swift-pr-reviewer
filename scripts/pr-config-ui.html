@@ -75,7 +75,7 @@
     .field-label { font-size: 12px; color: var(--text); font-weight: 500; display: flex; justify-content: space-between; gap: 6px; }
     .source { font-size: 10px; color: var(--muted); font-weight: 400; }
     .source button { font: inherit; color: inherit; background: none; border: 0; padding: 0; text-decoration: underline; cursor: pointer; }
-    input[type="text"], input[type="password"], input[type="number"] {
+    input[type="text"], input[type="password"], input[type="number"], select {
       width: 100%;
       padding: 7px 9px;
       border-radius: 7px;
@@ -84,7 +84,7 @@
       color: var(--text);
       font: inherit;
     }
-    input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+    input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
     .seg {
       display: inline-flex;
       border: 1px solid var(--border);
@@ -157,6 +157,7 @@
     }
     .badge.clean { color: var(--good); }
     .badge.issues, .badge.blocked, .badge.failed { color: var(--warn); }
+    [hidden] { display: none !important; }
     .muted { color: var(--muted); }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
   </style>
@@ -169,6 +170,21 @@
     </div>
     <div class="row">
       <button type="button" class="btn small" id="refreshBtn">Refresh</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="section-title">Version</div>
+    <div id="versionLine">Checking for updates…</div>
+    <div class="row" style="margin-top:10px;">
+      <button type="button" class="btn primary" id="updateBtn" disabled>Update</button>
+      <select id="releaseSelect" aria-label="Release" style="width:auto;" disabled></select>
+      <button type="button" class="btn" id="installBtn" disabled>Install this release</button>
+    </div>
+    <div class="status info" id="versionMsg" role="status"></div>
+    <div class="row" id="confirmRow" hidden>
+      <button type="button" class="btn" id="confirmBtn">Install anyway</button>
+      <button type="button" class="btn" id="cancelBtn">Cancel</button>
     </div>
   </div>
 
@@ -276,6 +292,10 @@
       let initialized = false;
       let gotToolResult = false;
       let loadedForm = {};
+      let releases = null;
+      let confirmVersion = "";
+      let installing = false;
+      let shownInstalled = "";
 
       const TEXT_KEYS = [
         "WATCHED_REPOS", "GITHUB_HOST", "GITHUB_USERNAME", "TRUSTED_AUTHORS",
@@ -304,8 +324,8 @@
         });
       }
 
-      function setStatus(text, kind) {
-        const el = document.getElementById("statusMsg");
+      function setStatus(text, kind, id) {
+        const el = document.getElementById(id || "statusMsg");
         el.textContent = text;
         el.className = "status " + (kind || "info");
       }
@@ -455,6 +475,124 @@
         }
       }
 
+      function compareVersions(a, b) {
+        const pa = a.split(".").map(Number);
+        const pb = b.split(".").map(Number);
+        for (let i = 0; i < 3; i += 1) {
+          if (pa[i] !== pb[i]) return pa[i] - pb[i];
+        }
+        return 0;
+      }
+
+      function setVersionControls(enabled) {
+        const usable = Boolean(enabled && releases && releases.latest && !releases.blocked);
+        const newer = usable && (!releases.installed || compareVersions(releases.latest, releases.installed) > 0);
+        document.getElementById("updateBtn").disabled = !newer;
+        document.getElementById("releaseSelect").disabled = !usable;
+        document.getElementById("installBtn").disabled = !usable;
+      }
+
+      function renderReleases(info) {
+        releases = info;
+        const newer = info.latest && (!info.installed || compareVersions(info.latest, info.installed) > 0);
+        const parts = ["Installed: " + (info.installed || "unknown") + "."];
+        if (!info.latest) parts.push("No releases found.");
+        else parts.push(newer ? info.latest + " is available." : "This is the newest release.");
+        if (info.pinned && info.pinned === info.installed) {
+          parts.push("Staying on this release until you change it.");
+        } else if (info.pinned) {
+          parts.push("You chose " + info.pinned + ", but something else replaced it, most likely an Antigravity update.");
+        }
+        if (info.installed && info.installed !== info.running) {
+          parts.push("Quit and reopen Antigravity to finish switching from " + info.running + ".");
+        }
+        if (info.blocked) parts.push(info.blocked);
+        document.getElementById("versionLine").textContent = parts.join(" ");
+        document.getElementById("updateBtn").textContent = newer ? "Update to " + info.latest : "Update";
+
+        const select = document.getElementById("releaseSelect");
+        // Keep a choice the user hasn't installed yet, but follow the installed version after a change.
+        const previous = info.installed === shownInstalled ? select.value : "";
+        shownInstalled = info.installed;
+        select.textContent = "";
+        info.versions.forEach((version) => {
+          const option = document.createElement("option");
+          option.value = version;
+          option.textContent = version + (version === info.installed ? " (installed)" : "");
+          select.appendChild(option);
+        });
+        const wanted = info.versions.includes(previous) ? previous : info.installed;
+        if (info.versions.includes(wanted)) select.value = wanted;
+        setVersionControls(true);
+        notifySize();
+      }
+
+      async function loadReleases() {
+        try {
+          renderReleases((await callTool("list_releases", {})).structured);
+          return true;
+        } catch (err) {
+          releases = null;
+          setVersionControls(false);
+          document.getElementById("versionLine").textContent = "Installed: __PLUGIN_VERSION__.";
+          setStatus((err.message || String(err)) + " Click Refresh to try again.", "err", "versionMsg");
+          return false;
+        }
+      }
+
+      function hideConfirm() {
+        confirmVersion = "";
+        document.getElementById("confirmRow").hidden = true;
+      }
+
+      async function installRelease(version, confirmed) {
+        hideConfirm();
+        const target = version || (releases && releases.latest) || "";
+        const label = target || "the newest release";
+        const before = releases && releases.installed;
+        installing = true;
+        setVersionControls(false);
+        setStatus("Installing " + label + "… This can take a minute.", "info", "versionMsg");
+        let message;
+        let kind = "ok";
+        try {
+          const args = version ? { version, confirmed: Boolean(confirmed) } : { confirmed: Boolean(confirmed) };
+          const res = (await callTool("install_release", args)).structured;
+          if (res.status === "needs_confirmation") {
+            confirmVersion = res.version;
+            document.getElementById("confirmRow").hidden = false;
+            message = res.version + " is older than this Update button and dropdown, so it doesn't have them, and it " +
+              "lacks later fixes. To come back, run this in Terminal: " + res.terminal_command;
+            kind = "info";
+          } else if (res.status === "up_to_date") {
+            message = res.version + " is already the newest release.";
+          } else {
+            message = res.warning || res.version + " is installed. Quit and reopen Antigravity to start using it.";
+            kind = res.warning ? "err" : "ok";
+          }
+        } catch (err) {
+          message = err.message || String(err);
+          kind = "err";
+        }
+        installing = false;
+        const loaded = await loadReleases();
+        // The host may stop waiting before a slow install ends, so trust what is on disk.
+        if (kind === "err" && loaded && target && before !== target && releases.installed === target && !message.includes(target)) {
+          message = target + " is installed. Quit and reopen Antigravity to start using it.";
+          kind = "ok";
+        }
+        setStatus(message, kind, "versionMsg");
+        notifySize();
+      }
+
+      async function refreshAll() {
+        await refresh();
+        if (installing) return;
+        hideConfirm();
+        setStatus("", "info", "versionMsg");
+        await loadReleases();
+      }
+
       async function save() {
         // Send only what changed, so untouched settings keep following the App setup dialog.
         const form = readForm();
@@ -529,7 +667,20 @@
         btn.addEventListener("click", () => setModeUI(btn.getAttribute("data-mode")));
       });
       document.getElementById("saveBtn").addEventListener("click", save);
-      document.getElementById("refreshBtn").addEventListener("click", refresh);
+      document.getElementById("refreshBtn").addEventListener("click", refreshAll);
+      document.getElementById("updateBtn").addEventListener("click", () => installRelease("", false));
+      document.getElementById("installBtn").addEventListener("click", () => {
+        installRelease(document.getElementById("releaseSelect").value, false);
+      });
+      document.getElementById("confirmBtn").addEventListener("click", () => installRelease(confirmVersion, true));
+      document.getElementById("cancelBtn").addEventListener("click", () => {
+        hideConfirm();
+        setStatus("", "info", "versionMsg");
+      });
+      document.getElementById("releaseSelect").addEventListener("change", () => {
+        hideConfirm();
+        setStatus("", "info", "versionMsg");
+      });
       document.getElementById("notifyBtn").addEventListener("click", testNotify);
       document.getElementById("clearWebhookBtn").addEventListener("click", clearWebhook);
 
@@ -571,8 +722,9 @@
         applyTheme(result && result.hostContext);
         post({ jsonrpc: "2.0", method: "ui/notifications/initialized", params: {} });
         notifySize();
-        setTimeout(() => {
-          if (!gotToolResult && initialized) refresh();
+        setTimeout(async () => {
+          if (!gotToolResult && initialized) await refresh();
+          loadReleases();
         }, 120);
       }).catch((err) => {
         setStatus("Could not initialize settings panel: " + (err.message || err), "err");

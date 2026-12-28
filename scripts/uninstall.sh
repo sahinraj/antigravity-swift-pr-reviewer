@@ -34,6 +34,7 @@ if command -v agy >/dev/null 2>&1; then
 fi
 
 rm -rf "$PLUGIN_DEST"
+rm -f "$CONFIG_DIR/pinned-version"
 echo "Removed plugin directory: $PLUGIN_DEST"
 
 if [ "${1:-}" = "--purge-cache" ]; then
