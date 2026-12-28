@@ -4,6 +4,15 @@ All notable changes to **Swift PR Auto-Reviewer** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - 2026-12-28
+
+### Fixed
+- **Headless signal cleanup (#28):** Forwarded `SIGTERM`/`SIGINT` in headless mode to stop the `agy` child process group, record failure, release `review.lock`, and skip launching further PRs; `SIGTERM` during polling also releases the lock.
+- **State & concurrency reliability (#29, #31, #36, #40):** Marked deleted/inaccessible tracked PRs as `NOT_FOUND` (re-tracking if they reappear), deduplicated `WATCHED_REPOS` case-insensitively, serialized state read-modify-write under one lock, passed `--limit 100` to `gh pr list`, and started the polling-error alert cooldown only after successful delivery.
+- **Isolated mirror locking & cleanup (#30, #39):** Added per-repo locking and atomic temp-clone replacement for bare mirrors; preferred an Xcode project when `XCODE_SCHEME` is set even with a root `Package.swift`; selected simulators by exact UDID and numeric runtime version; handled `SIGINT` during builds; generated unique `.xcresult` bundle names and deleted them during PR cleanup.
+- **Notifications & GitHub helper (#32, #33, #34, #38):** Anchored restored draft comments consistently and omitted dropped inline comments from the baseline, accepted 64-bit GitHub review IDs (up to 19 digits), caught `http.client.HTTPException` on malformed webhook responses, and validated `http(s)` URLs before passing to `terminal-notifier -open`.
+- **Prompt, installer & docs (#35, #37, #41):** Quoted the worktree script path in `watch_prs.py` prompts, passed `-I` to inline `python3` invocations in `install.sh` and `scripts/uninstall.sh` (enforced in `tests/validate_repo.py`), and corrected the `CACHE_ROOT` description in `sidecar.json`.
+
 ## [1.1.0] - 2026-12-28
 
 ### Added
