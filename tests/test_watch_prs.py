@@ -1498,6 +1498,42 @@ wait
         self.assertGreaterEqual(steps.count(str(plugin_dir)), 7)
         self.assertEqual(steps.count(str(plugin_dir)), steps.count(f'"{plugin_dir}'))
 
+    def test_optional_sentinel_defaults_treated_as_unset(self) -> None:
+        import notify
+
+        agy_cfg = Path(self.tmp.name) / "config.json"
+        agy_cfg.write_text(
+            json.dumps(
+                {
+                    "sidecars": {
+                        "swift-pr-reviewer/pr-watcher": {
+                            "argumentValues": {
+                                "WATCHED_REPOS": "acme/ios-app",
+                                "GITHUB_USERNAME": "(none)",
+                                "WEBHOOK_URL": "(NONE)",
+                                "XCODE_SCHEME": "auto",
+                                "TRUSTED_AUTHORS": "(none)",
+                            }
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        missing_env = Path(self.tmp.name) / "missing.env"
+        with mock.patch.object(notify, "CONFIG_ENV_PATH", missing_env), mock.patch.object(
+            notify, "AGY_CONFIG_PATH", agy_cfg
+        ), mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(notify.load_setting("WATCHED_REPOS", ""), "acme/ios-app")
+            self.assertEqual(notify.load_setting("GITHUB_USERNAME", ""), "")
+            self.assertEqual(notify.load_setting("WEBHOOK_URL", ""), "")
+            self.assertEqual(notify.load_setting("XCODE_SCHEME", ""), "")
+            self.assertEqual(notify.load_trusted_authors(), set())
+
+        # Mixed TRUSTED_AUTHORS entry still filters out (none) while preserving real handles.
+        with mock.patch.dict(os.environ, {"TRUSTED_AUTHORS": "(none), @Alice"}, clear=True):
+            self.assertEqual(notify.load_trusted_authors(), {"alice"})
+
 
 if __name__ == "__main__":
     unittest.main()

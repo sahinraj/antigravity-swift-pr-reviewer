@@ -20,7 +20,7 @@ An open-source, all-in-one **Google Antigravity plugin + scheduled sidecar** for
 
 | Approach | Verdict | Why |
 | :--- | :--- | :--- |
-| **Global Plugin + Scheduled Sidecar** *(Default)* | **Best** | One-command install, built-in UI setup dialog (`arguments`), scoped permission review (`agent_permissions`), Automations dashboard (`Run Now` / `Pause`), zero-token polling, and logs. |
+| **Global Plugin + Scheduled Sidecar** *(Default)* | **Best** | One-command install, built-in UI setup dialog (`arguments`), scoped permission review (`agent_permissions`), Automations status & logs, zero-token polling. |
 | **Headless `launchd` + `agy -p`** *(Included fallback)* | **Best for build Macs** | Reuses the exact same plugin with no desktop GUI required — ideal for an always-on office Mac Mini. |
 | **Plain `/automation` prompt** | Good for solo | Fast for one personal reminder, harder to share, version, or bundle with Swift review skills and pre-filter scripts. |
 | **GitHub Actions runner** | Poor fit here | Loses your local Antigravity session, Xcode Simulator cache, and macOS enterprise tooling. |
@@ -120,13 +120,14 @@ cd antigravity-swift-pr-reviewer
 3. Fill in the **Set up** dialog:
    - `WATCHED_REPOS`: comma-separated `owner/repo` list (e.g., `acme/ios-app,acme/design-system`)
    - `GITHUB_HOST`: `github.com` or your GitHub Enterprise Server host
-   - `GITHUB_USERNAME`: your GitHub handle (optional, for `cc @handle` attribution)
+   - `GITHUB_USERNAME`: your GitHub handle (leave as `(none)` if unused)
    - `REVIEW_MODE`: start with **`draft`** (or `dry-run`) for your first week, then switch to **`comment`**
    - `NOTIFY_CHANNEL`: `macos`, `slack`, `teams`, or `macos,slack`
-   - `WEBHOOK_URL`: optional Slack or Microsoft Teams incoming webhook URL
-   - `TRUSTED_AUTHORS`: optional comma-separated GitHub handles allowed to run builds/tests on cross-repository PRs
+   - `WEBHOOK_URL`: optional Slack or Microsoft Teams incoming webhook URL (leave as `(none)` if using `macos` only)
+   - `XCODE_SCHEME`: optional default Xcode scheme (leave as `auto` to auto-detect)
+   - `TRUSTED_AUTHORS`: optional comma-separated GitHub handles allowed to run builds/tests on cross-repository PRs (leave as `(none)` if unused)
 4. Review and approve the **scoped permissions** dialog (read PRs plus bundled helper subcommands only — no raw `gh api`, `python3`, `xcodebuild`, `swift test`, push, merge, or approve grants).
-5. Open **Automations → Swift PR Auto-Reviewer → Run Now** once to confirm everything runs cleanly.
+5. Check **Automations → Swift PR Auto-Reviewer** to confirm the hourly sidecar is active (plugin-bundled sidecar scripts don't show a **Run Now** button; test immediately with `watch_prs.py --mode sidecar --dry-run` or by running `/swift-pr-review review ORG/REPO#PR in dry-run mode` in a New Conversation). Sidecar logs are stored under `~/.gemini/antigravity/sidecar_data/swift-pr-reviewer/pr-watcher/logs/`.
 6. In **Settings → General → Application**, enable **Prevent sleep** and **Keep in menu bar** so hourly checks fire even when app windows are closed.
 
 ---
@@ -146,6 +147,7 @@ App sidecar and headless `launchd` modes share `~/.local/state/swift-pr-reviewer
 | `NOTIFY_CHANNEL` | `macos` | `macos`, `slack`, `teams`, or comma-separated list (e.g. `macos,slack`) |
 | `WEBHOOK_URL` | `""` | Slack incoming webhook URL, or Microsoft Teams **Workflows** webhook URL (Adaptive Card; Office 365 Connectors were retired in May 2026) |
 | `XCODE_SCHEME` | *(auto)* | Optional default scheme override for `xcodebuild test`. When set, an Xcode workspace or project is built even if the repo also has a root `Package.swift` |
+| `SIMULATOR_NAME` | *(auto)* | Optional iOS Simulator name override (otherwise picks an iPad simulator for iPad-only `TARGETED_DEVICE_FAMILY = 2` schemes, and iPhone otherwise) |
 | `TRUSTED_AUTHORS` | `""` | Optional comma-separated GitHub handles allowed to run builds/tests on cross-repository PRs (same-repository PRs are trusted by default) |
 | `REVIEW_TIMEOUT_MINUTES` | `45` | Timeout passed to `agy -p --print-timeout` in headless mode (with a 2-minute subprocess grace buffer); lock/pending TTLs scale above this automatically |
 | `BUILD_TIMEOUT_MINUTES` | `180` | Maximum run time for a single `scripts/pr-build.py test` run before stopping the build process group and heartbeats |
@@ -172,6 +174,7 @@ Sidecar `agent_permissions` apply only to conversations launched by `agentapi` i
       "command(gh pr diff)",
       "command(gh pr list)",
       "command(/Users/YOUR_USER/.gemini/config/plugins/swift-pr-reviewer/scripts/pr-worktree.sh prepare)",
+      "command(/Users/YOUR_USER/.gemini/config/plugins/swift-pr-reviewer/scripts/pr-worktree.sh diff)",
       "command(/Users/YOUR_USER/.gemini/config/plugins/swift-pr-reviewer/scripts/pr-worktree.sh cleanup)",
       "command(python3 /Users/YOUR_USER/.gemini/config/plugins/swift-pr-reviewer/scripts/pr-build.py list)",
       "command(python3 /Users/YOUR_USER/.gemini/config/plugins/swift-pr-reviewer/scripts/pr-build.py test)",
@@ -197,6 +200,12 @@ Sidecar `agent_permissions` apply only to conversations launched by `agentapi` i
   }
 }
 ```
+
+### Troubleshooting (Enterprise & macOS)
+
+- **`HTTP 403` OAuth App restriction on org repos:** If Antigravity's built-in **GitHub** plugin is enabled, its `gh` wrapper takes precedence over `/opt/homebrew/bin/gh` and may hit organization OAuth App access restrictions (`Access request pending`). Disable **Plugins → Installed → GitHub** in Antigravity so `gh` uses your local `/opt/homebrew/bin/gh` (first-party `gh auth login` or a fine-grained PAT without `contents: write`), then open a new conversation.
+- **Large PR diffs (>20,000 lines, `HTTP 406`):** `gh pr diff` hits GitHub's 20,000-line limit on very large PRs. Run `scripts/pr-worktree.sh diff <host> <owner/repo> <pr_number>` after `prepare` to generate `<CACHE_ROOT>/worktrees/<slug>-pr-<pr>.diff` locally (`cleanup` deletes it).
+- **Microsoft Teams Workflows setup:** Create a Power Automate flow with trigger **When a Teams webhook request is received** (**Who can trigger the flow?** set to **`Anyone`**) and one action **Post card in a chat or channel** (*Post as:* `Flow bot`, *Post in:* `Chat with Flow bot`, *Recipient:* your email). Set the **Adaptive Card** field using the expression `triggerOutputs()?['body']?['attachments']?[0]?['content']` (wrap with `string(...)` if your connector expects string input).
 
 ---
 

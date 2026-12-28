@@ -90,6 +90,13 @@ def _load_agy_sidecar_args(path: Path) -> dict[str, str]:
 
 
 PLACEHOLDER_REPOS = frozenset({"owner/repo-one", "owner/repo-two"})
+OPTIONAL_SENTINELS: dict[str, frozenset[str]] = {
+    "GITHUB_USERNAME": frozenset({"(none)"}),
+    "WEBHOOK_URL": frozenset({"(none)"}),
+    "TRUSTED_AUTHORS": frozenset({"(none)"}),
+    "XCODE_SCHEME": frozenset({"auto", "(none)"}),
+    "SIMULATOR_NAME": frozenset({"auto", "(none)"}),
+}
 LEGACY_V1_DEFAULTS: dict[str, str] = {
     "GITHUB_HOST": "github.com",
     "GITHUB_USERNAME": "",
@@ -100,6 +107,11 @@ LEGACY_V1_DEFAULTS: dict[str, str] = {
     "INCLUDE_DRAFTS": "false",
     "MAX_PRS_PER_RUN": "1",
 }
+
+
+def _is_unset_sentinel(key: str, value: str) -> bool:
+    sentinels = OPTIONAL_SENTINELS.get(key)
+    return bool(sentinels) and value.strip().lower() in sentinels
 
 
 def is_placeholder_repos(value: str) -> bool:
@@ -124,20 +136,22 @@ def load_watched_repos() -> str:
 
 
 def load_setting(key: str, default: str = "") -> str:
-    """Resolve a setting: environment -> config.env -> Antigravity config.json (skipping empty values)."""
+    """Resolve a setting: environment -> config.env -> Antigravity config.json (skipping empty/sentinel values)."""
     if key == "WATCHED_REPOS":
         return load_watched_repos() or default
     if key in os.environ and os.environ[key] != "":
-        return os.environ[key]
+        return default if _is_unset_sentinel(key, os.environ[key]) else os.environ[key]
     env_vals = _parse_env_file(CONFIG_ENV_PATH)
     legacy_unconfigured = is_placeholder_repos(env_vals.get("WATCHED_REPOS", ""))
     if key in env_vals and env_vals[key] != "":
         # Ignore unmodified v1.0.0 template defaults when config.env still has placeholder repos.
         if not (legacy_unconfigured and env_vals[key] == LEGACY_V1_DEFAULTS.get(key)):
-            return env_vals[key]
+            if not _is_unset_sentinel(key, env_vals[key]):
+                return env_vals[key]
     agy_vals = _load_agy_sidecar_args(AGY_CONFIG_PATH)
     if key in agy_vals and agy_vals[key] != "":
-        return agy_vals[key]
+        if not _is_unset_sentinel(key, agy_vals[key]):
+            return agy_vals[key]
     return default
 
 
@@ -177,7 +191,11 @@ def resolve_state_dir() -> Path:
 def load_trusted_authors() -> set[str]:
     """Return normalized GitHub logins explicitly trusted for cross-repository builds."""
     raw = load_setting("TRUSTED_AUTHORS", "")
-    return {item.strip().lstrip("@").lower() for item in raw.split(",") if item.strip()}
+    return {
+        item.strip().lstrip("@").lower()
+        for item in raw.split(",")
+        if item.strip() and not _is_unset_sentinel("TRUSTED_AUTHORS", item)
+    }
 
 
 def load_review_mode() -> str:

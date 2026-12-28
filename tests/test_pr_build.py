@@ -316,7 +316,15 @@ class PrBuildTests(unittest.TestCase):
         }
         listing = mock.Mock(returncode=0, stdout=json.dumps({"devices": devices}), stderr="")
         with mock.patch.object(pr_build.subprocess, "run", return_value=listing):
-            self.assertEqual(pr_build._pick_ios_simulator("/usr/bin/xcrun"), "id=NEW")
+            self.assertEqual(pr_build._pick_ios_simulator("/usr/bin/xcrun"), ("iPhone 16", "id=NEW"))
+            self.assertEqual(
+                pr_build._pick_ios_simulator("/usr/bin/xcrun", preferred_family="ipad"), ("iPad Pro", "id=PAD")
+            )
+            # A name override also resolves to one exact device on the newest runtime that has it.
+            for name, expected in (("iPhone 16", "id=NEW"), ("iPhone 6", "id=OLD")):
+                self.assertEqual(
+                    pr_build._pick_ios_simulator("/usr/bin/xcrun", simulator_override=name), (name, expected)
+                )
 
     def test_result_bundles_are_unique_within_one_second(self) -> None:
         bundles: list[str] = []
@@ -327,7 +335,9 @@ class PrBuildTests(unittest.TestCase):
             return 0
 
         with mock.patch.object(pr_build.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"), mock.patch.object(
-            pr_build, "_pick_ios_simulator", return_value="id=NEW"
+            pr_build, "_pick_ios_simulator", return_value=("iPhone 16", "id=NEW")
+        ), mock.patch.object(
+            pr_build, "_detect_device_family", return_value="iphone"
         ), mock.patch.object(pr_build, "_run_with_heartbeat", side_effect=fake_run), mock.patch.object(
             pr_build.time, "strftime", return_value="20261228000000"
         ):
@@ -655,6 +665,49 @@ raise SystemExit(rc)
         ls_v = subprocess.check_output(["git", "-C", str(self.worktree), "ls-files", "-v"], text=True)
         for line in ls_v.splitlines():
             self.assertTrue(line.startswith("H "), f"Expected cleared flag for tracked file, got: {line!r}")
+
+    def test_detect_device_family_and_pick_ios_simulator(self) -> None:
+        proj = self.worktree / "PadApp.xcodeproj"
+        proj.mkdir()
+
+        def fake_ipad_settings(cmd: list[str], **kwargs: object) -> mock.Mock:
+            return mock.Mock(
+                returncode=0,
+                stdout="    PRODUCT_NAME = Vector\n    TARGETED_DEVICE_FAMILY = 2\n",
+                stderr="",
+            )
+
+        def fake_universal_settings(cmd: list[str], **kwargs: object) -> mock.Mock:
+            return mock.Mock(
+                returncode=0,
+                stdout="    TARGETED_DEVICE_FAMILY = 1,2\n",
+                stderr="",
+            )
+
+        with mock.patch.object(pr_build.subprocess, "run", side_effect=fake_ipad_settings):
+            self.assertEqual(pr_build._detect_device_family("xcodebuild", "project", proj, "Vector"), "ipad")
+        with mock.patch.object(pr_build.subprocess, "run", side_effect=fake_universal_settings):
+            self.assertEqual(pr_build._detect_device_family("xcodebuild", "project", proj, "Vector"), "iphone")
+
+        sim_json = json.dumps(
+            {
+                "devices": {
+                    "com.apple.CoreSimulator.SimRuntime.iOS-26-0": [
+                        {"name": "iPhone Duo", "isAvailable": True},
+                        {"name": "iPad Pro 13-inch (M5)", "isAvailable": True},
+                    ]
+                }
+            }
+        )
+        with mock.patch.object(
+            pr_build.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=sim_json, stderr="")
+        ):
+            self.assertEqual(pr_build._pick_ios_simulator("xcrun", preferred_family="ipad")[0], "iPad Pro 13-inch (M5)")
+            self.assertEqual(pr_build._pick_ios_simulator("xcrun", preferred_family="iphone")[0], "iPhone Duo")
+            self.assertEqual(
+                pr_build._pick_ios_simulator("xcrun", preferred_family="ipad", simulator_override="iPad Air 11-inch"),
+                ("iPad Air 11-inch", "name=iPad Air 11-inch"),
+            )
 
 
 if __name__ == "__main__":

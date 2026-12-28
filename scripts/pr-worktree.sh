@@ -160,6 +160,37 @@ case "$ACTION" in
 
     echo "$WORKTREE_DIR"
     ;;
+  diff)
+    if [ "$#" -ne 4 ]; then
+      echo "Usage: $0 diff <github_host> <owner/repo> <pr_number>" >&2
+      exit 2
+    fi
+    ARG_HOST="${2:-}"
+    ARG_REPO="${3:-}"
+    ARG_PR_NUMBER="${4:-}"
+
+    require_arg "$ARG_HOST" "github_host"
+    require_arg "$ARG_REPO" "owner/repo"
+    require_arg "$ARG_PR_NUMBER" "pr_number"
+    validate_inputs prepare "$ARG_HOST" "$ARG_REPO" "$ARG_PR_NUMBER"
+
+    RESOLVED_CACHE_ROOT="$(resolve_dir cache)"
+    RESOLVED_STATE_DIR="$(resolve_dir state)"
+
+    BASE_REF="$(fetch_base_ref "$ARG_HOST" "$ARG_REPO" "$ARG_PR_NUMBER")"
+    REPO_SLUG="${ARG_REPO//\//__}"
+    BARE_DIR="${RESOLVED_STATE_DIR}/bare/${REPO_SLUG}.git"
+    DIFF_PATH="${RESOLVED_CACHE_ROOT}/worktrees/${REPO_SLUG}-pr-${ARG_PR_NUMBER}.diff"
+
+    if [ ! -d "$BARE_DIR" ]; then
+      echo "Error: bare mirror not found at ${BARE_DIR}; run prepare first." >&2
+      exit 2
+    fi
+
+    mkdir -p "${RESOLVED_CACHE_ROOT}/worktrees"
+    mirror_git diff "refs/remotes/origin/${BASE_REF}...refs/remotes/pr/${ARG_PR_NUMBER}" > "$DIFF_PATH"
+    echo "$DIFF_PATH"
+    ;;
   cleanup)
     if [ "$#" -ne 3 ]; then
       echo "Usage: $0 cleanup <owner/repo> <pr_number>" >&2
@@ -178,6 +209,7 @@ case "$ACTION" in
     REPO_SLUG="${ARG_REPO//\//__}"
     BARE_DIR="${RESOLVED_STATE_DIR}/bare/${REPO_SLUG}.git"
     WORKTREE_DIR="${RESOLVED_CACHE_ROOT}/worktrees/${REPO_SLUG}-pr-${ARG_PR_NUMBER}"
+    DIFF_PATH="${RESOLVED_CACHE_ROOT}/worktrees/${REPO_SLUG}-pr-${ARG_PR_NUMBER}.diff"
     DERIVED_DATA_DIR="${RESOLVED_CACHE_ROOT}/DerivedData/${REPO_SLUG}-pr-${ARG_PR_NUMBER}"
 
     if [ -d "$BARE_DIR" ]; then
@@ -185,12 +217,13 @@ case "$ACTION" in
       mirror_git worktree remove "$WORKTREE_DIR" --force 2>/dev/null || true
       mirror_git worktree prune 2>/dev/null || true
     fi
-    rm -rf "$WORKTREE_DIR" "$DERIVED_DATA_DIR" \
+    rm -rf "$WORKTREE_DIR" "$DIFF_PATH" "$DERIVED_DATA_DIR" \
       "${RESOLVED_CACHE_ROOT}/logs/${REPO_SLUG}-pr-${ARG_PR_NUMBER}-"*.xcresult
     ;;
   *)
     echo "Usage:" >&2
     echo "  $0 prepare <github_host> <owner/repo> <pr_number>" >&2
+    echo "  $0 diff <github_host> <owner/repo> <pr_number>" >&2
     echo "  $0 cleanup <owner/repo> <pr_number>" >&2
     exit 2
     ;;
