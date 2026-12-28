@@ -604,6 +604,68 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse((stale_wt / "leftover.txt").exists())
         self.assertTrue((stale_wt / "README.md").is_file())
 
+    def test_pr_worktree_prepare_recovers_from_damaged_dot_git_file(self) -> None:
+        upstream = Path(self.tmp.name) / "upstream_damaged"
+        upstream.mkdir()
+        (upstream / "README.md").write_text("clean\n", encoding="utf-8")
+        git_env = {
+            **self._env(),
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        subprocess.run(["git", "init", "-b", "main", str(upstream)], env=git_env, check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(upstream), "add", "README.md"], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(upstream), "commit", "-m", "init"], env=git_env, check=True, capture_output=True)
+        head_sha = subprocess.check_output(["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True).strip()
+        subprocess.run(["git", "-C", str(upstream), "update-ref", "refs/pull/42/head", head_sha], env=git_env, check=True)
+        _make_fake_bin(
+            self.bin_dir,
+            "gh",
+            f'echo \'{{"baseRefName":"main","headRefOid":"{head_sha}"}}\'',
+        )
+
+        cache_root = Path(self.tmp.name) / "cache_dmg" / "agy-pr-reviewer"
+        state_dir = Path(self.tmp.name) / "state_dmg"
+        bare_dir = state_dir / "bare" / "acme__app.git"
+        bare_dir.parent.mkdir(parents=True)
+        subprocess.run(["git", "clone", "--bare", str(upstream), str(bare_dir)], check=True, capture_output=True)
+
+        wt_env = {
+            **self._env(),
+            "GITHUB_HOST": "github.com",
+            "WATCHED_REPOS": "acme/app",
+            "CACHE_ROOT": str(cache_root),
+            "STATE_DIR": str(state_dir),
+        }
+        first = subprocess.run(
+            ["bash", str(REPO_ROOT / "scripts" / "pr-worktree.sh"), "prepare", "github.com", "acme/app", "42"],
+            env=wt_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        wt_path = Path(first.stdout.strip())
+        # Damage the registered worktree's .git file and add a leftover file.
+        (wt_path / ".git").write_text("not a valid gitdir pointer\n", encoding="utf-8")
+        (wt_path / "stale.txt").write_text("old\n", encoding="utf-8")
+
+        second = subprocess.run(
+            ["bash", str(REPO_ROOT / "scripts" / "pr-worktree.sh"), "prepare", "github.com", "acme/app", "42"],
+            env=wt_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(Path(second.stdout.strip()), wt_path)
+        self.assertFalse((wt_path / "stale.txt").exists())
+        self.assertTrue((wt_path / ".git").read_text(encoding="utf-8").startswith("gitdir:"))
+        self.assertEqual(
+            subprocess.check_output(["git", "-C", str(wt_path), "rev-parse", "HEAD"], text=True).strip(),
+            head_sha,
+        )
+
     def test_run_headless_does_not_execute_config_env_shell_syntax(self) -> None:
         config_dir = self.home / ".config" / "swift-pr-reviewer"
         config_dir.mkdir(parents=True)

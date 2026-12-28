@@ -148,6 +148,7 @@ App sidecar and headless `launchd` modes share `~/.local/state/swift-pr-reviewer
 | `XCODE_SCHEME` | *(auto)* | Optional default scheme override for `xcodebuild test` |
 | `TRUSTED_AUTHORS` | `""` | Optional comma-separated GitHub handles allowed to run builds/tests on cross-repository PRs (same-repository PRs are trusted by default) |
 | `REVIEW_TIMEOUT_MINUTES` | `45` | Timeout passed to `agy -p --print-timeout` in headless mode (with a 2-minute subprocess grace buffer); lock/pending TTLs scale above this automatically |
+| `BUILD_TIMEOUT_MINUTES` | `180` | Maximum run time for a single `scripts/pr-build.py test` run before stopping the build process group and heartbeats |
 | `GH_TIMEOUT_SECONDS` | `60` | Subprocess timeout for `gh pr list` / `gh pr view` polling calls |
 | `MAX_RETRY_ATTEMPTS` | `3` | Retry cap per PR commit before marking `gave_up` and notifying once |
 | `POLL_ERROR_COOLDOWN_SECONDS` | `21600` | Minimum seconds between repeated polling-error alerts (default: 6 hours) |
