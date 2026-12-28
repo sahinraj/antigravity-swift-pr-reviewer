@@ -7,9 +7,10 @@
 An open-source, all-in-one **Google Antigravity plugin + scheduled sidecar** for macOS that automatically reviews iOS and Swift pull requests like a **Principal Software Engineer**.
 
 - **Zero-token hourly polling** — a lightweight Python script checks GitHub / GitHub Enterprise Server via `gh` and only invokes Antigravity when a **new PR or new HEAD commit** arrives where you are a requested reviewer.
-- **Isolated local builds & unit tests** — checks out every PR into a temporary `git worktree` with per-PR `DerivedData` (removed during cleanup), runs builds only for same-repository PRs or authors in `TRUSTED_AUTHORS` via `scripts/pr-build.py`, and **never touches your active Xcode branch**.
+- **Isolated local builds & unit tests** — checks out every PR into a temporary `git worktree` with per-PR `DerivedData` (removed during cleanup), auto-selects an iPad or iPhone simulator (with `SIMULATOR_NAME` override), provides a local diff fallback (`pr-worktree.sh diff`) for >20,000-line PRs, runs builds only for same-repository PRs or authors in `TRUSTED_AUTHORS` via `scripts/pr-build.py`, and **never touches your active Xcode branch**.
 - **Principal-level reviews** — pairs built-in review rules with optional synced skills from [ios-swift-master-copilot](https://github.com/sahinraj/ios-swift-master-copilot) (Swift 6.4, Concurrency, SwiftUI, SwiftData, Accessibility, Security, Testing).
 - **Polite, actionable comments & instant pings** — posts draft or live comments through `scripts/pr-github.py` (enforcing `REVIEW_MODE` and allowing only pending drafts or `COMMENT` reviews), and sends you a macOS / Slack / Teams notification whether issues were found **or** the PR passed cleanly.
+- **Live settings while enabled** — toggle `REVIEW_MODE`, `NOTIFY_CHANNEL`, `INCLUDE_DRAFTS`, repo/build/timeout fields, reset tracked PRs, or send a test notification anytime from the interactive **PR Reviewer Settings** panel (MCP App) or the **`/swift-pr-config`** chat skill without disabling the plugin.
 - **Enterprise ready** — supports GitHub Enterprise Server (`GH_HOST`), scoped `agent_permissions`, JSON-encoded PR metadata, lockfiles, and a headless macOS `launchd` fallback.
 
 **[Website & Quickstart →](https://sahinraj.github.io/antigravity-swift-pr-reviewer/)**
@@ -260,13 +261,18 @@ python3 ~/.gemini/config/plugins/swift-pr-reviewer/sidecars/pr-watcher/notify.py
 ```text
 antigravity-swift-pr-reviewer/
 ├── plugin.json                                     # Antigravity plugin manifest
+├── mcp_config.json                                 # Local stdio MCP App registration (settings panel)
+├── SECURITY.md                                     # Security policy & reporting instructions
 ├── rules/AGENTS.md                                 # Principal Engineer tone & hard guardrails
 ├── agents/swift-pr-reviewer.md                     # Custom reviewer agent
-├── skills/swift-pr-review/
-│   ├── SKILL.md                                    # End-to-end PR review workflow
-│   └── references/
-│       ├── comment-style-guide.md                  # Severity prefixes & feedback templates
-│       └── review-checklist.md                     # Swift 6 / Concurrency / SwiftUI / SwiftData checklist
+├── skills/
+│   ├── swift-pr-review/
+│   │   ├── SKILL.md                                # End-to-end PR review workflow
+│   │   └── references/
+│   │       ├── comment-style-guide.md              # Severity prefixes & feedback templates
+│   │       └── review-checklist.md                 # Swift 6 / Concurrency / SwiftUI / SwiftData checklist
+│   └── swift-pr-config/
+│       └── SKILL.md                                # Live settings chat skill (/swift-pr-config)
 ├── sidecars/pr-watcher/
 │   ├── sidecar.json                                # Hourly cron, UI arguments (string_arg), scoped permissions
 │   ├── validators.py                               # Shared validators, JSON metadata encoder, trust check
@@ -274,10 +280,13 @@ antigravity-swift-pr-reviewer/
 │   └── notify.py                                   # macOS / Slack / Teams notifier
 ├── launchd/com.sahinraj.swift-pr-reviewer.plist.template
 ├── scripts/
-│   ├── pr-worktree.sh                              # Isolated bare mirror + detached worktree + DerivedData cleanup
-│   ├── pr-build.py                                 # Trust-gated build/test runner (per-PR DerivedData)
+│   ├── pr-worktree.sh                              # Isolated bare mirror, detached worktree, local diff & cleanup
+│   ├── pr-build.py                                 # Trust-gated build/test runner (iPad/iPhone sim, per-PR DerivedData)
 │   ├── pr-github.py                                # Mode-enforced GitHub review helper
-│   ├── sync-swift-master-skills.sh                 # Syncs all 9 skills from ios-swift-master-copilot
+│   ├── pr-config.py                                # Validated config.env / state.json helper (interactive only)
+│   ├── pr-config-mcp.py                            # Stdio MCP App server for PR Reviewer Settings
+│   ├── pr-config-ui.html                           # Self-contained MCP App settings UI panel
+│   ├── sync-swift-master-skills.sh                 # Syncs all 9 skills from ios-swift-master-copilot (pinned SHA)
 │   ├── run-headless.sh                             # Headless runner for launchd
 │   └── uninstall.sh
 ├── tests/                                          # Unit tests, installer tests & manifest validator

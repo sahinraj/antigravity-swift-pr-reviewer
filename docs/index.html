@@ -29,7 +29,7 @@
 
   <main id="top">
     <section class="hero">
-      <div class="eyebrow">v1.1.0 · Google Antigravity Plugin · Sidecar + launchd · macOS</div>
+      <div class="eyebrow">v1.1.0 · Google Antigravity Plugin · Sidecar + MCP App + launchd · macOS</div>
       <h1>Hourly iOS PR reviews.<br><span>Zero wasted tokens.</span></h1>
       <p class="hero-copy">An open-source Antigravity plugin that watches your GitHub and GitHub Enterprise repos, checks out requested PRs into isolated git worktrees, builds and runs unit tests, posts polite Principal-level feedback, and pings you the moment a PR is ready for manual review.</p>
       <div class="actions">
@@ -144,13 +144,24 @@
           <h3>Enforced review boundaries</h3>
           <p>Supports GitHub Enterprise Server (<code>GH_HOST</code>), JSON-encoded PR metadata, scoped helper grants, and <code>scripts/pr-github.py</code> enforcing <code>REVIEW_MODE</code> (pending drafts or <code>COMMENT</code> only). Pair with a fine-grained token without <code>contents: write</code> access.</p>
         </article>
+        <article>
+          <span class="number">05</span>
+          <h3>Live settings while enabled</h3>
+          <p>Toggle <code>REVIEW_MODE</code>, <code>NOTIFY_CHANNEL</code>, <code>INCLUDE_DRAFTS</code>, repo/build/timeout fields, write-only <code>WEBHOOK_URL</code>, test notifications, and tracked PR resets from the interactive <strong>PR Reviewer Settings</strong> panel (MCP App) or <code>/swift-pr-config</code> — saved atomically to <code>config.env</code> (mode <code>600</code>) without disabling the plugin.</p>
+        </article>
+        <article>
+          <span class="number">06</span>
+          <h3>Built for real Xcode &amp; enterprise repos</h3>
+          <p>Auto-detects iPad-only schemes (<code>TARGETED_DEVICE_FAMILY = 2</code>) with optional <code>SIMULATOR_NAME</code> override, falls back to local <code>pr-worktree.sh diff</code> when PRs exceed GitHub's 20,000-line <code>HTTP 406</code> limit, and documents enterprise OAuth &amp; Teams Workflows setup.</p>
+        </article>
       </div>
     </section>
 
     <section id="config" class="section">
       <div class="section-heading">
         <span class="eyebrow">Configuration</span>
-        <h2>Set it once in the Antigravity UI or <code>config.env</code>.</h2>
+        <h2>Set it once. Toggle it live anytime.</h2>
+        <p class="section-lead">Configure during setup, edit <code>config.env</code> directly, or update settings live while the plugin stays enabled via the <strong>PR Reviewer Settings</strong> panel (MCP App) or <code>/swift-pr-config</code>.</p>
       </div>
       <div class="table-wrap">
         <table>
@@ -198,6 +209,11 @@
               <td>Optional override when a workspace has multiple app/framework schemes.</td>
             </tr>
             <tr>
+              <td>SIMULATOR_NAME</td>
+              <td><code>auto</code></td>
+              <td>Optional iOS Simulator name override (otherwise picks iPad for <code>TARGETED_DEVICE_FAMILY = 2</code> schemes and iPhone otherwise).</td>
+            </tr>
+            <tr>
               <td>MAX_PRS_PER_RUN</td>
               <td><code>1</code></td>
               <td>Caps PR reviews dispatched per hourly cycle to avoid simulator contention.</td>
@@ -225,7 +241,7 @@
           </tbody>
         </table>
       </div>
-      <p class="section-lead"><code>config.env</code> is parsed as plain data (never sourced by the shell). See the full <a class="inline-link" href="https://github.com/sahinraj/antigravity-swift-pr-reviewer#configuration-reference">Configuration Reference in the README</a> for additional settings including <code>GH_TIMEOUT_SECONDS</code>, <code>INCLUDE_DRAFTS</code>, <code>MAX_RETRY_ATTEMPTS</code>, <code>POLL_ERROR_COOLDOWN_SECONDS</code>, <code>GITHUB_USERNAME</code>, and <code>COMMENT_FOOTER</code>.</p>
+      <p class="section-lead"><code>config.env</code> is parsed as plain data (never sourced by the shell). Optional setup fields pre-fill with <code>(none)</code> or <code>auto</code> so the Antigravity setup dialog proceeds smoothly. See the full <a class="inline-link" href="https://github.com/sahinraj/antigravity-swift-pr-reviewer#configuration-reference">Configuration Reference in the README</a> for additional settings including <code>GH_TIMEOUT_SECONDS</code>, <code>INCLUDE_DRAFTS</code>, <code>MAX_RETRY_ATTEMPTS</code>, <code>POLL_ERROR_COOLDOWN_SECONDS</code>, <code>GITHUB_USERNAME</code>, and <code>COMMENT_FOOTER</code>.</p>
     </section>
 
     <section id="install" class="section install">
@@ -260,9 +276,11 @@ cd antigravity-swift-pr-reviewer
         <div class="step">
           <span class="step-num">3</span>
           <h3>Verify once &amp; keep awake</h3>
-          <p>Run <code>watch_prs.py --dry-run</code> (or <code>/swift-pr-review</code> in chat) to test immediately, and enable <strong>Prevent sleep</strong> + <strong>Keep in menu bar</strong> in App settings.</p>
+          <p>Run <code>watch_prs.py --dry-run</code> (or <code>/swift-pr-review</code> in chat) to test immediately, toggle settings live anytime with <code>/swift-pr-config</code>, and enable <strong>Prevent sleep</strong> + <strong>Keep in menu bar</strong> in App settings.</p>
         </div>
       </div>
+
+      <p class="section-lead" style="margin-top: 1.5rem;">Running on an org repo or with Microsoft Teams Workflows? See <a class="inline-link" href="https://github.com/sahinraj/antigravity-swift-pr-reviewer#troubleshooting-enterprise--macos">Troubleshooting (Enterprise &amp; macOS)</a> for Power Automate Adaptive Card setup, built-in GitHub plugin OAuth <code>HTTP 403</code> handling, and large PR diffs.</p>
 
       <div class="badge-row">
         <span class="pill">macOS 14+</span>
