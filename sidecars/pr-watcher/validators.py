@@ -17,6 +17,7 @@ from typing import Any
 _HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$")
 _REPO_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _PR_NUMBER_RE = re.compile(r"^[1-9][0-9]{0,9}$")
+_POSITIVE_ID_RE = re.compile(r"^[1-9][0-9]{0,18}$")  # GitHub database IDs are 64-bit
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 _SCHEME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,127}$")
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f\u2028\u2029]+")
@@ -50,7 +51,7 @@ def validate_pr_number(pr_number: str | int) -> str:
 
 def validate_positive_id(value: str | int, label: str = "id") -> str:
     text = str(value if value is not None else "").strip()
-    if not _PR_NUMBER_RE.match(text):
+    if not _POSITIVE_ID_RE.match(text):
         raise ValueError(f"Invalid {label}: {text!r}")
     return text
 

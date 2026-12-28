@@ -11,6 +11,7 @@ WATCHER_DIR="${SCRIPT_DIR}/../sidecars/pr-watcher"
 cd /
 
 ACTION="${1:-}"
+LOCK_WAIT_SECONDS=1800
 GIT_SAFE=(git -c core.hooksPath=/dev/null -c core.fsmonitor=false)
 
 require_arg() {
@@ -67,6 +68,57 @@ except (RuntimeError, ValueError) as exc:
 PY
 }
 
+# Hold an exclusive per-repo lock on fd 9 until this script exits. macOS has no flock(1), so Python
+# takes the lock on the descriptor it shares with this shell.
+lock_repo() {
+  exec 9>"${RESOLVED_STATE_DIR}/bare/.${REPO_SLUG}.lock"
+  python3 -I - 9 "$LOCK_WAIT_SECONDS" <<'PY'
+import fcntl
+import sys
+import time
+
+fd = int(sys.argv[1])
+deadline = time.monotonic() + int(sys.argv[2])
+waiting = False
+while True:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except BlockingIOError:
+        if time.monotonic() >= deadline:
+            print("Error: timed out waiting for another run to finish with this repo's mirror.", file=sys.stderr)
+            raise SystemExit(1)
+        if not waiting:
+            print("Waiting for another run to finish with this repo's mirror...", file=sys.stderr)
+            waiting = True
+        time.sleep(0.2)
+PY
+}
+
+# Run git on the bare mirror. Closing fd 9 keeps background helpers (gc, credential cache) from
+# holding the repo lock after this script exits.
+mirror_git() {
+  "${GIT_SAFE[@]}" -C "$BARE_DIR" "$@" 9>&-
+}
+
+CLONE_TMP=""
+remove_partial_clone() {
+  if [ -n "$CLONE_TMP" ]; then
+    rm -rf "$CLONE_TMP"
+  fi
+}
+trap remove_partial_clone EXIT
+
+# Clone into a temporary folder and move it into place, so a failed clone never looks like a mirror.
+clone_mirror() {
+  rm -rf "${RESOLVED_STATE_DIR}/bare/.${REPO_SLUG}.clone."*
+  CLONE_TMP="$(mktemp -d "${RESOLVED_STATE_DIR}/bare/.${REPO_SLUG}.clone.XXXXXX")"
+  gh repo clone "${ARG_HOST}/${ARG_REPO}" "$CLONE_TMP" -- --bare >&2 9>&-
+  rm -rf "$BARE_DIR"
+  mv "$CLONE_TMP" "$BARE_DIR"
+  CLONE_TMP=""
+}
+
 case "$ACTION" in
   prepare)
     if [ "$#" -ne 4 ]; then
@@ -93,16 +145,18 @@ case "$ACTION" in
     mkdir -p "${RESOLVED_STATE_DIR}/bare" "${RESOLVED_CACHE_ROOT}/worktrees"
 
     export GH_HOST="$ARG_HOST"
-    if [ ! -d "$BARE_DIR" ]; then
-      gh repo clone "${ARG_HOST}/${ARG_REPO}" "$BARE_DIR" -- --bare >&2
+    lock_repo
+    # A folder without HEAD is left over from an interrupted clone, not a usable mirror.
+    if [ ! -f "$BARE_DIR/HEAD" ]; then
+      clone_mirror
     fi
 
-    "${GIT_SAFE[@]}" -C "$BARE_DIR" fetch --force origin -- "pull/${ARG_PR_NUMBER}/head:refs/remotes/pr/${ARG_PR_NUMBER}" >&2
-    "${GIT_SAFE[@]}" -C "$BARE_DIR" fetch --force origin -- "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}" >&2
-    "${GIT_SAFE[@]}" -C "$BARE_DIR" worktree remove "$WORKTREE_DIR" --force >/dev/null 2>&1 || true
+    mirror_git fetch --force origin -- "pull/${ARG_PR_NUMBER}/head:refs/remotes/pr/${ARG_PR_NUMBER}" >&2
+    mirror_git fetch --force origin -- "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}" >&2
+    mirror_git worktree remove "$WORKTREE_DIR" --force >/dev/null 2>&1 || true
     rm -rf "$WORKTREE_DIR"
-    "${GIT_SAFE[@]}" -C "$BARE_DIR" worktree prune >/dev/null 2>&1 || true
-    "${GIT_SAFE[@]}" -C "$BARE_DIR" worktree add --quiet --detach "$WORKTREE_DIR" "refs/remotes/pr/${ARG_PR_NUMBER}" >&2
+    mirror_git worktree prune >/dev/null 2>&1 || true
+    mirror_git worktree add --quiet --detach "$WORKTREE_DIR" "refs/remotes/pr/${ARG_PR_NUMBER}" >&2
 
     echo "$WORKTREE_DIR"
     ;;
@@ -134,7 +188,7 @@ case "$ACTION" in
     fi
 
     mkdir -p "${RESOLVED_CACHE_ROOT}/worktrees"
-    "${GIT_SAFE[@]}" -C "$BARE_DIR" diff "refs/remotes/origin/${BASE_REF}...refs/remotes/pr/${ARG_PR_NUMBER}" > "$DIFF_PATH"
+    mirror_git diff "refs/remotes/origin/${BASE_REF}...refs/remotes/pr/${ARG_PR_NUMBER}" > "$DIFF_PATH"
     echo "$DIFF_PATH"
     ;;
   cleanup)
@@ -159,10 +213,12 @@ case "$ACTION" in
     DERIVED_DATA_DIR="${RESOLVED_CACHE_ROOT}/DerivedData/${REPO_SLUG}-pr-${ARG_PR_NUMBER}"
 
     if [ -d "$BARE_DIR" ]; then
-      "${GIT_SAFE[@]}" -C "$BARE_DIR" worktree remove "$WORKTREE_DIR" --force 2>/dev/null || true
-      "${GIT_SAFE[@]}" -C "$BARE_DIR" worktree prune 2>/dev/null || true
+      lock_repo
+      mirror_git worktree remove "$WORKTREE_DIR" --force 2>/dev/null || true
+      mirror_git worktree prune 2>/dev/null || true
     fi
-    rm -rf "$WORKTREE_DIR" "$DIFF_PATH" "$DERIVED_DATA_DIR"
+    rm -rf "$WORKTREE_DIR" "$DIFF_PATH" "$DERIVED_DATA_DIR" \
+      "${RESOLVED_CACHE_ROOT}/logs/${REPO_SLUG}-pr-${ARG_PR_NUMBER}-"*.xcresult
     ;;
   *)
     echo "Usage:" >&2

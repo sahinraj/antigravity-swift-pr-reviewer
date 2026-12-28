@@ -153,7 +153,7 @@ App sidecar and headless `launchd` modes share `~/.local/state/swift-pr-reviewer
 | `REVIEW_MODE` | `draft` | `dry-run` (local report only), `draft` (pending review), or `comment` (live `COMMENT` review) — enforced in `scripts/pr-github.py` |
 | `NOTIFY_CHANNEL` | `macos` | `macos`, `slack`, `teams`, or comma-separated list (e.g. `macos,slack`) |
 | `WEBHOOK_URL` | `""` | Slack incoming webhook URL, or Microsoft Teams **Workflows** webhook URL (Adaptive Card; Office 365 Connectors were retired in May 2026) |
-| `XCODE_SCHEME` | *(auto)* | Optional default scheme override for `xcodebuild test` |
+| `XCODE_SCHEME` | *(auto)* | Optional default scheme override for `xcodebuild test`. When set, an Xcode workspace or project is built even if the repo also has a root `Package.swift` |
 | `SIMULATOR_NAME` | *(auto)* | Optional iOS Simulator name override (otherwise picks an iPad simulator for iPad-only `TARGETED_DEVICE_FAMILY = 2` schemes, and iPhone otherwise) |
 | `TRUSTED_AUTHORS` | `""` | Optional comma-separated GitHub handles allowed to run builds/tests on cross-repository PRs (same-repository PRs are trusted by default) |
 | `REVIEW_TIMEOUT_MINUTES` | `45` | Timeout passed to `agy -p --print-timeout` in headless mode (with a 2-minute subprocess grace buffer); lock/pending TTLs scale above this automatically |
@@ -227,7 +227,7 @@ Sidecar `agent_permissions` apply only to conversations launched by `agentapi` i
 4. **Encoded PR metadata & clean command arguments**
    Watcher prompts encode PR metadata as ASCII JSON inside `<pr_metadata>` with `<`, `>`, and `&` escaped and control characters stripped. The agent fetches diffs directly via `gh pr diff`, and helper scripts receive only validated host, repo, PR number, and commit SHA values (`pr-worktree.sh` and `notify.py` look up branch names, titles, and URLs themselves).
 5. **Zero branch disruption & per-PR DerivedData**
-   `scripts/pr-worktree.sh` keeps bare mirrors under `STATE_DIR/bare` (outside agent file grants) and checks out PRs with `git worktree add --detach` inside `~/Library/Caches/agy-pr-reviewer/worktrees/`. Per-PR `DerivedData` and worktrees are removed during cleanup.
+   `scripts/pr-worktree.sh` keeps bare mirrors under `STATE_DIR/bare` (outside agent file grants) and checks out PRs with `git worktree add --detach` inside `~/Library/Caches/agy-pr-reviewer/worktrees/`. A per-repo lock keeps parallel reviews of the same repo from colliding on the mirror. Per-PR `DerivedData`, worktrees, and `.xcresult` bundles are removed during cleanup.
 6. **Stale-safe multi-PR locking & HEAD SHA deduplication**
    `state.json` stores `{ "owner/repo#42": { "head_sha": "...", "status": "...", "attempts": 1 } }` so each commit is tracked cleanly, while `review.lock` tracks `owner` and `active_prs` so concurrent App reviews do not unlock each other early (default 120-minute TTL, scaling above `REVIEW_TIMEOUT_MINUTES`).
 

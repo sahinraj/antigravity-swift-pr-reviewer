@@ -281,6 +281,81 @@ class PrBuildTests(unittest.TestCase):
         dd_idx = test_cmd.index("-derivedDataPath") + 1
         self.assertEqual(Path(test_cmd[dd_idx]), self.cache_root / "DerivedData" / "acme__app-pr-42")
 
+    def test_scheme_prefers_xcode_project_over_root_package(self) -> None:
+        # SwiftPM's own workspace is not an app workspace.
+        (self.worktree / ".swiftpm" / "xcode" / "package.xcworkspace").mkdir(parents=True)
+        package = (self.worktree / "Package.swift").resolve()
+        kind, target = pr_build._detect_project(self.worktree, prefer_xcode=True)
+        self.assertEqual((kind, target), ("spm", package))
+
+        app = self.worktree / "App.xcodeproj"
+        app.mkdir()
+        self.assertEqual(pr_build._detect_project(self.worktree)[0], "spm")
+        self.assertEqual(pr_build._detect_project(self.worktree, prefer_xcode=True), ("project", app.resolve()))
+        self.assertEqual(pr_build._detect_project(self.worktree, "Package.swift", prefer_xcode=True)[0], "spm")
+
+        for argv_scheme, setting, expected in (("App", "", "project"), ("", "App", "project"), ("", "", "spm")):
+            with self.subTest(argv_scheme=argv_scheme, setting=setting), mock.patch.object(
+                pr_build, "verify_build_allowed", return_value=(True, "ok", self.worktree, {})
+            ), mock.patch.object(pr_build.notify, "load_setting", return_value=setting), mock.patch.object(
+                pr_build.notify, "resolve_cache_root", return_value=self.cache_root
+            ), mock.patch.object(pr_build, "_run_test", return_value=0) as mocked_test:
+                pr_build.main(["test", "github.com", "acme/app", "42", "--sha", HEAD_SHA, "--scheme", argv_scheme])
+                self.assertEqual(mocked_test.call_args.args[0], expected)
+
+    def test_picks_newest_simulator_by_udid(self) -> None:
+        prefix = "com.apple.CoreSimulator.SimRuntime."
+        devices = {
+            f"{prefix}iOS-9-3": [{"name": "iPhone 6", "udid": "OLD", "isAvailable": True}],
+            f"{prefix}iOS-18-2": [{"name": "iPhone 16", "udid": "MID", "isAvailable": True}],
+            f"{prefix}iOS-18-10": [
+                {"name": "iPad Pro", "udid": "PAD", "isAvailable": True},
+                {"name": "iPhone 16", "udid": "NEW", "isAvailable": True},
+            ],
+            f"{prefix}watchOS-26-0": [{"name": "Watch", "udid": "W", "isAvailable": True}],
+        }
+        listing = mock.Mock(returncode=0, stdout=json.dumps({"devices": devices}), stderr="")
+        with mock.patch.object(pr_build.subprocess, "run", return_value=listing):
+            self.assertEqual(pr_build._pick_ios_simulator("/usr/bin/xcrun"), ("iPhone 16", "id=NEW"))
+            self.assertEqual(
+                pr_build._pick_ios_simulator("/usr/bin/xcrun", preferred_family="ipad"), ("iPad Pro", "id=PAD")
+            )
+            # A name override also resolves to one exact device on the newest runtime that has it.
+            for name, expected in (("iPhone 16", "id=NEW"), ("iPhone 6", "id=OLD")):
+                self.assertEqual(
+                    pr_build._pick_ios_simulator("/usr/bin/xcrun", simulator_override=name), (name, expected)
+                )
+
+    def test_result_bundles_are_unique_within_one_second(self) -> None:
+        bundles: list[str] = []
+
+        def fake_run(cmd: list[str], **kwargs: object) -> int:
+            bundles.append(cmd[cmd.index("-resultBundlePath") + 1])
+            self.assertIn("platform=iOS Simulator,id=NEW", cmd)
+            return 0
+
+        with mock.patch.object(pr_build.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"), mock.patch.object(
+            pr_build, "_pick_ios_simulator", return_value=("iPhone 16", "id=NEW")
+        ), mock.patch.object(
+            pr_build, "_detect_device_family", return_value="iphone"
+        ), mock.patch.object(pr_build, "_run_with_heartbeat", side_effect=fake_run), mock.patch.object(
+            pr_build.time, "strftime", return_value="20261228000000"
+        ):
+            for _ in range(2):
+                pr_build._run_test(
+                    "project",
+                    self.worktree / "App.xcodeproj",
+                    worktree_dir=self.worktree,
+                    cache_root=self.cache_root,
+                    repo="acme/app",
+                    pr_number="42",
+                    head_sha=HEAD_SHA,
+                    scheme_override="App",
+                )
+        self.assertEqual(len(set(bundles)), 2)
+        for bundle in bundles:
+            self.assertTrue(Path(bundle).name.startswith("acme__app-pr-42-"))
+
     def test_detects_nested_xcode_project_and_validates_project_path(self) -> None:
         (self.worktree / "Package.swift").unlink()
         nested = self.worktree / "ios" / "App.xcodeproj"
@@ -474,12 +549,18 @@ wait
             os.kill(child_pid, 9)
         self.assertFalse(alive, f"Hanging build child {child_pid} survived timeout!")
 
-    def test_headless_sigterm_stops_build_process_group_and_heartbeats(self) -> None:
+    def test_headless_signals_stop_build_process_group_and_heartbeats(self) -> None:
         import signal
+
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(signum=signum):
+                self._check_signal_stops_build(signum)
+
+    def _check_signal_stops_build(self, signum: int) -> None:
         import time
 
-        child_pid_file = Path(self.tmp.name) / "sigterm_child.pid"
-        beats_file = Path(self.tmp.name) / "sigterm_beats.log"
+        child_pid_file = Path(self.tmp.name) / f"signal_{signum}_child.pid"
+        beats_file = Path(self.tmp.name) / f"signal_{signum}_beats.log"
         driver = Path(self.tmp.name) / "driver.py"
         fake_swift = Path(self.tmp.name) / "hang_sigterm.sh"
         fake_swift.write_text(
@@ -520,9 +601,9 @@ raise SystemExit(rc)
                 break
             time.sleep(0.05)
         self.assertTrue(child_pid_file.is_file(), "Child PID file was not created")
-        os.killpg(proc.pid, signal.SIGTERM)
+        os.killpg(proc.pid, signum)
         rc = proc.wait(timeout=10)
-        self.assertEqual(rc, 143)
+        self.assertEqual(rc, 128 + signum)
 
         child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
         alive = True
@@ -535,7 +616,7 @@ raise SystemExit(rc)
             time.sleep(0.05)
         if alive:
             os.kill(child_pid, 9)
-        self.assertFalse(alive, f"Build child {child_pid} survived SIGTERM forwarding!")
+        self.assertFalse(alive, f"Build child {child_pid} survived signal {signum}!")
 
         count_at_exit = len(beats_file.read_text(encoding="utf-8").splitlines()) if beats_file.is_file() else 0
         time.sleep(0.15)
@@ -621,11 +702,11 @@ raise SystemExit(rc)
         with mock.patch.object(
             pr_build.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=sim_json, stderr="")
         ):
-            self.assertEqual(pr_build._pick_ios_simulator("xcrun", preferred_family="ipad"), "iPad Pro 13-inch (M5)")
-            self.assertEqual(pr_build._pick_ios_simulator("xcrun", preferred_family="iphone"), "iPhone Duo")
+            self.assertEqual(pr_build._pick_ios_simulator("xcrun", preferred_family="ipad")[0], "iPad Pro 13-inch (M5)")
+            self.assertEqual(pr_build._pick_ios_simulator("xcrun", preferred_family="iphone")[0], "iPhone Duo")
             self.assertEqual(
                 pr_build._pick_ios_simulator("xcrun", preferred_family="ipad", simulator_override="iPad Air 11-inch"),
-                "iPad Air 11-inch",
+                ("iPad Air 11-inch", "name=iPad Air 11-inch"),
             )
 
 

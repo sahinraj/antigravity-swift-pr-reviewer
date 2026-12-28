@@ -554,6 +554,113 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse(derived_data.exists())
         self.assertFalse(marker_file.exists(), "Shadow json.py must not be imported during cleanup")
 
+    def _worktree_fixture(self, clone_body: str) -> tuple[dict[str, str], Path, Path]:
+        """Create an upstream with PRs 1 and 2 and a fake gh whose `repo clone` runs `clone_body`."""
+        upstream = Path(self.tmp.name) / "upstream"
+        env = {
+            **self._env(),
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+            "GITHUB_HOST": "github.com",
+            "WATCHED_REPOS": "acme/app",
+            "CACHE_ROOT": str(Path(self.tmp.name) / "cache" / "agy-pr-reviewer"),
+            "STATE_DIR": str(Path(self.tmp.name) / "state"),
+            "UPSTREAM": str(upstream),
+        }
+        subprocess.run(["git", "init", "-b", "main", str(upstream)], env=env, check=True, capture_output=True)
+        for args in (
+            ["commit", "--allow-empty", "-m", "init"],
+            ["update-ref", "refs/pull/1/head", "HEAD"],
+            ["update-ref", "refs/pull/2/head", "HEAD"],
+        ):
+            subprocess.run(["git", "-C", str(upstream), *args], env=env, check=True, capture_output=True)
+        _make_fake_bin(
+            self.bin_dir,
+            "gh",
+            f"""if [ "$1 $2" = "repo clone" ]; then
+  echo clone >> "$FAKE_LOG"
+  {clone_body}
+else
+  echo '{{"baseRefName":"main","headRefOid":"0123456789abcdef0123456789abcdef01234567"}}'
+fi""",
+        )
+        return env, Path(env["STATE_DIR"]) / "bare", Path(env["CACHE_ROOT"])
+
+    def _start_prepare(self, env: dict[str, str], pr_number: int) -> "subprocess.Popen[str]":
+        return subprocess.Popen(
+            ["bash", str(REPO_ROOT / "scripts" / "pr-worktree.sh"), "prepare", "github.com", "acme/app", str(pr_number)],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+    def test_pr_worktree_recovers_from_failed_clone(self) -> None:
+        env, bare_root, _ = self._worktree_fixture(
+            'if [ -n "${FAIL_CLONE:-}" ]; then mkdir -p "$4/objects"; exit 1; fi; git clone --bare "$UPSTREAM" "$4"'
+        )
+        failed = self._start_prepare({**env, "FAIL_CLONE": "1"}, 1)
+        failed.communicate(timeout=30)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertEqual([p.name for p in bare_root.iterdir()], [".acme__app.lock"])
+
+        # A partial mirror left by an older version is replaced too.
+        (bare_root / "acme__app.git" / "objects").mkdir(parents=True)
+        proc = self._start_prepare(env, 1)
+        out, err = proc.communicate(timeout=30)
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertTrue((Path(out.strip()) / ".git").is_file())
+
+    def test_pr_worktree_concurrent_prepares_share_one_clone(self) -> None:
+        env, _, _ = self._worktree_fixture('sleep 0.5; git clone --bare "$UPSTREAM" "$4"')
+        procs = [self._start_prepare(env, n) for n in (1, 2)]
+        paths = []
+        for proc in procs:
+            out, err = proc.communicate(timeout=60)
+            self.assertEqual(proc.returncode, 0, err)
+            paths.append(out.strip())
+        self.assertEqual(len(set(paths)), 2)
+        for path in paths:
+            subprocess.run(["git", "-C", path, "status"], check=True, capture_output=True)
+        self.assertEqual(self.fake_log.read_text(encoding="utf-8").count("clone"), 1)
+
+    def test_pr_worktree_cleanup_prunes_only_matching_result_bundles(self) -> None:
+        env, _, cache_root = self._worktree_fixture("exit 1")
+        logs = cache_root / "logs"
+        for name in ("acme__app-pr-1-abc-1.xcresult", "acme__app-pr-12-abc-1.xcresult", "other__app-pr-1-abc-1.xcresult"):
+            (logs / name).mkdir(parents=True)
+        subprocess.run(
+            ["bash", str(REPO_ROOT / "scripts" / "pr-worktree.sh"), "cleanup", "acme/app", "1"],
+            env=env,
+            check=True,
+            capture_output=True,
+        )
+        self.assertEqual(
+            sorted(p.name for p in logs.iterdir()),
+            ["acme__app-pr-12-abc-1.xcresult", "other__app-pr-1-abc-1.xcresult"],
+        )
+
+    def test_installer_and_uninstaller_ignore_shadowing_modules(self) -> None:
+        _make_fake_bin(self.bin_dir, "agy", "exit 0")
+        shadow_dir = Path(self.tmp.name) / "shadow"
+        shadow_dir.mkdir()
+        marker = shadow_dir / "imported.marker"
+        for name in ("json.py", "notify.py"):
+            (shadow_dir / name).write_text(f"open({str(marker)!r}, 'w').close()\n", encoding="utf-8")
+        env = {**self._env(), "PYTHONPATH": str(shadow_dir)}
+        for cmd in (["install.sh", "--headless"], ["scripts/uninstall.sh", "--purge-cache"]):
+            with self.subTest(cmd=cmd):
+                subprocess.run(
+                    ["bash", str(REPO_ROOT / cmd[0]), cmd[1]],
+                    env=env,
+                    cwd=str(shadow_dir),
+                    check=True,
+                    capture_output=True,
+                )
+                self.assertFalse(marker.exists(), f"{cmd[0]} imported a shadowing module")
+
     def test_pr_worktree_prepare_removes_stale_unregistered_directory(self) -> None:
         upstream = Path(self.tmp.name) / "upstream_stale"
         upstream.mkdir()

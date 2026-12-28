@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest import mock
 
@@ -225,6 +227,58 @@ class PrGithubTests(unittest.TestCase):
             backup = self.state_dir / "drafts" / "acme__app-pr-12.replaced-draft-backup.json"
             self.assertTrue(backup.is_file())
 
+    def test_restore_uses_one_anchor_and_reports_dropped_comments(self) -> None:
+        old_comments = [
+            {"path": "A.swift", "line": 10, "side": "RIGHT", "position": 3, "body": "Fix me"},
+            {"path": "B.swift", "position": 7, "body": "And me"},
+        ]
+        baseline = self.state_dir / "drafts" / "acme__app-pr-12.last-draft.json"
+        backup = self.state_dir / "drafts" / "acme__app-pr-12.replaced-draft-backup.json"
+        replacement = self._write_payload("next.json", {"body": "Next body", "comments": []})
+
+        for reject_inline in (False, True):
+            with self.subTest(reject_inline=reject_inline):
+                pr_github._save_snapshot(baseline, "Old body", old_comments, commit_id=VALID_SHA)
+                posts: list[dict[str, object]] = []
+
+                def fake_api(host: str, method: str, endpoint: str, **kwargs: object) -> object:
+                    if endpoint == "user":
+                        return {"login": "alice"}
+                    if endpoint.endswith("/reviews/101"):
+                        return {"state": "PENDING", "user": {"login": "alice"}, "body": "Old body", "commit_id": VALID_SHA}
+                    if endpoint.endswith("/reviews/101/comments"):
+                        return old_comments
+                    if endpoint.endswith("/reviews/102/comments"):
+                        raise RuntimeError("HTTP 502")
+                    payload = kwargs["input_json"]
+                    assert isinstance(payload, dict)
+                    posts.append(payload)
+                    if payload["body"] == "Next body" or (reject_inline and "comments" in payload):
+                        raise RuntimeError("HTTP 422")
+                    return {"id": 102}
+
+                err = io.StringIO()
+                with mock.patch.object(
+                    pr_github.notify, "resolve_cache_root", return_value=self.cache_root
+                ), mock.patch.object(pr_github.notify, "load_setting", return_value="draft"), mock.patch.object(
+                    pr_github, "_run_gh_api", side_effect=fake_api
+                ), redirect_stderr(err):
+                    rc = pr_github.main(
+                        ["draft-replace", "github.com", "acme/app", "12", "101", "--payload-file", str(replacement)]
+                    )
+                self.assertEqual(rc, 1)
+                self.assertEqual(
+                    posts[1]["comments"],
+                    [
+                        {"path": "A.swift", "line": 10, "side": "RIGHT", "body": "Fix me"},
+                        {"path": "B.swift", "position": 7, "body": "And me"},
+                    ],
+                )
+                self.assertEqual(len(json.loads(backup.read_text(encoding="utf-8"))["comments"]), 2)
+                saved = json.loads(baseline.read_text(encoding="utf-8"))["comments"]
+                self.assertEqual(saved, [] if reject_inline else old_comments)
+                self.assertEqual("2 inline comment(s) could not be restored" in err.getvalue(), reject_inline)
+
     def test_read_reviews_paginates_and_invalid_review_mode_is_consistent(self) -> None:
         slurped = json.dumps([[{"id": 1}], [{"id": 2}]])
         fake_proc = mock.Mock(returncode=0, stdout=slurped, stderr="")
@@ -250,9 +304,7 @@ class PrGithubTests(unittest.TestCase):
                 mocked_api.assert_not_called()
 
     def test_main_handles_runtime_json_and_timeout_errors_without_traceback(self) -> None:
-        import io
         import subprocess
-        from contextlib import redirect_stderr
 
         for exc in (
             RuntimeError("api down"),

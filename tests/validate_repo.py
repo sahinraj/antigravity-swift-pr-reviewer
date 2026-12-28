@@ -243,6 +243,9 @@ def main() -> int:
     assert_true("social-preview.png" in docs_html, "docs/index.html must reference social-preview.png")
 
     install_sh = (ROOT / "install.sh").read_text(encoding="utf-8")
+    uninstall_sh = (ROOT / "scripts" / "uninstall.sh").read_text(encoding="utf-8")
+    for name, text in (("install.sh", install_sh), ("uninstall.sh", uninstall_sh)):
+        assert_true("python3 - " not in text, f"{name} must use python3 -I - for inline Python")
     assert_true("agy plugin validate --strict" in install_sh, "install.sh must run strict validation")
     assert_true(
         'agy plugin validate --strict "$PLUGIN_DEST" || true' not in install_sh
