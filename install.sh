@@ -351,8 +351,10 @@ Next steps:
   1. Desktop Antigravity App (recommended):
      - Open Antigravity -> Plugins -> Installed -> Swift PR Auto-Reviewer -> Enable
      - Fill in WATCHED_REPOS (e.g., org/ios-app,org/core-kit) and REVIEW_MODE (start with "draft")
+     - Optional fields are pre-filled with (none) or auto so Antigravity lets you continue
      - Review & approve the scoped permissions dialog
-     - Open Automations -> Swift PR Auto-Reviewer -> click "Run Now" once to verify
+     - Check Automations -> Swift PR Auto-Reviewer (bundled sidecar scripts do not show a Run Now button;
+       test immediately with steps 2-3 below or run "/swift-pr-review" in a New Conversation)
      - Turn on Settings -> General -> Application -> "Prevent sleep" and "Keep in menu bar"
 
   2. Quick dry-run test from Terminal:

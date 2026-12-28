@@ -29,10 +29,10 @@
     },
     {
       "key": "GITHUB_USERNAME",
-      "description": "Optional GitHub handle used to skip your own PRs and add cc attribution.",
+      "description": "Optional GitHub handle to skip your own PRs and add cc attribution (leave as (none) if unused).",
       "string_arg": {
-        "default_value": "",
-        "placeholder": "your-handle"
+        "default_value": "(none)",
+        "placeholder": "(none)"
       }
     },
     {
@@ -53,18 +53,18 @@
     },
     {
       "key": "WEBHOOK_URL",
-      "description": "Optional Slack or Microsoft Teams incoming webhook URL.",
+      "description": "Optional Slack or Microsoft Teams Workflows webhook URL (leave as (none) if using macos only).",
       "string_arg": {
-        "default_value": "",
-        "placeholder": "https://..."
+        "default_value": "(none)",
+        "placeholder": "(none)"
       }
     },
     {
       "key": "XCODE_SCHEME",
-      "description": "Optional default Xcode scheme override when a workspace has multiple schemes.",
+      "description": "Optional default Xcode scheme override when a workspace has multiple schemes (leave as auto to auto-detect).",
       "string_arg": {
-        "default_value": "",
-        "placeholder": "MyApp"
+        "default_value": "auto",
+        "placeholder": "auto"
       }
     },
     {
@@ -93,7 +93,7 @@
     },
     {
       "key": "CACHE_ROOT",
-      "description": "Folder for bare mirrors, worktrees, per-PR DerivedData, logs, and reviews. A custom location gets its own agy-pr-reviewer subfolder. Run install.sh again after changing this so the agent is allowed to use it.",
+      "description": "Folder for temporary worktrees, per-PR DerivedData, logs, and reviews. A custom location gets its own agy-pr-reviewer subfolder. Run install.sh again after changing this so the agent is allowed to use it.",
       "string_arg": {
         "default_value": "~/Library/Caches/agy-pr-reviewer",
         "placeholder": "~/Library/Caches/agy-pr-reviewer"
@@ -101,10 +101,10 @@
     },
     {
       "key": "TRUSTED_AUTHORS",
-      "description": "Optional comma-separated GitHub handles allowed to run builds/tests on cross-repository PRs (same-repository PRs are trusted by default).",
+      "description": "Optional comma-separated GitHub handles allowed to run builds/tests on cross-repository PRs (same-repository PRs are trusted by default; leave as (none) if unused).",
       "string_arg": {
-        "default_value": "",
-        "placeholder": "alice,bob"
+        "default_value": "(none)",
+        "placeholder": "(none)"
       }
     },
     {

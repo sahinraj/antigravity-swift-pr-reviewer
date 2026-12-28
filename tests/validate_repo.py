@@ -45,6 +45,16 @@ def main() -> int:
         string_arg = entry.get("string_arg")
         assert_true(isinstance(string_arg, dict), f"argument {key} missing string_arg object")
         assert_true("default_value" in string_arg, f"argument {key} string_arg missing default_value")
+        if key != "WATCHED_REPOS":
+            assert_true(
+                bool(str(string_arg.get("default_value", "")).strip()),
+                f"optional argument {key} must have a non-empty default_value so Antigravity setup can proceed",
+            )
+        if key == "CACHE_ROOT":
+            assert_true(
+                "bare mirrors" not in entry.get("description", "").lower(),
+                "CACHE_ROOT description must not mention bare mirrors (stored under STATE_DIR)",
+            )
 
     perms = sidecar.get("agent_permissions", {})
     assert_true(perms.get("workspace_uris") == [], "sidecar workspace_uris must stay empty")

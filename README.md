@@ -20,7 +20,7 @@ An open-source, all-in-one **Google Antigravity plugin + scheduled sidecar** for
 
 | Approach | Verdict | Why |
 | :--- | :--- | :--- |
-| **Global Plugin + Scheduled Sidecar** *(Default)* | **Best** | One-command install, built-in UI setup dialog (`arguments`), scoped permission review (`agent_permissions`), Automations dashboard (`Run Now` / `Pause`), zero-token polling, and logs. |
+| **Global Plugin + Scheduled Sidecar** *(Default)* | **Best** | One-command install, built-in UI setup dialog (`arguments`), scoped permission review (`agent_permissions`), Automations status & logs, zero-token polling. |
 | **Headless `launchd` + `agy -p`** *(Included fallback)* | **Best for build Macs** | Reuses the exact same plugin with no desktop GUI required — ideal for an always-on office Mac Mini. |
 | **Plain `/automation` prompt** | Good for solo | Fast for one personal reminder, harder to share, version, or bundle with Swift review skills and pre-filter scripts. |
 | **GitHub Actions runner** | Poor fit here | Loses your local Antigravity session, Xcode Simulator cache, and macOS enterprise tooling. |
@@ -120,13 +120,14 @@ cd antigravity-swift-pr-reviewer
 3. Fill in the **Set up** dialog:
    - `WATCHED_REPOS`: comma-separated `owner/repo` list (e.g., `acme/ios-app,acme/design-system`)
    - `GITHUB_HOST`: `github.com` or your GitHub Enterprise Server host
-   - `GITHUB_USERNAME`: your GitHub handle (optional, for `cc @handle` attribution)
+   - `GITHUB_USERNAME`: your GitHub handle (leave as `(none)` if unused)
    - `REVIEW_MODE`: start with **`draft`** (or `dry-run`) for your first week, then switch to **`comment`**
    - `NOTIFY_CHANNEL`: `macos`, `slack`, `teams`, or `macos,slack`
-   - `WEBHOOK_URL`: optional Slack or Microsoft Teams incoming webhook URL
-   - `TRUSTED_AUTHORS`: optional comma-separated GitHub handles allowed to run builds/tests on cross-repository PRs
+   - `WEBHOOK_URL`: optional Slack or Microsoft Teams incoming webhook URL (leave as `(none)` if using `macos` only)
+   - `XCODE_SCHEME`: optional default Xcode scheme (leave as `auto` to auto-detect)
+   - `TRUSTED_AUTHORS`: optional comma-separated GitHub handles allowed to run builds/tests on cross-repository PRs (leave as `(none)` if unused)
 4. Review and approve the **scoped permissions** dialog (read PRs plus bundled helper subcommands only — no raw `gh api`, `python3`, `xcodebuild`, `swift test`, push, merge, or approve grants).
-5. Open **Automations → Swift PR Auto-Reviewer → Run Now** once to confirm everything runs cleanly.
+5. Check **Automations → Swift PR Auto-Reviewer** to confirm the hourly sidecar is active (plugin-bundled sidecar scripts don't show a **Run Now** button; test immediately with `watch_prs.py --mode sidecar --dry-run` or by running `/swift-pr-review review ORG/REPO#PR in dry-run mode` in a New Conversation). Sidecar logs are stored under `~/.gemini/antigravity/sidecar_data/swift-pr-reviewer/pr-watcher/logs/`.
 6. In **Settings → General → Application**, enable **Prevent sleep** and **Keep in menu bar** so hourly checks fire even when app windows are closed.
 
 ---
