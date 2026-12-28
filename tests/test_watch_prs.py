@@ -1363,6 +1363,21 @@ wait
                 self.assertNotIn("acme/ios-app#2", self._state())
                 self.assertEqual((Path(self.tmp.name) / "agy.log").read_text(encoding="utf-8"), "run\n")
 
+    def test_agy_exiting_with_signal_codes_alerts_and_continues(self) -> None:
+        cfg = dataclasses.replace(self.cfg, max_prs_per_run=2)
+        for code in (130, 143):
+            with self.subTest(code=code):
+                (self.data_dir / "state.json").unlink(missing_ok=True)
+                with mock.patch.object(
+                    watch_prs, "fetch_review_requests", return_value=[self._pr(1), self._pr(2)]
+                ), mock.patch.object(
+                    watch_prs, "invoke_headless_agent", return_value=code
+                ) as mocked_agent, mock.patch.object(watch_prs, "_notify_failure") as mocked_notify:
+                    self.assertEqual(watch_prs.poll_once(cfg, mode="headless", dry_run=False), 0)
+                self.assertEqual(mocked_agent.call_count, 2)
+                self.assertEqual(mocked_notify.call_count, 2)
+                self.assertIn(f"exited {code}", str(self._state()["acme/ios-app#1"]["error"]))
+
     def test_trap_termination_signals_restores_previous_handlers(self) -> None:
         before = [signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)]
         with watch_prs.trap_termination_signals() as received:

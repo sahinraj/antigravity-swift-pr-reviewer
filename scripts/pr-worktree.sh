@@ -146,8 +146,9 @@ case "$ACTION" in
 
     export GH_HOST="$ARG_HOST"
     lock_repo
-    # A folder without HEAD is left over from an interrupted clone, not a usable mirror.
-    if [ ! -f "$BARE_DIR/HEAD" ]; then
+    # Rebuild the mirror if it is missing, not a git repo, or has no origin to fetch from.
+    # clone_mirror only replaces the old folder after the new clone succeeds.
+    if ! "${GIT_SAFE[@]}" --git-dir="$BARE_DIR" remote get-url origin >/dev/null 2>&1 9>&-; then
       clone_mirror
     fi
 

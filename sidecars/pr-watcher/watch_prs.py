@@ -54,7 +54,6 @@ DEFAULT_POLL_ERROR_COOLDOWN_SECONDS = 6 * 3600
 CLOSED_RECHECK_WINDOW_SECONDS = 7 * 86400
 REVIEW_REQUEST_LIMIT = 100  # gh defaults to 30
 SIGNAL_POLL_SECONDS = 0.2
-SHUTDOWN_EXIT_CODES = (128 + signal.SIGINT, 128 + signal.SIGTERM)
 
 
 @dataclass(frozen=True)
@@ -809,6 +808,14 @@ def trap_termination_signals() -> Iterator[list[int]]:
             signal.signal(signum, handler if handler is not None else signal.SIG_DFL)
 
 
+class WatcherStopped(Exception):
+    """The watcher itself was told to stop. Kept apart from agy's exit code, which can also be 130 or 143."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(f"stopped by signal {signum}")
+        self.exit_code = 128 + signum
+
+
 def _exit_on_signal(signum: int, _frame: Any) -> None:
     raise SystemExit(128 + signum)
 
@@ -851,7 +858,7 @@ def invoke_headless_agent(
                     file=sys.stderr,
                 )
                 _terminate_process_group(proc)
-                return 128 + received[0]
+                raise WatcherStopped(received[0])
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 print(
@@ -1253,12 +1260,17 @@ def poll_once(cfg: Config, *, mode: str, dry_run: bool) -> int:
                 else:
                     if lock_owner:
                         refresh_lock(lock_path, lock_owner, ttl_seconds)
-                    rc = invoke_headless_agent(
-                        prompt,
-                        github_host=cfg.github_host,
-                        cache_root=cfg.cache_root,
-                        timeout_minutes=cfg.review_timeout_minutes,
-                    )
+                    stopped: WatcherStopped | None = None
+                    rc = 0
+                    try:
+                        rc = invoke_headless_agent(
+                            prompt,
+                            github_host=cfg.github_host,
+                            cache_root=cfg.cache_root,
+                            timeout_minutes=cfg.review_timeout_minutes,
+                        )
+                    except WatcherStopped as exc:
+                        stopped = exc
                     # Reload state to preserve whatever status (clean/issues/blocked) the agent wrote.
                     latest_state = load_state(state_path)
                     latest_entry = latest_state.get(pr_key)
@@ -1272,8 +1284,8 @@ def poll_once(cfg: Config, *, mode: str, dry_run: bool) -> int:
                             f"[watch_prs] Completed headless review for {pr_key} @ {head_sha[:7]} "
                             f"(status: {latest_entry.get('status')})"
                         )
-                    elif rc in SHUTDOWN_EXIT_CODES:
-                        reason = f"Headless review stopped by signal {rc - 128}."
+                    elif stopped:
+                        reason = f"Headless review {stopped}."
                         print(f"[watch_prs] {reason} ({pr_key})", file=sys.stderr)
                         # Skip notifications: launchd sends SIGKILL soon after SIGTERM, and the lock
                         # must be released first. The next poll reports a PR that is out of retries.
@@ -1294,8 +1306,8 @@ def poll_once(cfg: Config, *, mode: str, dry_run: bool) -> int:
                         print(f"[watch_prs] {reason} ({pr_key})", file=sys.stderr)
                         _record_failure(state_path, pr_key, head_sha, attempts, reason, gave_up=gave_up)
                         _notify_failure(cfg, repo, pr, reason)
-                    if rc in SHUTDOWN_EXIT_CODES:
-                        return rc
+                    if stopped:
+                        return stopped.exit_code
         finally:
             if holding_dispatch and lock_owner:
                 release_lock(lock_path, owner=lock_owner, pr_key=dispatch_sentinel)
