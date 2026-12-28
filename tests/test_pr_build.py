@@ -205,10 +205,15 @@ class PrBuildTests(unittest.TestCase):
     def test_xcodebuild_uses_per_pr_derived_data_and_spm_uses_scratch_path(self) -> None:
         # Check SwiftPM uses --scratch-path under per-PR DerivedData.
         spm_cmds: list[list[str]] = []
+
+        def fake_spm_popen(cmd: list[str], **kw: object) -> mock.Mock:
+            spm_cmds.append(cmd)
+            proc = mock.Mock(returncode=0)
+            proc.wait.return_value = 0
+            return proc
+
         with mock.patch.object(pr_build.shutil, "which", return_value="/usr/bin/swift"), mock.patch.object(
-            pr_build.subprocess,
-            "run",
-            side_effect=lambda cmd, **kw: spm_cmds.append(cmd) or mock.Mock(returncode=0),
+            pr_build.subprocess, "Popen", side_effect=fake_spm_popen
         ):
             rc_spm = pr_build._run_test(
                 "spm",
@@ -250,8 +255,16 @@ class PrBuildTests(unittest.TestCase):
                 )
             return mock.Mock(returncode=0, stdout="", stderr="")
 
+        def fake_popen(cmd: list[str], **kwargs: object) -> mock.Mock:
+            captured_cmds.append(cmd)
+            proc = mock.Mock(returncode=0)
+            proc.wait.return_value = 0
+            return proc
+
         with mock.patch.object(pr_build.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"), mock.patch.object(
             pr_build.subprocess, "run", side_effect=fake_run
+        ), mock.patch.object(
+            pr_build.subprocess, "Popen", side_effect=fake_popen
         ), mock.patch.object(pr_build.notify, "load_setting", return_value=""):
             rc = pr_build._run_test(
                 "project",
@@ -299,6 +312,278 @@ class PrBuildTests(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertNotIn("Traceback", err.getvalue())
             self.assertIn("[pr-build] Error:", err.getvalue())
+
+    def test_list_then_test_and_repeat_test_reset_leftover_files(self) -> None:
+        pr_data = {
+            "number": 42,
+            "headRefOid": self.actual_head,
+            "isCrossRepository": False,
+            "author": {"login": "teammate"},
+            "state": "OPEN",
+        }
+        calls: list[str] = []
+
+        def fake_list(kind: str, target: Path | None) -> int:
+            calls.append("list")
+            (self.worktree / "Package.resolved").write_text("{}\n", encoding="utf-8")
+            return 0
+
+        def fake_test(kind: str, target: Path | None, **kwargs: object) -> int:
+            calls.append("test")
+            (self.worktree / "Package.resolved").write_text('{"run": 2}\n', encoding="utf-8")
+            (self.worktree / "temp.log").write_text("leftover\n", encoding="utf-8")
+            return 0
+
+        with mock.patch.object(pr_build.notify, "resolve_cache_root", return_value=self.cache_root), mock.patch.object(
+            pr_build.notify, "validate_configured_target", return_value=("github.com", "acme/app")
+        ), mock.patch.object(pr_build.notify, "load_trusted_authors", return_value=set()), mock.patch.object(
+            pr_build.validators, "fetch_pr_metadata", return_value=pr_data
+        ), mock.patch.object(pr_build, "_run_list", side_effect=fake_list), mock.patch.object(
+            pr_build, "_run_test", side_effect=fake_test
+        ):
+            self.assertEqual(pr_build.main(["list", "github.com", "acme/app", "42", "--sha", self.actual_head]), 0)
+            self.assertTrue((self.worktree / "Package.resolved").exists())
+            self.assertEqual(pr_build.main(["test", "github.com", "acme/app", "42", "--sha", self.actual_head]), 0)
+            self.assertTrue((self.worktree / "temp.log").exists())
+            self.assertEqual(pr_build.main(["test", "github.com", "acme/app", "42", "--sha", self.actual_head]), 0)
+
+        self.assertEqual(calls, ["list", "test", "test"])
+
+    def test_run_test_sends_periodic_heartbeats_while_running(self) -> None:
+        data_dir = Path(self.tmp.name) / "state"
+        data_dir.mkdir()
+        old_ts = 1700000000
+        pr_build.watch_prs.save_state(
+            data_dir / "state.json",
+            {
+                "acme/app#42": {
+                    "head_sha": self.actual_head,
+                    "status": "pending",
+                    "attempts": 1,
+                    "pr_state": "OPEN",
+                    "updated_at": old_ts,
+                }
+            },
+        )
+        pr_build.watch_prs._write_lock_info(
+            data_dir / "review.lock",
+            {"owner": "owner-1", "pid": 1, "acquired_at": old_ts, "ttl": 7200, "active_prs": ["acme/app#42"]},
+        )
+
+        fake_swift = Path(self.tmp.name) / "fake_swift.sh"
+        fake_swift.write_text("#!/usr/bin/env bash\nsleep 0.25\nexit 0\n", encoding="utf-8")
+        fake_swift.chmod(0o755)
+
+        beats = 0
+        orig_heartbeat = pr_build.watch_prs.heartbeat
+
+        def counting_heartbeat(*args: object, **kwargs: object) -> bool:
+            nonlocal beats
+            beats += 1
+            return orig_heartbeat(*args, **kwargs)  # type: ignore[arg-type]
+
+        with mock.patch.object(pr_build.shutil, "which", return_value=str(fake_swift)), mock.patch.object(
+            pr_build.watch_prs, "heartbeat", side_effect=counting_heartbeat
+        ):
+            rc = pr_build._run_test(
+                "spm",
+                self.worktree / "Package.swift",
+                worktree_dir=self.worktree,
+                cache_root=self.cache_root,
+                repo="acme/app",
+                pr_number="42",
+                head_sha=self.actual_head,
+                scheme_override="",
+                data_dir=data_dir,
+                lock_owner="owner-1",
+                heartbeat_interval_seconds=0.05,
+            )
+        self.assertEqual(rc, 0)
+        self.assertGreaterEqual(beats, 2, f"Expected multiple heartbeats during build, got {beats}")
+        self.assertGreater(
+            pr_build.watch_prs.load_state(data_dir / "state.json")["acme/app#42"]["updated_at"], old_ts
+        )
+        self.assertGreater(pr_build.watch_prs._read_lock_info(data_dir / "review.lock")["acquired_at"], old_ts)
+
+    def test_build_timeout_setting_and_stops_hanging_build_and_heartbeats(self) -> None:
+        import io
+        import time
+        from contextlib import redirect_stderr
+
+        with mock.patch.object(pr_build.notify, "load_setting", return_value="180"):
+            self.assertEqual(pr_build._load_build_timeout_seconds(), 180 * 60)
+        with mock.patch.object(pr_build.notify, "load_setting", return_value="15"):
+            self.assertEqual(pr_build._load_build_timeout_seconds(), 15 * 60)
+
+        child_pid_file = Path(self.tmp.name) / "build_child.pid"
+        fake_swift = Path(self.tmp.name) / "hanging_swift.sh"
+        fake_swift.write_text(
+            f"""#!/usr/bin/env bash
+(
+  trap '' TERM
+  sleep 60
+) &
+echo $! > "{child_pid_file}"
+wait
+""",
+            encoding="utf-8",
+        )
+        fake_swift.chmod(0o755)
+
+        beats = 0
+
+        def counting_beat() -> None:
+            nonlocal beats
+            beats += 1
+
+        err = io.StringIO()
+        with mock.patch.object(pr_build.shutil, "which", return_value=str(fake_swift)), mock.patch.object(
+            pr_build, "_make_heartbeat_fn", return_value=counting_beat
+        ), redirect_stderr(err):
+            rc = pr_build._run_test(
+                "spm",
+                self.worktree / "Package.swift",
+                worktree_dir=self.worktree,
+                cache_root=self.cache_root,
+                repo="acme/app",
+                pr_number="42",
+                head_sha=self.actual_head,
+                scheme_override="",
+                heartbeat_interval_seconds=0.05,
+                timeout_seconds=0.3,
+            )
+
+        self.assertEqual(rc, 124)
+        self.assertIn("timed out", err.getvalue().lower())
+        beats_at_exit = beats
+        self.assertGreaterEqual(beats_at_exit, 1)
+        time.sleep(0.15)
+        self.assertEqual(beats, beats_at_exit, "No heartbeats should fire after timeout stops the build")
+
+        self.assertTrue(child_pid_file.is_file())
+        child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+        alive = True
+        for _ in range(20):
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.05)
+        if alive:
+            os.kill(child_pid, 9)
+        self.assertFalse(alive, f"Hanging build child {child_pid} survived timeout!")
+
+    def test_headless_sigterm_stops_build_process_group_and_heartbeats(self) -> None:
+        import signal
+        import time
+
+        child_pid_file = Path(self.tmp.name) / "sigterm_child.pid"
+        beats_file = Path(self.tmp.name) / "sigterm_beats.log"
+        driver = Path(self.tmp.name) / "driver.py"
+        fake_swift = Path(self.tmp.name) / "hang_sigterm.sh"
+        fake_swift.write_text(
+            f"""#!/usr/bin/env bash
+(
+  trap '' TERM
+  sleep 60
+) &
+echo $! > "{child_pid_file}"
+wait
+""",
+            encoding="utf-8",
+        )
+        fake_swift.chmod(0o755)
+        driver.write_text(
+            f"""import importlib.util
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("pr_build", {str(REPO_ROOT / "scripts" / "pr-build.py")!r})
+pr_build = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pr_build)
+beats_path = Path({str(beats_file)!r})
+def beat():
+    with beats_path.open("a", encoding="utf-8") as handle:
+        handle.write("b\\n")
+rc = pr_build._run_with_heartbeat(
+    [{str(fake_swift)!r}],
+    heartbeat_fn=beat,
+    interval_seconds=0.05,
+    timeout_seconds=60.0,
+)
+raise SystemExit(rc)
+""",
+            encoding="utf-8",
+        )
+        proc = subprocess.Popen([sys.executable, str(driver)], start_new_session=True)
+        for _ in range(40):
+            if child_pid_file.is_file():
+                break
+            time.sleep(0.05)
+        self.assertTrue(child_pid_file.is_file(), "Child PID file was not created")
+        os.killpg(proc.pid, signal.SIGTERM)
+        rc = proc.wait(timeout=10)
+        self.assertEqual(rc, 143)
+
+        child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+        alive = True
+        for _ in range(20):
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.05)
+        if alive:
+            os.kill(child_pid, 9)
+        self.assertFalse(alive, f"Build child {child_pid} survived SIGTERM forwarding!")
+
+        count_at_exit = len(beats_file.read_text(encoding="utf-8").splitlines()) if beats_file.is_file() else 0
+        time.sleep(0.15)
+        count_later = len(beats_file.read_text(encoding="utf-8").splitlines()) if beats_file.is_file() else 0
+        self.assertEqual(count_later, count_at_exit)
+
+    def test_reset_worktree_removes_nested_git_repo_and_restores_flagged_files(self) -> None:
+        git_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        (self.worktree / "skip.txt").write_text("orig-skip\n", encoding="utf-8")
+        (self.worktree / "assume.txt").write_text("orig-assume\n", encoding="utf-8")
+        (self.worktree / "both.txt").write_text("orig-both\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.worktree), "add", "."], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(self.worktree), "commit", "-m", "flags"], env=git_env, check=True, capture_output=True)
+        head = subprocess.check_output(["git", "-C", str(self.worktree), "rev-parse", "HEAD"], text=True).strip()
+
+        subprocess.run(["git", "-C", str(self.worktree), "update-index", "--skip-worktree", "skip.txt"], check=True)
+        subprocess.run(["git", "-C", str(self.worktree), "update-index", "--assume-unchanged", "assume.txt"], check=True)
+        subprocess.run(
+            ["git", "-C", str(self.worktree), "update-index", "--skip-worktree", "--assume-unchanged", "both.txt"],
+            check=True,
+        )
+        (self.worktree / "skip.txt").write_text("dirty-skip\n", encoding="utf-8")
+        (self.worktree / "assume.txt").write_text("dirty-assume\n", encoding="utf-8")
+        (self.worktree / "both.txt").write_text("dirty-both\n", encoding="utf-8")
+
+        # Create a nested git repository inside the worktree.
+        nested = self.worktree / "nested_repo"
+        nested.mkdir()
+        subprocess.run(["git", "init", "-b", "main", str(nested)], env=git_env, check=True, capture_output=True)
+        (nested / "inner.txt").write_text("inner\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(nested), "add", "inner.txt"], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(nested), "commit", "-m", "inner"], env=git_env, check=True, capture_output=True)
+
+        ok, err = pr_build._reset_worktree("git", self.worktree, head)
+        self.assertTrue(ok, err)
+        self.assertFalse(nested.exists(), "Nested git repo must be removed by clean -ffdx")
+        self.assertEqual((self.worktree / "skip.txt").read_text(encoding="utf-8"), "orig-skip\n")
+        self.assertEqual((self.worktree / "assume.txt").read_text(encoding="utf-8"), "orig-assume\n")
+        self.assertEqual((self.worktree / "both.txt").read_text(encoding="utf-8"), "orig-both\n")
+        ls_v = subprocess.check_output(["git", "-C", str(self.worktree), "ls-files", "-v"], text=True)
+        for line in ls_v.splitlines():
+            self.assertTrue(line.startswith("H "), f"Expected cleared flag for tracked file, got: {line!r}")
 
 
 if __name__ == "__main__":

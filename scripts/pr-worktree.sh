@@ -99,7 +99,9 @@ case "$ACTION" in
 
     "${GIT_SAFE[@]}" -C "$BARE_DIR" fetch --force origin -- "pull/${ARG_PR_NUMBER}/head:refs/remotes/pr/${ARG_PR_NUMBER}" >&2
     "${GIT_SAFE[@]}" -C "$BARE_DIR" fetch --force origin -- "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}" >&2
-    "${GIT_SAFE[@]}" -C "$BARE_DIR" worktree remove "$WORKTREE_DIR" --force >&2 2>/dev/null || true
+    "${GIT_SAFE[@]}" -C "$BARE_DIR" worktree remove "$WORKTREE_DIR" --force >/dev/null 2>&1 || true
+    rm -rf "$WORKTREE_DIR"
+    "${GIT_SAFE[@]}" -C "$BARE_DIR" worktree prune >/dev/null 2>&1 || true
     "${GIT_SAFE[@]}" -C "$BARE_DIR" worktree add --quiet --detach "$WORKTREE_DIR" "refs/remotes/pr/${ARG_PR_NUMBER}" >&2
 
     echo "$WORKTREE_DIR"

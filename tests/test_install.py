@@ -554,6 +554,203 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse(derived_data.exists())
         self.assertFalse(marker_file.exists(), "Shadow json.py must not be imported during cleanup")
 
+    def test_pr_worktree_prepare_removes_stale_unregistered_directory(self) -> None:
+        upstream = Path(self.tmp.name) / "upstream_stale"
+        upstream.mkdir()
+        (upstream / "README.md").write_text("fresh\n", encoding="utf-8")
+        git_env = {
+            **self._env(),
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        subprocess.run(["git", "init", "-b", "main", str(upstream)], env=git_env, check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(upstream), "add", "README.md"], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(upstream), "commit", "-m", "init"], env=git_env, check=True, capture_output=True)
+        head_sha = subprocess.check_output(["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True).strip()
+        subprocess.run(["git", "-C", str(upstream), "update-ref", "refs/pull/42/head", head_sha], env=git_env, check=True)
+        _make_fake_bin(
+            self.bin_dir,
+            "gh",
+            f'echo \'{{"baseRefName":"main","headRefOid":"{head_sha}"}}\'',
+        )
+
+        cache_root = Path(self.tmp.name) / "cache" / "agy-pr-reviewer"
+        state_dir = Path(self.tmp.name) / "state"
+        bare_dir = state_dir / "bare" / "acme__app.git"
+        bare_dir.parent.mkdir(parents=True)
+        subprocess.run(["git", "clone", "--bare", str(upstream), str(bare_dir)], check=True, capture_output=True)
+
+        stale_wt = cache_root / "worktrees" / "acme__app-pr-42"
+        stale_wt.mkdir(parents=True)
+        (stale_wt / "leftover.txt").write_text("old", encoding="utf-8")
+
+        wt_env = {
+            **self._env(),
+            "GITHUB_HOST": "github.com",
+            "WATCHED_REPOS": "acme/app",
+            "CACHE_ROOT": str(cache_root),
+            "STATE_DIR": str(state_dir),
+        }
+        proc = subprocess.run(
+            ["bash", str(REPO_ROOT / "scripts" / "pr-worktree.sh"), "prepare", "github.com", "acme/app", "42"],
+            env=wt_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(Path(proc.stdout.strip()), stale_wt)
+        self.assertFalse((stale_wt / "leftover.txt").exists())
+        self.assertTrue((stale_wt / "README.md").is_file())
+
+    def test_pr_worktree_prepare_recovers_from_damaged_dot_git_file(self) -> None:
+        upstream = Path(self.tmp.name) / "upstream_damaged"
+        upstream.mkdir()
+        (upstream / "README.md").write_text("clean\n", encoding="utf-8")
+        git_env = {
+            **self._env(),
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        subprocess.run(["git", "init", "-b", "main", str(upstream)], env=git_env, check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(upstream), "add", "README.md"], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(upstream), "commit", "-m", "init"], env=git_env, check=True, capture_output=True)
+        head_sha = subprocess.check_output(["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True).strip()
+        subprocess.run(["git", "-C", str(upstream), "update-ref", "refs/pull/42/head", head_sha], env=git_env, check=True)
+        _make_fake_bin(
+            self.bin_dir,
+            "gh",
+            f'echo \'{{"baseRefName":"main","headRefOid":"{head_sha}"}}\'',
+        )
+
+        cache_root = Path(self.tmp.name) / "cache_dmg" / "agy-pr-reviewer"
+        state_dir = Path(self.tmp.name) / "state_dmg"
+        bare_dir = state_dir / "bare" / "acme__app.git"
+        bare_dir.parent.mkdir(parents=True)
+        subprocess.run(["git", "clone", "--bare", str(upstream), str(bare_dir)], check=True, capture_output=True)
+
+        wt_env = {
+            **self._env(),
+            "GITHUB_HOST": "github.com",
+            "WATCHED_REPOS": "acme/app",
+            "CACHE_ROOT": str(cache_root),
+            "STATE_DIR": str(state_dir),
+        }
+        first = subprocess.run(
+            ["bash", str(REPO_ROOT / "scripts" / "pr-worktree.sh"), "prepare", "github.com", "acme/app", "42"],
+            env=wt_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        wt_path = Path(first.stdout.strip())
+        # Damage the registered worktree's .git file and add a leftover file.
+        (wt_path / ".git").write_text("not a valid gitdir pointer\n", encoding="utf-8")
+        (wt_path / "stale.txt").write_text("old\n", encoding="utf-8")
+
+        second = subprocess.run(
+            ["bash", str(REPO_ROOT / "scripts" / "pr-worktree.sh"), "prepare", "github.com", "acme/app", "42"],
+            env=wt_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(Path(second.stdout.strip()), wt_path)
+        self.assertFalse((wt_path / "stale.txt").exists())
+        self.assertTrue((wt_path / ".git").read_text(encoding="utf-8").startswith("gitdir:"))
+        self.assertEqual(
+            subprocess.check_output(["git", "-C", str(wt_path), "rev-parse", "HEAD"], text=True).strip(),
+            head_sha,
+        )
+
+    def test_run_headless_does_not_execute_config_env_shell_syntax(self) -> None:
+        config_dir = self.home / ".config" / "swift-pr-reviewer"
+        config_dir.mkdir(parents=True)
+        marker = Path(self.tmp.name) / "should_not_exist.marker"
+        config_env = config_dir / "config.env"
+        config_env.write_text(
+            f'COMMENT_FOOTER="`touch {marker}` $(touch {marker})"\nWATCHED_REPOS="acme/app"\n',
+            encoding="utf-8",
+        )
+        plugin_dir = self.home / ".gemini" / "config" / "plugins" / "swift-pr-reviewer"
+        (plugin_dir / "sidecars" / "pr-watcher").mkdir(parents=True)
+        (plugin_dir / "sidecars" / "pr-watcher" / "watch_prs.py").write_text("# stub\n", encoding="utf-8")
+
+        fake_bin = Path(self.tmp.name) / "headless_bin"
+        fake_bin.mkdir()
+        _make_fake_bin(fake_bin, "python3", 'printf "%s\\n" "$@"')
+        env = {**self._env(), "PATH": f"{fake_bin}:{self._env()['PATH']}"}
+        proc = subprocess.run(
+            ["bash", str(REPO_ROOT / "scripts" / "run-headless.sh"), "--dry-run"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertFalse(marker.exists(), "config.env must not be executed as shell code")
+        self.assertIn("--mode", proc.stdout)
+        self.assertIn("headless", proc.stdout)
+
+        # Verify Python reads the literal text unchanged.
+        import sys
+        sys.path.insert(0, str(REPO_ROOT / "sidecars" / "pr-watcher"))
+        import notify
+        parsed = notify._parse_env_file(config_env)
+        self.assertEqual(parsed["COMMENT_FOOTER"], f"`touch {marker}` $(touch {marker})")
+
+    def test_install_migrates_symlinked_config_env_in_place_and_sets_mode_600(self) -> None:
+        config_dir = self.home / ".config" / "swift-pr-reviewer"
+        config_dir.mkdir(parents=True)
+        real_target = Path(self.tmp.name) / "real-config.env"
+        real_target.write_text(
+            'WATCHED_REPOS="owner/repo-one,owner/repo-two"\nREVIEW_MODE="draft"\n',
+            encoding="utf-8",
+        )
+        os.chmod(real_target, 0o644)
+        config_link = config_dir / "config.env"
+        config_link.symlink_to(real_target)
+
+        subprocess.run(
+            ["bash", str(REPO_ROOT / "install.sh")],
+            env=self._env(),
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertTrue(config_link.is_symlink(), "config.env symlink must be preserved")
+        self.assertEqual(config_link.resolve(), real_target.resolve())
+        self.assertIn('# WATCHED_REPOS="owner/repo-one,owner/repo-two"', real_target.read_text(encoding="utf-8"))
+        self.assertEqual(real_target.stat().st_mode & 0o777, 0o600)
+
+        # Existing non-legacy config.env must also be tightened to mode 600.
+        config_link.unlink()
+        config_link.write_text('WATCHED_REPOS="acme/ios-app"\n', encoding="utf-8")
+        os.chmod(config_link, 0o644)
+        proc = subprocess.run(
+            ["bash", str(REPO_ROOT / "install.sh")],
+            env=self._env(),
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(config_link.stat().st_mode & 0o777, 0o600)
+        self.assertIn('--repo "acme/ios-app"', proc.stdout)
+        self.assertNotIn('--repo "owner/repo"', proc.stdout)
+
+    def test_install_skips_notification_smoke_test_without_watched_repos(self) -> None:
+        proc = subprocess.run(
+            ["bash", str(REPO_ROOT / "install.sh")],
+            env=self._env(),
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertIn("Skipped (configure WATCHED_REPOS first", proc.stdout)
+        self.assertNotIn('notify.py" --status clean --repo "owner/repo"', proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

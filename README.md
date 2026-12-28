@@ -133,9 +133,9 @@ cd antigravity-swift-pr-reviewer
 
 ## Configuration Reference
 
-Settings resolve in this order: **Environment variables → `~/.config/swift-pr-reviewer/config.env` → `~/.gemini/config/config.json` (`argumentValues`)**. Empty values (such as unconfigured `WATCHED_REPOS`) are skipped so App settings are never overridden — except `COMMENT_FOOTER`, which honors an explicit empty string (`COMMENT_FOOTER=""`) to omit the footer. Both `export KEY=value` and trailing `# comments` are supported in `config.env`.
+Settings resolve in this order: **Environment variables → `~/.config/swift-pr-reviewer/config.env` → `~/.gemini/config/config.json` (`argumentValues`)**. Empty values (such as unconfigured `WATCHED_REPOS`) are skipped so App settings are never overridden — except `COMMENT_FOOTER`, which honors an explicit empty string (`COMMENT_FOOTER=""`) to omit the footer. `config.env` is parsed as plain data (never sourced by the shell); both `export KEY=value` and trailing `# comments` are supported.
 
-App sidecar and headless `launchd` modes share `~/.local/state/swift-pr-reviewer` (override with `STATE_DIR` in `config.env`) so a PR is not reviewed twice if you switch modes.
+App sidecar and headless `launchd` modes share `~/.local/state/swift-pr-reviewer` (override with `STATE_DIR` in `config.env`) so a PR is not reviewed twice if you switch modes. When syncing optional Swift Master skills, `scripts/sync-swift-master-skills.sh` fetches a pinned commit SHA (`PINNED_REF`); to update it, run `git ls-remote https://github.com/sahinraj/ios-swift-master-copilot.git HEAD` and update `PINNED_REF` (or pass `IOS_SWIFT_MASTER_REF=<sha>` for a one-off sync).
 
 | Key | Default | Description |
 | :--- | :--- | :--- |
@@ -148,6 +148,7 @@ App sidecar and headless `launchd` modes share `~/.local/state/swift-pr-reviewer
 | `XCODE_SCHEME` | *(auto)* | Optional default scheme override for `xcodebuild test` |
 | `TRUSTED_AUTHORS` | `""` | Optional comma-separated GitHub handles allowed to run builds/tests on cross-repository PRs (same-repository PRs are trusted by default) |
 | `REVIEW_TIMEOUT_MINUTES` | `45` | Timeout passed to `agy -p --print-timeout` in headless mode (with a 2-minute subprocess grace buffer); lock/pending TTLs scale above this automatically |
+| `BUILD_TIMEOUT_MINUTES` | `180` | Maximum run time for a single `scripts/pr-build.py test` run before stopping the build process group and heartbeats |
 | `GH_TIMEOUT_SECONDS` | `60` | Subprocess timeout for `gh pr list` / `gh pr view` polling calls |
 | `MAX_RETRY_ATTEMPTS` | `3` | Retry cap per PR commit before marking `gave_up` and notifying once |
 | `POLL_ERROR_COOLDOWN_SECONDS` | `21600` | Minimum seconds between repeated polling-error alerts (default: 6 hours) |

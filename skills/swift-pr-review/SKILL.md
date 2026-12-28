@@ -37,13 +37,14 @@ Invoke the bundled `BUILD_SCRIPT` using its literal path. It fetches `isCrossRep
 
 ```bash
 python3 /abs/path/to/plugins/swift-pr-reviewer/scripts/pr-build.py list <GITHUB_HOST> <REPO> <PR_NUMBER> --sha <HEAD_SHA>
-python3 /abs/path/to/plugins/swift-pr-reviewer/scripts/pr-build.py test <GITHUB_HOST> <REPO> <PR_NUMBER> --sha <HEAD_SHA>
+python3 /abs/path/to/plugins/swift-pr-reviewer/scripts/pr-build.py test <GITHUB_HOST> <REPO> <PR_NUMBER> --sha <HEAD_SHA> --data-dir <DATA_DIR>
 ```
 
+- Pass `--lock-owner "<LOCK_OWNER>"` to `pr-build.py test` when provided in the prompt (sidecar mode) so it refreshes `review.lock` and pending state periodically during long builds.
 - If `pr-build.py` refuses the PR (or the prompt marks it diff-only), do **not** run builds or tests. Review the diff only and clearly state in the review that nothing was built or tested.
 - If tests fail due to an environment limitation (no matching simulator runtime, private dependency auth, provisioning error), record the exact error and clearly label verification as **partial / blocked** — never pretend tests passed.
 
-*(For long Xcode builds/tests in Antigravity App mode, if the prompt includes a `--heartbeat` command, run it right before and after the build/test step so the watcher knows this review is still active past the default 2-hour TTL.)*
+*(For long Xcode builds/tests in Antigravity App mode, `pr-build.py test` sends periodic heartbeats while running; if the prompt also includes a standalone `--heartbeat` command, run it before/after long steps as needed.)*
 
 ## Step 4: Deep Principal-Level Code Review
 Read `references/review-checklist.md` and evaluate every changed file against:

@@ -1131,6 +1131,124 @@ wait
         self.assertFalse(state_path.exists())
         self.assertEqual(len(list(self.data_dir.glob("state.json.corrupt.*"))), 1)
 
+    def test_slack_and_teams_payload_escaping(self) -> None:
+        import notify
+
+        heading, body = notify.format_notification(
+            "issues",
+            "acme/app",
+            "42",
+            "Fix <!channel> & <https://evil.example|fake> [click](https://evil.example)",
+            "Summary with <@U123> & ![img](https://evil.example/x)",
+        )
+        slack = notify.build_slack_payload(heading, body, "https://github.com/acme/app/pull/42", "issues")
+        slack_mrkdwn = slack["blocks"][0]["text"]["text"]
+        self.assertIn("&lt;!channel&gt;", slack_mrkdwn)
+        self.assertIn("&amp;", slack_mrkdwn)
+        self.assertIn("&lt;https://evil.example|fake&gt;", slack_mrkdwn)
+        self.assertIn("&lt;@U123&gt;", slack_mrkdwn)
+        self.assertNotIn("<!channel>", slack["text"])
+        self.assertNotIn("<https://evil.example|fake>", slack["text"])
+        self.assertEqual(slack["blocks"][1]["elements"][0]["url"], "https://github.com/acme/app/pull/42")
+
+        slack_bad_url = notify.build_slack_payload(heading, body, "javascript:alert(1)", "issues")
+        self.assertEqual(len(slack_bad_url["blocks"]), 1)
+
+        teams = notify.build_teams_payload(heading, body, "https://github.com/acme/app/pull/42", "issues")
+        card = teams["attachments"][0]["content"]
+        teams_body = card["body"][1]["text"]
+        self.assertIn(r"\[click\]", teams_body)
+        self.assertIn(r"\[img\]", teams_body)
+        self.assertIn(r"\<https://evil.example|fake\>", teams_body)
+        self.assertNotIn("[click](https://evil.example)", teams_body)
+        self.assertEqual(card["actions"][0]["url"], "https://github.com/acme/app/pull/42")
+
+        teams_bad_url = notify.build_teams_payload(heading, body, "file:///etc/passwd", "issues")
+        self.assertNotIn("actions", teams_bad_url["attachments"][0]["content"])
+
+    def test_heartbeat_wrong_lock_owner_leaves_state_and_lock_unchanged(self) -> None:
+        self.data_dir.mkdir(parents=True)
+        state_path = self.data_dir / "state.json"
+        lock_path = self.data_dir / "review.lock"
+        old_ts = 1700000000
+        watch_prs.save_state(
+            state_path,
+            {
+                "acme/app#42": {
+                    "head_sha": "abc1234",
+                    "status": "pending",
+                    "attempts": 1,
+                    "pr_state": "OPEN",
+                    "updated_at": old_ts,
+                }
+            },
+        )
+        watch_prs._write_lock_info(
+            lock_path,
+            {"owner": "real-owner", "pid": 123, "acquired_at": old_ts, "ttl": 7200, "active_prs": ["acme/app#42"]},
+        )
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = watch_prs.main(
+                [
+                    "--heartbeat",
+                    "acme/app#42",
+                    "--sha",
+                    "abc1234",
+                    "--data-dir",
+                    str(self.data_dir),
+                    "--lock-owner",
+                    "wrong-owner",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        self.assertIn("skipped", out.getvalue())
+        self.assertEqual(watch_prs.load_state(state_path)["acme/app#42"]["updated_at"], old_ts)
+        self.assertEqual(watch_prs._read_lock_info(lock_path)["acquired_at"], old_ts)
+
+        # Missing lock with explicit --lock-owner must also skip without modifying state.json.
+        lock_path.unlink()
+        out_missing = io.StringIO()
+        with redirect_stdout(out_missing):
+            watch_prs.main(
+                [
+                    "--heartbeat",
+                    "acme/app#42",
+                    "--sha",
+                    "abc1234",
+                    "--data-dir",
+                    str(self.data_dir),
+                    "--lock-owner",
+                    "real-owner",
+                ]
+            )
+        self.assertIn("skipped", out_missing.getvalue())
+        self.assertEqual(watch_prs.load_state(state_path)["acme/app#42"]["updated_at"], old_ts)
+
+        # Matching owner refreshes both state.json and review.lock.
+        watch_prs._write_lock_info(
+            lock_path,
+            {"owner": "real-owner", "pid": 123, "acquired_at": old_ts, "ttl": 7200, "active_prs": ["acme/app#42"]},
+        )
+        out_ok = io.StringIO()
+        with redirect_stdout(out_ok):
+            watch_prs.main(
+                [
+                    "--heartbeat",
+                    "acme/app#42",
+                    "--sha",
+                    "abc1234",
+                    "--data-dir",
+                    str(self.data_dir),
+                    "--lock-owner",
+                    "real-owner",
+                ]
+            )
+        self.assertIn("refreshed", out_ok.getvalue())
+        self.assertGreater(watch_prs.load_state(state_path)["acme/app#42"]["updated_at"], old_ts)
+        self.assertGreater(watch_prs._read_lock_info(lock_path)["acquired_at"], old_ts)
+
 
 if __name__ == "__main__":
     unittest.main()
