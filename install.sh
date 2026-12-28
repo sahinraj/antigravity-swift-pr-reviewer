@@ -52,7 +52,7 @@ check_cmd() {
 }
 
 realpath_py() {
-  python3 - "$1" <<'PY'
+  python3 -I - "$1" <<'PY'
 import os
 import sys
 print(os.path.realpath(sys.argv[1]))
@@ -292,7 +292,7 @@ EOF
 
   # Only install and load launchd if WATCHED_REPOS is actually configured (ignore empty or placeholders).
   CONFIGURED_REPOS="$(
-    python3 - "$REPO_ROOT/sidecars/pr-watcher" "$CONFIG_ENV" <<'PY'
+    python3 -I - "$REPO_ROOT/sidecars/pr-watcher" "$CONFIG_ENV" <<'PY'
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])

@@ -93,7 +93,7 @@
     },
     {
       "key": "CACHE_ROOT",
-      "description": "Folder for bare mirrors, worktrees, per-PR DerivedData, logs, and reviews. A custom location gets its own agy-pr-reviewer subfolder. Run install.sh again after changing this so the agent is allowed to use it.",
+      "description": "Folder for worktrees, per-PR DerivedData, logs, and reviews. A custom location gets its own agy-pr-reviewer subfolder. Run install.sh again after changing this so the agent is allowed to use it.",
       "string_arg": {
         "default_value": "~/Library/Caches/agy-pr-reviewer",
         "placeholder": "~/Library/Caches/agy-pr-reviewer"

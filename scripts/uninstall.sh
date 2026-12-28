@@ -13,7 +13,7 @@ LOG_ERR="${HOME}/Library/Logs/swift-pr-reviewer.err.log"
 # Resolve custom CACHE_ROOT and STATE_DIR settings before removing the plugin directory.
 WATCHER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../sidecars/pr-watcher" && pwd)"
 resolve_dir() {
-  python3 - "$WATCHER_DIR" "$1" <<'PY'
+  python3 -I - "$WATCHER_DIR" "$1" <<'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
 import notify
