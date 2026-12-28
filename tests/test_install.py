@@ -613,6 +613,25 @@ fi""",
         self.assertEqual(proc.returncode, 0, err)
         self.assertTrue((Path(out.strip()) / ".git").is_file())
 
+        # So is a mirror that has HEAD but no origin remote. If the new clone fails, the old folder stays.
+        bare_dir = bare_root / "acme__app.git"
+        subprocess.run(["git", f"--git-dir={bare_dir}", "remote", "remove", "origin"], check=True)
+        failed = self._start_prepare({**env, "FAIL_CLONE": "1"}, 1)
+        failed.communicate(timeout=30)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertTrue((bare_dir / "HEAD").is_file())
+        proc = self._start_prepare(env, 1)
+        out, err = proc.communicate(timeout=30)
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertTrue((Path(out.strip()) / ".git").is_file())
+
+        # A healthy mirror is reused.
+        clones = self.fake_log.read_text(encoding="utf-8").count("clone")
+        proc = self._start_prepare(env, 2)
+        _, err = proc.communicate(timeout=30)
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertEqual(self.fake_log.read_text(encoding="utf-8").count("clone"), clones)
+
     def test_pr_worktree_concurrent_prepares_share_one_clone(self) -> None:
         env, _, _ = self._worktree_fixture('sleep 0.5; git clone --bare "$UPSTREAM" "$4"')
         procs = [self._start_prepare(env, n) for n in (1, 2)]
