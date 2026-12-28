@@ -1,0 +1,34 @@
+# Changelog
+
+All notable changes to **Swift PR Auto-Reviewer** are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [1.1.0] - 2026-12-28
+
+### Added
+- **Live settings panel (MCP App):** Bundled `mcp_config.json`, `scripts/pr-config-mcp.py`, and `scripts/pr-config-ui.html` to toggle `REVIEW_MODE`, `NOTIFY_CHANNEL`, `INCLUDE_DRAFTS`, repo/build/timeout options, write-only `WEBHOOK_URL`, test notifications, and tracked PR resets while the plugin stays enabled.
+- **`/swift-pr-config` skill:** Interactive chat skill backed by `scripts/pr-config.py` (allowlisted validation, atomic writes to mode `600` `config.env`, never echoes `WEBHOOK_URL`).
+- **Marketplace packaging:** Added `$schema`, bundled 1:1 `assets/logo.svg`, concise Marketplace `description`, `suggestedPrompts`, and `CHANGELOG.md`.
+- **iPad simulator auto-detection & override:** `scripts/pr-build.py` detects iPad-only `TARGETED_DEVICE_FAMILY = 2` schemes and adds `SIMULATOR_NAME` override support.
+- **Local diff helper:** `scripts/pr-worktree.sh diff` provides a local diff fallback for pull requests exceeding GitHub's 20,000-line `HTTP 406` API limit.
+- **Scoped review & build helpers:** Added `scripts/pr-github.py` (enforces `REVIEW_MODE`, allows only pending drafts or `COMMENT` reviews), `scripts/pr-build.py` (enforces `TRUSTED_AUTHORS` / same-repo gating, worktree cleanliness, `HEAD` verification, per-PR `DerivedData`, and `BUILD_TIMEOUT_MINUTES`), and shared `sidecars/pr-watcher/validators.py`.
+- **Microsoft Teams Workflows support:** Adaptive Card payload formatting with proper escaping and Power Automate setup documentation.
+
+### Changed
+- Pre-filled optional `sidecar.json` defaults with `(none)` or `auto` so the Antigravity setup dialog proceeds without manual placeholder edits.
+- Stored bare git mirrors and draft baselines under `STATE_DIR` (`~/.local/state/swift-pr-reviewer`) outside agent file grants.
+- Replaced raw `gh api`, `python3`, `xcodebuild`, `xcrun simctl`, and `swift test` grants with explicit bundled helper subcommands in `sidecar.json` and headless setup docs.
+- Parsed `config.env` as plain data in `scripts/run-headless.sh` instead of sourcing it in the shell, and preserved symlinked `config.env` targets during migration.
+- Pinned GitHub Actions workflows to full commit SHAs, gated Pages deployment on `validate-linux`, moved `validate-macos` to an optional workflow, and pinned `scripts/sync-swift-master-skills.sh` to a specific upstream commit SHA.
+
+### Security
+- Encoded PR metadata as ASCII JSON inside `<pr_metadata>` with `<`, `>`, and `&` escaped and control characters stripped.
+- Escaped Slack and Teams webhook fields for untrusted text.
+- Enforced `GITHUB_HOST` and `WATCHED_REPOS` allowlists across helpers and ran inline Python with `-I` inside `scripts/pr-worktree.sh`.
+- Kept `pr-config.py`, `pr-config-mcp.py`, and `mcp(` out of `sidecar.json` and headless `settings.json` grants.
+
+## [1.0.0] - 2026-12-27
+
+### Added
+- Initial public release of **Swift PR Auto-Reviewer**: Antigravity plugin, hourly zero-token `watch_prs.py` sidecar, headless macOS `launchd` fallback, isolated git worktree helper, Principal-level `swift-pr-review` skill and rules, macOS/Slack notifier, one-command installer, and GitHub Pages documentation site.
