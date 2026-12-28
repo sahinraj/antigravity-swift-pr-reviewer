@@ -153,13 +153,15 @@ App sidecar and headless `launchd` modes share `~/.local/state/swift-pr-reviewer
 | `POLL_ERROR_COOLDOWN_SECONDS` | `21600` | Minimum seconds between repeated polling-error alerts (default: 6 hours) |
 | `INCLUDE_DRAFTS` | `false` | Set `true` to also review draft PRs |
 | `MAX_PRS_PER_RUN` | `1` | Caps launch attempts per hourly tick (failed launches count toward the limit) |
-| `CACHE_ROOT` | `~/Library/Caches/agy-pr-reviewer` | Root for bare mirrors, temporary worktrees, per-PR `DerivedData`, logs, and review payloads. A custom location gets its own `agy-pr-reviewer` subfolder, and `--purge-cache` deletes only that subfolder. Run `install.sh` again after changing it so the agent is allowed to use the new folder |
-| `STATE_DIR` | `~/.local/state/swift-pr-reviewer` | Folder for `state.json` and `review.lock`, shared by App and headless modes (not in the App form) |
+| `CACHE_ROOT` | `~/Library/Caches/agy-pr-reviewer` | Root for temporary worktrees, per-PR `DerivedData`, logs, and review payloads. A custom location gets its own `agy-pr-reviewer` subfolder, and `--purge-cache` deletes only that subfolder. Run `install.sh` again after changing it so the agent is allowed to use the new folder |
+| `STATE_DIR` | `~/.local/state/swift-pr-reviewer` | Folder for `state.json`, `review.lock`, bare mirrors (`bare/`), and draft baselines (`drafts/`), shared by App and headless modes (not in the App form) |
 | `COMMENT_FOOTER` | *enabled* | Transparent footer appended to review bodies |
 
 ### Headless Mode Permissions (`~/.gemini/antigravity-cli/settings.json`)
 
-Sidecar `agent_permissions` apply only to conversations launched by `agentapi` inside the Antigravity App. For headless `launchd` runs (`agy -p`), add these scoped `allow` and `deny` rules to `~/.gemini/antigravity-cli/settings.json` (otherwise unattended runs exit `0` without calling `--mark-reviewed`, which the watcher detects and records as `failed`):
+Sidecar `agent_permissions` apply only to conversations launched by `agentapi` inside the Antigravity App. For headless `launchd` runs (`agy -p`), add these scoped `allow` and `deny` rules to `~/.gemini/antigravity-cli/settings.json` (otherwise unattended runs exit `0` without calling `--mark-reviewed`, which the watcher detects and records as `failed`).
+
+> **Upgrading existing headless setups:** Adding the new rules is **not** enough — you must **delete** the old broad rules (`command(gh api)`, `command(python3)`, `command(xcodebuild)`, `command(xcrun simctl)`, `command(swift test)`, and bare `command(.../scripts/pr-worktree.sh)`) from `~/.gemini/antigravity-cli/settings.json` so they no longer match.
 
 ```json
 {
@@ -180,11 +182,14 @@ Sidecar `agent_permissions` apply only to conversations launched by `agentapi` i
       "command(python3 /Users/YOUR_USER/.gemini/config/plugins/swift-pr-reviewer/sidecars/pr-watcher/notify.py)",
       "command(python3 /Users/YOUR_USER/.gemini/config/plugins/swift-pr-reviewer/sidecars/pr-watcher/watch_prs.py --mark-reviewed)",
       "command(python3 /Users/YOUR_USER/.gemini/config/plugins/swift-pr-reviewer/sidecars/pr-watcher/watch_prs.py --heartbeat)",
+      "read_file(/Users/YOUR_USER/Library/Caches/agy-pr-reviewer/worktrees)",
       "write_file(/Users/YOUR_USER/Library/Caches/agy-pr-reviewer/reviews)"
     ],
     "deny": [
       "write_file(/Users/YOUR_USER/.gemini/config/plugins/swift-pr-reviewer)",
       "write_file(/Users/YOUR_USER/.config/swift-pr-reviewer)",
+      "write_file(/Users/YOUR_USER/.local/state/swift-pr-reviewer)",
+      "write_file(/Users/YOUR_USER/Library/Caches/agy-pr-reviewer/worktrees)",
       "write_file(/Users/YOUR_USER/.gemini/antigravity-cli/settings.json)",
       "write_file(/Users/YOUR_USER/.gemini/config/config.json)"
     ]
@@ -199,13 +204,13 @@ Sidecar `agent_permissions` apply only to conversations launched by `agentapi` i
 1. **Why out-of-band notifications matter (GitHub self-mention quirk)**
    When posting with your own `gh` credentials, GitHub posts the comment **as you** and **suppresses notifications when you `@mention` yourself**. That's why this plugin always runs `notify.py` (macOS banner / Slack / Teams) on completion — both when issues are found **and** when a PR is clean and ready for your approval.
 2. **Enforced review boundaries**
-   `scripts/pr-github.py` reads `REVIEW_MODE` from settings itself, restricts payload files to `CACHE_ROOT`, and accepts only pending drafts (`draft-create`, `draft-replace` with baseline match) or `COMMENT` reviews. Pair this with a fine-grained GitHub token without `contents: write` access as a second barrier.
+   `scripts/pr-github.py` validates `GITHUB_HOST` and `WATCHED_REPOS`, reads `REVIEW_MODE` from settings itself, stores draft baselines under `STATE_DIR/drafts`, requires payload files inside `CACHE_ROOT`, and accepts only pending drafts (`draft-create`, `draft-replace` with baseline match) or `COMMENT` reviews. Pair this with a fine-grained GitHub token without `contents: write` access as a second barrier.
 3. **Build gating & local isolation**
-   `scripts/pr-build.py` checks `isCrossRepository` and `author` directly against GitHub and verifies the worktree `HEAD` before running `xcodebuild -list`, `xcodebuild test`, or `swift test`. Cross-repository PRs from unlisted authors receive a diff-only review. Note that builds for **trusted** PRs still run with the current macOS user's account access; for stronger isolation, run the reviewer under a dedicated macOS user account or VM.
+   `scripts/pr-build.py` checks `GITHUB_HOST`, `WATCHED_REPOS`, `isCrossRepository`, `author`, worktree `HEAD`, and worktree cleanliness (including untracked and ignored files) before running `xcodebuild -list`, `xcodebuild test`, or `swift test` (with `--scratch-path` under per-PR `DerivedData`). Cross-repository PRs from unlisted authors receive a diff-only review. Note that builds for **trusted** PRs still run with the current macOS user's account access; for stronger isolation, run the reviewer under a dedicated macOS user account or VM.
 4. **Encoded PR metadata & clean command arguments**
    Watcher prompts encode PR metadata as ASCII JSON inside `<pr_metadata>` with `<`, `>`, and `&` escaped and control characters stripped. The agent fetches diffs directly via `gh pr diff`, and helper scripts receive only validated host, repo, PR number, and commit SHA values (`pr-worktree.sh` and `notify.py` look up branch names, titles, and URLs themselves).
 5. **Zero branch disruption & per-PR DerivedData**
-   `scripts/pr-worktree.sh` fetches PRs into a bare mirror and checks them out with `git worktree add --detach` inside `~/Library/Caches/agy-pr-reviewer/`. Per-PR `DerivedData` and worktrees are removed during cleanup.
+   `scripts/pr-worktree.sh` keeps bare mirrors under `STATE_DIR/bare` (outside agent file grants) and checks out PRs with `git worktree add --detach` inside `~/Library/Caches/agy-pr-reviewer/worktrees/`. Per-PR `DerivedData` and worktrees are removed during cleanup.
 6. **Stale-safe multi-PR locking & HEAD SHA deduplication**
    `state.json` stores `{ "owner/repo#42": { "head_sha": "...", "status": "...", "attempts": 1 } }` so each commit is tracked cleanly, while `review.lock` tracks `owner` and `active_prs` so concurrent App reviews do not unlock each other early (default 120-minute TTL, scaling above `REVIEW_TIMEOUT_MINUTES`).
 
@@ -218,7 +223,7 @@ Sidecar `agent_permissions` apply only to conversations launched by `agentapi` i
 python3 ~/.gemini/config/plugins/swift-pr-reviewer/sidecars/pr-watcher/watch_prs.py \
   --repos "owner/repo" --dry-run
 
-# Test macOS / Slack / Teams notification formatting
+# Test macOS / Slack / Teams notification formatting (use a repo from your WATCHED_REPOS)
 python3 ~/.gemini/config/plugins/swift-pr-reviewer/sidecars/pr-watcher/notify.py \
   --status clean --repo "owner/repo" --pr 42 --title "Fix SwiftData migration" \
   --url "https://github.com/owner/repo/pull/42" \

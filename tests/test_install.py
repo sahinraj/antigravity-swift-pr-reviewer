@@ -298,7 +298,9 @@ class InstallerTests(unittest.TestCase):
         cache_dir = custom_cache / "agy-pr-reviewer"
         self.assertTrue((cache_dir / "worktrees").is_dir())
         sidecar = json.loads((plugin_dest / "sidecars" / "pr-watcher" / "sidecar.json").read_text())
-        self.assertEqual(sidecar["agent_permissions"]["workspace_uris"], [cache_dir.resolve().as_uri()])
+        self.assertEqual(sidecar["agent_permissions"]["workspace_uris"], [])
+        self.assertIn(f"read_file({cache_dir.resolve() / 'worktrees'})", sidecar["agent_permissions"]["access_grants"])
+        self.assertIn(f"write_file({cache_dir.resolve() / 'reviews'})", sidecar["agent_permissions"]["access_grants"])
 
         # Simulate a synced external skill from ios-swift-master-copilot.
         synced_skill = plugin_dest / "skills" / "swift-concurrency" / "SKILL.md"
@@ -316,14 +318,16 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(proc2.returncode, 0, proc2.stderr)
         self.assertTrue(synced_skill.is_file())
 
-        # Create state, sidecar data, logs, and config.env to verify full purge.
+        # Create state (with bare + drafts), sidecar data, logs, and config.env to verify full purge.
         state_dir = self.home / ".local" / "state" / "swift-pr-reviewer"
         sidecar_data = self.home / ".gemini" / "antigravity" / "sidecar_data" / "swift-pr-reviewer"
         log_out = self.home / "Library" / "Logs" / "swift-pr-reviewer.log"
         log_err = self.home / "Library" / "Logs" / "swift-pr-reviewer.err.log"
         config_env = self.home / ".config" / "swift-pr-reviewer" / "config.env"
-        for d in (state_dir, sidecar_data, log_out.parent, config_env.parent):
+        for d in (state_dir / "bare", state_dir / "drafts", sidecar_data, log_out.parent, config_env.parent):
             d.mkdir(parents=True, exist_ok=True)
+        (state_dir / "bare" / "repo.git").write_text("m", encoding="utf-8")
+        (state_dir / "drafts" / "draft.json").write_text("{}", encoding="utf-8")
         log_out.write_text("out", encoding="utf-8")
         log_err.write_text("err", encoding="utf-8")
         config_env.write_text(f'CACHE_ROOT="{custom_cache}"\n', encoding="utf-8")
@@ -412,10 +416,68 @@ class InstallerTests(unittest.TestCase):
             f'echo \'{{"baseRefName":"main","headRefOid":"{init_sha}"}}\'',
         )
 
-        cache_root = Path(self.tmp.name) / "cache"
-        bare_dir = cache_root / "bare" / "acme__app.git"
+        cache_root = Path(self.tmp.name) / "cache" / "agy-pr-reviewer"
+        state_dir = Path(self.tmp.name) / "state"
+        bare_dir = state_dir / "bare" / "acme__app.git"
         bare_dir.parent.mkdir(parents=True)
         subprocess.run(["git", "clone", "--bare", str(upstream), str(bare_dir)], check=True, capture_output=True)
+
+        # Prepare a working directory with a shadowing json.py to verify python3 -I - and cd /.
+        shadow_dir = Path(self.tmp.name) / "shadow"
+        shadow_dir.mkdir()
+        marker_file = shadow_dir / "imported.marker"
+        (shadow_dir / "json.py").write_text(
+            f'from pathlib import Path\nPath({str(marker_file)!r}).write_text("hit", encoding="utf-8")\n',
+            encoding="utf-8",
+        )
+
+        wt_env = {
+            **self._env(),
+            "GITHUB_HOST": "github.com",
+            "WATCHED_REPOS": "acme/app",
+            "CACHE_ROOT": str(cache_root),
+            "STATE_DIR": str(state_dir),
+            "PYTHONPATH": str(shadow_dir),
+        }
+
+        # Extra cache_root argument must be rejected.
+        extra_arg = subprocess.run(
+            [
+                "bash",
+                str(REPO_ROOT / "scripts" / "pr-worktree.sh"),
+                "prepare",
+                "github.com",
+                "acme/app",
+                "42",
+                str(cache_root),
+            ],
+            env=wt_env,
+            cwd=str(shadow_dir),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(extra_arg.returncode, 2)
+
+        # Unconfigured host/repo must be rejected.
+        bad_repo = subprocess.run(
+            ["bash", str(REPO_ROOT / "scripts" / "pr-worktree.sh"), "prepare", "github.com", "other/repo", "42"],
+            env=wt_env,
+            cwd=str(shadow_dir),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(bad_repo.returncode, 2)
+        bad_host = subprocess.run(
+            ["bash", str(REPO_ROOT / "scripts" / "pr-worktree.sh"), "prepare", "evil.example.com", "acme/app", "42"],
+            env=wt_env,
+            cwd=str(shadow_dir),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(bad_host.returncode, 2)
 
         proc = subprocess.run(
             [
@@ -425,9 +487,9 @@ class InstallerTests(unittest.TestCase):
                 "github.com",
                 "acme/app",
                 "42",
-                str(cache_root),
             ],
-            env=self._env(),
+            env=wt_env,
+            cwd=str(shadow_dir),
             capture_output=True,
             text=True,
             check=True,
@@ -437,6 +499,7 @@ class InstallerTests(unittest.TestCase):
         worktree_path = Path(lines[0])
         self.assertTrue(worktree_path.is_dir())
         self.assertTrue((worktree_path / "README.md").is_file())
+        self.assertFalse(marker_file.exists(), "Shadow json.py must not be imported during prepare")
 
         # Advance upstream main and confirm pr-worktree.sh updates refs/remotes/origin/main (#13).
         (upstream / "README.md").write_text("updated\n", encoding="utf-8")
@@ -446,16 +509,9 @@ class InstallerTests(unittest.TestCase):
             ["git", "-C", str(upstream), "rev-parse", "main"], text=True
         ).strip()
         subprocess.run(
-            [
-                "bash",
-                str(REPO_ROOT / "scripts" / "pr-worktree.sh"),
-                "prepare",
-                "github.com",
-                "acme/app",
-                "42",
-                str(cache_root),
-            ],
-            env=self._env(),
+            ["bash", str(REPO_ROOT / "scripts" / "pr-worktree.sh"), "prepare", "github.com", "acme/app", "42"],
+            env=wt_env,
+            cwd=str(shadow_dir),
             capture_output=True,
             text=True,
             check=True,
@@ -472,16 +528,9 @@ class InstallerTests(unittest.TestCase):
             f'echo \'{{"baseRefName":"main$(id)","headRefOid":"{upstream_head}"}}\'',
         )
         bad_ref = subprocess.run(
-            [
-                "bash",
-                str(REPO_ROOT / "scripts" / "pr-worktree.sh"),
-                "prepare",
-                "github.com",
-                "acme/app",
-                "42",
-                str(cache_root),
-            ],
-            env=self._env(),
+            ["bash", str(REPO_ROOT / "scripts" / "pr-worktree.sh"), "prepare", "github.com", "acme/app", "42"],
+            env=wt_env,
+            cwd=str(shadow_dir),
             capture_output=True,
             text=True,
             check=False,
@@ -494,21 +543,16 @@ class InstallerTests(unittest.TestCase):
         (derived_data / "build.db").write_text("x", encoding="utf-8")
 
         subprocess.run(
-            [
-                "bash",
-                str(REPO_ROOT / "scripts" / "pr-worktree.sh"),
-                "cleanup",
-                "acme/app",
-                "42",
-                str(cache_root),
-            ],
-            env=self._env(),
+            ["bash", str(REPO_ROOT / "scripts" / "pr-worktree.sh"), "cleanup", "acme/app", "42"],
+            env=wt_env,
+            cwd=str(shadow_dir),
             capture_output=True,
             text=True,
             check=True,
         )
         self.assertFalse(worktree_path.exists())
         self.assertFalse(derived_data.exists())
+        self.assertFalse(marker_file.exists(), "Shadow json.py must not be imported during cleanup")
 
 
 if __name__ == "__main__":

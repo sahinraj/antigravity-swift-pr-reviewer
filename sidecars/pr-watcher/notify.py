@@ -191,6 +191,22 @@ def load_review_mode() -> str:
     return "dry-run"
 
 
+def validate_configured_target(host: str, repo: str, *, check_host: bool = True) -> tuple[str, str]:
+    """Validate host and repo against configured GITHUB_HOST and WATCHED_REPOS."""
+    import validators
+
+    allowed_host = load_setting("GITHUB_HOST", "github.com").strip() or "github.com"
+    raw_repos = load_watched_repos()
+    allowed_repos = [r.strip() for r in raw_repos.split(",") if r.strip()]
+    return validators.validate_allowed_target(
+        host,
+        repo,
+        allowed_host=allowed_host,
+        allowed_repos=allowed_repos,
+        check_host=check_host,
+    )
+
+
 def escape_applescript_string(text: str) -> str:
     """Safely escape arbitrary text for use inside an AppleScript double-quoted string."""
     return (
@@ -403,8 +419,7 @@ def main(argv: list[str] | None = None) -> int:
 
     host = args.host or load_setting("GITHUB_HOST", "github.com")
     try:
-        clean_host = validators.validate_github_host(host)
-        clean_repo = validators.validate_repo(args.repo)
+        clean_host, clean_repo = validate_configured_target(host, args.repo, check_host=True)
         clean_pr = validators.validate_pr_number(args.pr)
     except ValueError as exc:
         print(f"[notify] {exc}", file=sys.stderr)

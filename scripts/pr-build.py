@@ -25,6 +25,10 @@ import notify  # noqa: E402
 import validators  # noqa: E402
 
 
+def _safe_git_cmd(git_bin: str, worktree_dir: Path, *args: str) -> list[str]:
+    return [git_bin, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", str(worktree_dir), *args]
+
+
 def verify_build_allowed(
     host: str,
     repo: str,
@@ -33,11 +37,15 @@ def verify_build_allowed(
     *,
     cache_root: Path | None = None,
     trusted_authors: set[str] | None = None,
+    check_configured_target: bool = True,
 ) -> tuple[bool, str, Path, dict[str, Any]]:
-    """Validate identifiers, confirm worktree HEAD matches PR HEAD, and check trust."""
+    """Validate identifiers, confirm worktree is clean at PR HEAD, and check trust."""
     try:
-        clean_host = validators.validate_github_host(host)
-        clean_repo = validators.validate_repo(repo)
+        if check_configured_target:
+            clean_host, clean_repo = notify.validate_configured_target(host, repo, check_host=True)
+        else:
+            clean_host = validators.validate_github_host(host)
+            clean_repo = validators.validate_repo(repo)
         clean_pr = validators.validate_pr_number(pr_number)
         clean_sha = validators.validate_sha(expected_sha)
     except ValueError as exc:
@@ -76,7 +84,7 @@ def verify_build_allowed(
     if not git_bin:
         return False, "git not found on PATH", worktree_dir, pr_data
     proc = subprocess.run(
-        [git_bin, "-C", str(worktree_dir), "rev-parse", "HEAD"],
+        _safe_git_cmd(git_bin, worktree_dir, "rev-parse", "HEAD"),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -94,6 +102,20 @@ def verify_build_allowed(
             worktree_dir,
             pr_data,
         )
+
+    status_proc = subprocess.run(
+        _safe_git_cmd(git_bin, worktree_dir, "status", "--porcelain", "--ignored", "--untracked-files=all"),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=30,
+    )
+    if status_proc.returncode != 0:
+        return False, f"Could not verify worktree cleanliness: {status_proc.stderr.strip()}", worktree_dir, pr_data
+    if status_proc.stdout.strip():
+        return False, "Refusing build/test: worktree contains modified, untracked, or ignored files.", worktree_dir, pr_data
 
     authors = trusted_authors if trusted_authors is not None else notify.load_trusted_authors()
     trusted, reason = validators.is_trusted_pr(pr_data, authors)
@@ -259,7 +281,9 @@ def _run_test(
             print("swift not found on PATH", file=sys.stderr)
             return 127
         pkg_dir = target.parent if target.name == "Package.swift" else worktree_dir
-        cmd = [swift_bin, "test", "--package-path", str(pkg_dir)]
+        scratch_dir = validators.resolve_derived_data_dir(cache_root, repo, pr_number) / "swiftpm"
+        scratch_dir.mkdir(parents=True, exist_ok=True)
+        cmd = [swift_bin, "test", "--package-path", str(pkg_dir), "--scratch-path", str(scratch_dir)]
         print(f"[pr-build] Running: {' '.join(cmd)}", file=sys.stderr)
         return subprocess.run(cmd, check=False).returncode
 
@@ -335,36 +359,38 @@ def main(argv: list[str] | None = None) -> int:
             sp.add_argument("--scheme", default="", help="Optional Xcode scheme override")
 
     args = parser.parse_args(argv)
-    cache_root = notify.resolve_cache_root()
-    allowed, reason, worktree_dir, pr_data = verify_build_allowed(
-        args.host,
-        args.repo,
-        args.pr_number,
-        args.sha,
-        cache_root=cache_root,
-    )
-    if not allowed:
-        print(f"[pr-build] {reason}", file=sys.stderr)
-        return 4
-
     try:
+        cache_root = notify.resolve_cache_root()
+        allowed, reason, worktree_dir, pr_data = verify_build_allowed(
+            args.host,
+            args.repo,
+            args.pr_number,
+            args.sha,
+            cache_root=cache_root,
+        )
+        if not allowed:
+            print(f"[pr-build] {reason}", file=sys.stderr)
+            return 4
+
         kind, target = _detect_project(worktree_dir, args.project_path)
+        if args.command == "list":
+            return _run_list(kind, target)
+        return _run_test(
+            kind,
+            target,
+            worktree_dir=worktree_dir,
+            cache_root=cache_root,
+            repo=args.repo,
+            pr_number=args.pr_number,
+            head_sha=str(pr_data.get("headRefOid") or args.sha),
+            scheme_override=args.scheme,
+        )
+    except (RuntimeError, json.JSONDecodeError, subprocess.TimeoutExpired, OSError) as exc:
+        print(f"[pr-build] Error: {exc}", file=sys.stderr)
+        return 1
     except ValueError as exc:
         print(f"[pr-build] {exc}", file=sys.stderr)
         return 2
-
-    if args.command == "list":
-        return _run_list(kind, target)
-    return _run_test(
-        kind,
-        target,
-        worktree_dir=worktree_dir,
-        cache_root=cache_root,
-        repo=args.repo,
-        pr_number=args.pr_number,
-        head_sha=str(pr_data.get("headRefOid") or args.sha),
-        scheme_override=args.scheme,
-    )
 
 
 if __name__ == "__main__":

@@ -103,6 +103,30 @@ def encode_prompt_metadata(data: dict[str, Any]) -> str:
     return encoded.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
 
 
+def validate_allowed_target(
+    host: str,
+    repo: str,
+    *,
+    allowed_host: str,
+    allowed_repos: list[str] | set[str],
+    check_host: bool = True,
+) -> tuple[str, str]:
+    """Validate host/repo format and confirm they match configured settings."""
+    clean_repo = validate_repo(repo)
+    normalized_allowed = {validate_repo(r).lower() for r in allowed_repos if r.strip()}
+    if not normalized_allowed:
+        raise ValueError("WATCHED_REPOS is not configured; refusing repository access.")
+    if clean_repo.lower() not in normalized_allowed:
+        raise ValueError(f"Repository {clean_repo!r} is not listed in WATCHED_REPOS.")
+    clean_host = ""
+    if check_host:
+        clean_host = validate_github_host(host)
+        expected_host = validate_github_host(allowed_host)
+        if clean_host.lower() != expected_host.lower():
+            raise ValueError(f"Host {clean_host!r} does not match configured GITHUB_HOST {expected_host!r}.")
+    return clean_host, clean_repo
+
+
 def repo_slug(repo: str) -> str:
     return validate_repo(repo).replace("/", "__")
 
@@ -117,6 +141,14 @@ def resolve_derived_data_dir(cache_root: Path, repo: str, pr_number: str | int) 
     slug = repo_slug(repo)
     num = validate_pr_number(pr_number)
     return cache_root / "DerivedData" / f"{slug}-pr-{num}"
+
+
+def resolve_bare_dir(state_dir: Path, repo: str) -> Path:
+    return state_dir / "bare" / f"{repo_slug(repo)}.git"
+
+
+def resolve_drafts_dir(state_dir: Path) -> Path:
+    return state_dir / "drafts"
 
 
 def is_trusted_pr(pr_data: dict[str, Any], trusted_authors: set[str]) -> tuple[bool, str]:

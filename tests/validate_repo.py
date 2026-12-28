@@ -46,7 +46,9 @@ def main() -> int:
         assert_true(isinstance(string_arg, dict), f"argument {key} missing string_arg object")
         assert_true("default_value" in string_arg, f"argument {key} string_arg missing default_value")
 
-    grants = sidecar.get("agent_permissions", {}).get("access_grants", [])
+    perms = sidecar.get("agent_permissions", {})
+    assert_true(perms.get("workspace_uris") == [], "sidecar workspace_uris must stay empty")
+    grants = perms.get("access_grants", [])
     assert_true(isinstance(grants, list) and grants, "sidecar access_grants missing")
     expected_grants = [
         "command(gh pr view)",
@@ -64,6 +66,8 @@ def main() -> int:
         "command(python3 ${PLUGIN_ROOT}/sidecars/pr-watcher/notify.py)",
         "command(python3 ${PLUGIN_ROOT}/sidecars/pr-watcher/watch_prs.py --mark-reviewed)",
         "command(python3 ${PLUGIN_ROOT}/sidecars/pr-watcher/watch_prs.py --heartbeat)",
+        "read_file(${CACHE_ROOT}/worktrees)",
+        "write_file(${CACHE_ROOT}/reviews)",
     ]
     assert_true(grants == expected_grants, f"sidecar access_grants drift detected: {grants!r}")
 
@@ -133,6 +137,11 @@ def main() -> int:
     sync_script = (ROOT / "scripts" / "sync-swift-master-skills.sh").read_text(encoding="utf-8")
     assert_true(">/dev/null 2>&1" not in sync_script, "sync-swift-master-skills.sh must not hide git clone errors")
 
+    worktree_sh = (ROOT / "scripts" / "pr-worktree.sh").read_text(encoding="utf-8")
+    assert_true("python3 - " not in worktree_sh, "pr-worktree.sh must use python3 -I - for inline Python")
+    assert_true("core.hooksPath=/dev/null" in worktree_sh, "pr-worktree.sh must disable git hooks")
+    assert_true("core.fsmonitor=false" in worktree_sh, "pr-worktree.sh must disable git fsmonitor")
+
     docs_html = (ROOT / "docs" / "index.html").read_text(encoding="utf-8")
     assert_true("social-preview.png" in docs_html, "docs/index.html must reference social-preview.png")
 
@@ -144,9 +153,12 @@ def main() -> int:
         "install.sh must not ignore agy plugin validate failures",
     )
     readme_text = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert_true("delete" in readme_text.lower() and "gh api" in readme_text, "README.md must tell headless users to delete old broad rules")
     for grant in expected_grants:
         headless_grant = grant.replace("${PLUGIN_ROOT}", "${PLUGIN_DEST}")
-        readme_grant = grant.replace("${PLUGIN_ROOT}", "/Users/YOUR_USER/.gemini/config/plugins/swift-pr-reviewer")
+        readme_grant = grant.replace("${PLUGIN_ROOT}", "/Users/YOUR_USER/.gemini/config/plugins/swift-pr-reviewer").replace(
+            "${CACHE_ROOT}", "/Users/YOUR_USER/Library/Caches/agy-pr-reviewer"
+        )
         assert_true(headless_grant in install_sh, f"install.sh headless snippet missing grant: {headless_grant}")
         assert_true(readme_grant in readme_text, f"README.md headless snippet missing grant: {readme_grant}")
     for forbidden in broad_forbidden:

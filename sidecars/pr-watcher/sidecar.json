@@ -133,7 +133,9 @@
       "command(python3 ${PLUGIN_ROOT}/scripts/pr-github.py comment)",
       "command(python3 ${PLUGIN_ROOT}/sidecars/pr-watcher/notify.py)",
       "command(python3 ${PLUGIN_ROOT}/sidecars/pr-watcher/watch_prs.py --mark-reviewed)",
-      "command(python3 ${PLUGIN_ROOT}/sidecars/pr-watcher/watch_prs.py --heartbeat)"
+      "command(python3 ${PLUGIN_ROOT}/sidecars/pr-watcher/watch_prs.py --heartbeat)",
+      "read_file(${CACHE_ROOT}/worktrees)",
+      "write_file(${CACHE_ROOT}/reviews)"
     ]
   }
 }

@@ -930,14 +930,22 @@ def _collect_tracked_pr_numbers(
 
 
 def warn_if_cache_root_not_permitted(cfg: Config) -> None:
-    """Warn when CACHE_ROOT changed after install.sh wrote the agent's permitted workspace."""
+    """Warn when CACHE_ROOT changed after install.sh wrote the agent's permitted paths."""
     sidecar_path = cfg.plugin_dir / "sidecars" / "pr-watcher" / "sidecar.json"
     try:
         permissions = json.loads(sidecar_path.read_text(encoding="utf-8"))["agent_permissions"]
-        allowed = permissions["workspace_uris"]
+        allowed_uris = permissions.get("workspace_uris", [])
+        grants = permissions.get("access_grants", [])
     except (OSError, ValueError, KeyError, TypeError):
         return
-    if allowed and cfg.cache_root.resolve().as_uri() not in allowed:
+    resolved_cache = cfg.cache_root.resolve()
+    if allowed_uris and resolved_cache.as_uri() in allowed_uris:
+        return
+    expected_read = f"read_file({resolved_cache / 'worktrees'})"
+    expected_write = f"write_file({resolved_cache / 'reviews'})"
+    if isinstance(grants, list) and any(isinstance(g, str) and "${CACHE_ROOT}" in g for g in grants):
+        return
+    if not isinstance(grants, list) or expected_read not in grants or expected_write not in grants:
         print(
             f"[watch_prs] CACHE_ROOT is {cfg.cache_root}, but the installed permissions don't include it, "
             "so reviews may be blocked. Run install.sh again to update them.",

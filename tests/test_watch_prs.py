@@ -1029,34 +1029,51 @@ wait
     def test_notify_cli_looks_up_metadata_and_restricts_webhook_override(self) -> None:
         import validators
 
-        with mock.patch.object(
-            validators,
-            "fetch_pr_metadata",
-            return_value={"title": "Fetched Title", "url": "https://github.com/acme/ios-app/pull/42"},
-        ), mock.patch.object(notify, "dispatch", return_value={"macos": True}) as mocked_dispatch:
-            rc = notify.main(
-                ["--host", "github.com", "--repo", "acme/ios-app", "--pr", "42", "--status", "clean", "--summary", "All passed"]
-            )
-            self.assertEqual(rc, 0)
-            kwargs = mocked_dispatch.call_args.kwargs
-            self.assertEqual(kwargs["title"], "Fetched Title")
-            self.assertEqual(kwargs["url"], "https://github.com/acme/ios-app/pull/42")
+        env = {"GITHUB_HOST": "github.com", "WATCHED_REPOS": "acme/ios-app"}
+        with mock.patch.dict(os.environ, env, clear=False):
+            with mock.patch.object(
+                validators,
+                "fetch_pr_metadata",
+                return_value={"title": "Fetched Title", "url": "https://github.com/acme/ios-app/pull/42"},
+            ), mock.patch.object(notify, "dispatch", return_value={"macos": True}) as mocked_dispatch:
+                rc = notify.main(
+                    ["--host", "github.com", "--repo", "acme/ios-app", "--pr", "42", "--status", "clean", "--summary", "All passed"]
+                )
+                self.assertEqual(rc, 0)
+                kwargs = mocked_dispatch.call_args.kwargs
+                self.assertEqual(kwargs["title"], "Fetched Title")
+                self.assertEqual(kwargs["url"], "https://github.com/acme/ios-app/pull/42")
 
-        # Reject --webhook-url without --dry-run.
-        self.assertEqual(
-            notify.main(
-                [
-                    "--repo", "acme/ios-app", "--pr", "42", "--status", "clean",
-                    "--summary", "hi", "--webhook-url", "https://example.com/hook",
-                ]
-            ),
-            2,
-        )
-        # Reject invalid repo identifier.
-        self.assertEqual(
-            notify.main(["--repo", "../bad", "--pr", "42", "--status", "clean", "--summary", "hi", "--dry-run"]),
-            2,
-        )
+            # Reject unconfigured host or repo before any network or dispatch call.
+            with mock.patch.object(validators, "fetch_pr_metadata") as mocked_fetch, mock.patch.object(
+                notify, "dispatch"
+            ) as mocked_dispatch:
+                self.assertEqual(
+                    notify.main(["--host", "evil.example.com", "--repo", "acme/ios-app", "--pr", "42", "--status", "clean", "--summary", "hi"]),
+                    2,
+                )
+                self.assertEqual(
+                    notify.main(["--host", "github.com", "--repo", "other/repo", "--pr", "42", "--status", "clean", "--summary", "hi"]),
+                    2,
+                )
+                mocked_fetch.assert_not_called()
+                mocked_dispatch.assert_not_called()
+
+            # Reject --webhook-url without --dry-run.
+            self.assertEqual(
+                notify.main(
+                    [
+                        "--repo", "acme/ios-app", "--pr", "42", "--status", "clean",
+                        "--summary", "hi", "--webhook-url", "https://example.com/hook",
+                    ]
+                ),
+                2,
+            )
+            # Reject invalid repo identifier.
+            self.assertEqual(
+                notify.main(["--repo", "../bad", "--pr", "42", "--status", "clean", "--summary", "hi", "--dry-run"]),
+                2,
+            )
 
     def test_timeout_kills_child_ignoring_sigterm_after_leader_exits(self) -> None:
         child_pid_file = Path(self.tmp.name) / "stubborn_child.pid"

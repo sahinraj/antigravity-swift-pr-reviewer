@@ -27,14 +27,14 @@ ALLOWED_DRAFT_KEYS = frozenset({"body", "comments", "commit_id"})
 ALLOWED_SUBMIT_KEYS = frozenset({"body", "comments", "commit_id", "event"})
 
 
-def _draft_baseline_path(cache_root: Path, repo: str, pr_number: str) -> Path:
+def _draft_baseline_path(state_dir: Path, repo: str, pr_number: str) -> Path:
     slug = validators.repo_slug(repo)
-    return cache_root / "reviews" / f"{slug}-pr-{pr_number}.last-draft.json"
+    return validators.resolve_drafts_dir(state_dir) / f"{slug}-pr-{pr_number}.last-draft.json"
 
 
-def _backup_draft_path(cache_root: Path, repo: str, pr_number: str) -> Path:
+def _backup_draft_path(state_dir: Path, repo: str, pr_number: str) -> Path:
     slug = validators.repo_slug(repo)
-    return cache_root / "reviews" / f"{slug}-pr-{pr_number}.replaced-draft-backup.json"
+    return validators.resolve_drafts_dir(state_dir) / f"{slug}-pr-{pr_number}.replaced-draft-backup.json"
 
 
 def _normalize_comment(raw: dict[str, Any]) -> dict[str, Any]:
@@ -283,128 +283,152 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     try:
-        host = validators.validate_github_host(args.host)
-        repo = validators.validate_repo(args.repo)
+        host, repo = notify.validate_configured_target(args.host, args.repo, check_host=True)
         pr_number = validators.validate_pr_number(args.pr_number)
         review_id = validators.validate_positive_id(args.review_id, "review_id") if hasattr(args, "review_id") else ""
     except ValueError as exc:
         print(f"[pr-github] {exc}", file=sys.stderr)
         return 2
 
-    base = f"repos/{repo}/pulls/{pr_number}/reviews"
-    if args.command == "read-reviews":
-        data = _run_gh_api(host, "GET", base, paginate=True)
-        print(json.dumps(data, indent=2))
-        return 0
-    if args.command == "read-review-comments":
-        data = _run_gh_api(host, "GET", f"{base}/{review_id}/comments", paginate=True)
-        print(json.dumps(data, indent=2))
-        return 0
+    try:
+        base = f"repos/{repo}/pulls/{pr_number}/reviews"
+        if args.command == "read-reviews":
+            data = _run_gh_api(host, "GET", base, paginate=True)
+            print(json.dumps(data, indent=2))
+            return 0
+        if args.command == "read-review-comments":
+            data = _run_gh_api(host, "GET", f"{base}/{review_id}/comments", paginate=True)
+            print(json.dumps(data, indent=2))
+            return 0
 
-    review_mode = notify.load_review_mode()
-    cache_root = notify.resolve_cache_root()
-    baseline_path = _draft_baseline_path(cache_root, repo, pr_number)
-    backup_path = _backup_draft_path(cache_root, repo, pr_number)
+        review_mode = notify.load_review_mode()
+        cache_root = notify.resolve_cache_root()
+        state_dir = notify.resolve_state_dir()
+        baseline_path = _draft_baseline_path(state_dir, repo, pr_number)
+        backup_path = _backup_draft_path(state_dir, repo, pr_number)
 
-    if args.command in ("draft-create", "draft-replace"):
-        if review_mode != "draft":
-            print(f"[pr-github] Refusing {args.command}: REVIEW_MODE is {review_mode!r}, expected 'draft'.", file=sys.stderr)
-            return 3
-        try:
-            raw_payload = _load_payload_file(args.payload_file, cache_root)
-            payload = _validate_payload(raw_payload, allow_event=False)
-        except ValueError as exc:
-            print(f"[pr-github] {exc}", file=sys.stderr)
-            return 2
-
-        if args.command == "draft-replace":
-            if not baseline_path.is_file():
-                print("[pr-github] Refusing draft-replace: no saved baseline exists.", file=sys.stderr)
-                return 4
+        if args.command in ("draft-create", "draft-replace"):
+            if review_mode != "draft":
+                print(
+                    f"[pr-github] Refusing {args.command}: REVIEW_MODE is {review_mode!r}, expected 'draft'.",
+                    file=sys.stderr,
+                )
+                return 3
             try:
-                baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError, OSError) as exc:
-                print(f"[pr-github] Refusing draft-replace: unreadable baseline ({exc}).", file=sys.stderr)
-                return 4
-            if not isinstance(baseline, dict) or not isinstance(baseline.get("comments", []), list):
-                print("[pr-github] Refusing draft-replace: invalid baseline format.", file=sys.stderr)
-                return 4
+                raw_payload = _load_payload_file(args.payload_file, cache_root)
+                payload = _validate_payload(raw_payload, allow_event=False)
+            except ValueError as exc:
+                print(f"[pr-github] {exc}", file=sys.stderr)
+                return 2
 
-            current_user = _current_user_login(host)
-            remote_review = _run_gh_api(host, "GET", f"{base}/{review_id}")
-            if not isinstance(remote_review, dict) or str(remote_review.get("state", "")).upper() != "PENDING":
-                print("[pr-github] Refusing draft-replace: remote review is not PENDING.", file=sys.stderr)
-                return 4
-            remote_author = str((remote_review.get("user") or {}).get("login") or "").strip().lower()
-            if remote_author != current_user:
-                print("[pr-github] Refusing draft-replace: remote review is not authored by the current user.", file=sys.stderr)
-                return 4
-            remote_body = str(remote_review.get("body") or "")
-            if remote_body != str(baseline.get("body") or ""):
-                print("[pr-github] Refusing draft-replace: remote review body differs from saved baseline.", file=sys.stderr)
-                return 4
-
-            remote_comments = _normalize_remote_comments(
-                _run_gh_api(host, "GET", f"{base}/{review_id}/comments", paginate=True)
-            )
-            base_comments = _normalize_remote_comments(baseline.get("comments", []))
-            if remote_comments != base_comments:
-                print("[pr-github] Refusing draft-replace: remote inline comments differ from saved baseline.", file=sys.stderr)
-                return 4
-
-            old_snapshot = {
-                "body": remote_body,
-                "comments": remote_comments,
-                "commit_id": str(remote_review.get("commit_id") or baseline.get("commit_id") or ""),
-            }
-            _save_snapshot(backup_path, old_snapshot["body"], old_snapshot["comments"], commit_id=old_snapshot["commit_id"])
-            _run_gh_api(host, "DELETE", f"{base}/{review_id}")
-
-            try:
-                result = _run_gh_api(host, "POST", base, input_json=payload)
-            except Exception as post_exc:
-                print(f"[pr-github] Creating replacement draft failed: {post_exc}", file=sys.stderr)
+            if args.command == "draft-replace":
+                if not baseline_path.is_file():
+                    print("[pr-github] Refusing draft-replace: no saved baseline exists.", file=sys.stderr)
+                    return 4
                 try:
-                    restored = _restore_previous_draft(host, base, old_snapshot)
-                    _capture_and_save_baseline(host, base, baseline_path, restored, old_snapshot)
-                    print(
-                        f"[pr-github] Restored previous draft on GitHub (local backup kept at {backup_path}).",
-                        file=sys.stderr,
-                    )
-                except Exception as restore_exc:
-                    print(
-                        f"[pr-github] Failed to restore previous draft ({restore_exc}); "
-                        f"saved locally at {backup_path}.",
-                        file=sys.stderr,
-                    )
-                return 1
+                    baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError, OSError) as exc:
+                    print(f"[pr-github] Refusing draft-replace: unreadable baseline ({exc}).", file=sys.stderr)
+                    return 4
+                if not isinstance(baseline, dict) or not isinstance(baseline.get("comments", []), list):
+                    print("[pr-github] Refusing draft-replace: invalid baseline format.", file=sys.stderr)
+                    return 4
 
-            backup_path.unlink(missing_ok=True)
+                current_user = _current_user_login(host)
+                remote_review = _run_gh_api(host, "GET", f"{base}/{review_id}")
+                if not isinstance(remote_review, dict) or str(remote_review.get("state", "")).upper() != "PENDING":
+                    print("[pr-github] Refusing draft-replace: remote review is not PENDING.", file=sys.stderr)
+                    return 4
+                remote_author = str((remote_review.get("user") or {}).get("login") or "").strip().lower()
+                if remote_author != current_user:
+                    print(
+                        "[pr-github] Refusing draft-replace: remote review is not authored by the current user.",
+                        file=sys.stderr,
+                    )
+                    return 4
+                remote_body = str(remote_review.get("body") or "")
+                if remote_body != str(baseline.get("body") or ""):
+                    print(
+                        "[pr-github] Refusing draft-replace: remote review body differs from saved baseline.",
+                        file=sys.stderr,
+                    )
+                    return 4
+
+                remote_comments = _normalize_remote_comments(
+                    _run_gh_api(host, "GET", f"{base}/{review_id}/comments", paginate=True)
+                )
+                base_comments = _normalize_remote_comments(baseline.get("comments", []))
+                if remote_comments != base_comments:
+                    print(
+                        "[pr-github] Refusing draft-replace: remote inline comments differ from saved baseline.",
+                        file=sys.stderr,
+                    )
+                    return 4
+
+                old_snapshot = {
+                    "body": remote_body,
+                    "comments": remote_comments,
+                    "commit_id": str(remote_review.get("commit_id") or baseline.get("commit_id") or ""),
+                }
+                _save_snapshot(
+                    backup_path,
+                    old_snapshot["body"],
+                    old_snapshot["comments"],
+                    commit_id=old_snapshot["commit_id"],
+                )
+                _run_gh_api(host, "DELETE", f"{base}/{review_id}")
+
+                try:
+                    result = _run_gh_api(host, "POST", base, input_json=payload)
+                except (RuntimeError, json.JSONDecodeError, subprocess.TimeoutExpired, OSError) as post_exc:
+                    print(f"[pr-github] Creating replacement draft failed: {post_exc}", file=sys.stderr)
+                    try:
+                        restored = _restore_previous_draft(host, base, old_snapshot)
+                        _capture_and_save_baseline(host, base, baseline_path, restored, old_snapshot)
+                        print(
+                            f"[pr-github] Restored previous draft on GitHub (local backup kept at {backup_path}).",
+                            file=sys.stderr,
+                        )
+                    except (RuntimeError, json.JSONDecodeError, subprocess.TimeoutExpired, OSError) as restore_exc:
+                        print(
+                            f"[pr-github] Failed to restore previous draft ({restore_exc}); "
+                            f"saved locally at {backup_path}.",
+                            file=sys.stderr,
+                        )
+                    return 1
+
+                backup_path.unlink(missing_ok=True)
+                _capture_and_save_baseline(host, base, baseline_path, result, payload)
+                print(json.dumps(result, indent=2))
+                return 0
+
+            result = _run_gh_api(host, "POST", base, input_json=payload)
             _capture_and_save_baseline(host, base, baseline_path, result, payload)
             print(json.dumps(result, indent=2))
             return 0
 
-        result = _run_gh_api(host, "POST", base, input_json=payload)
-        _capture_and_save_baseline(host, base, baseline_path, result, payload)
-        print(json.dumps(result, indent=2))
-        return 0
+        if args.command == "comment":
+            if review_mode != "comment":
+                print(
+                    f"[pr-github] Refusing comment: REVIEW_MODE is {review_mode!r}, expected 'comment'.",
+                    file=sys.stderr,
+                )
+                return 3
+            try:
+                raw_payload = _load_payload_file(args.payload_file, cache_root)
+                payload = _validate_payload(raw_payload, allow_event=True)
+            except ValueError as exc:
+                print(f"[pr-github] {exc}", file=sys.stderr)
+                return 2
+            result = _run_gh_api(host, "POST", base, input_json=payload)
+            print(json.dumps(result, indent=2))
+            return 0
 
-    if args.command == "comment":
-        if review_mode != "comment":
-            print(f"[pr-github] Refusing comment: REVIEW_MODE is {review_mode!r}, expected 'comment'.", file=sys.stderr)
-            return 3
-        try:
-            raw_payload = _load_payload_file(args.payload_file, cache_root)
-            payload = _validate_payload(raw_payload, allow_event=True)
-        except ValueError as exc:
-            print(f"[pr-github] {exc}", file=sys.stderr)
-            return 2
-        result = _run_gh_api(host, "POST", base, input_json=payload)
-        print(json.dumps(result, indent=2))
-        return 0
-
-    print(f"[pr-github] Unknown command: {args.command}", file=sys.stderr)
-    return 2
+        print(f"[pr-github] Unknown command: {args.command}", file=sys.stderr)
+        return 2
+    except (RuntimeError, ValueError, json.JSONDecodeError, subprocess.TimeoutExpired, OSError) as exc:
+        print(f"[pr-github] Error: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

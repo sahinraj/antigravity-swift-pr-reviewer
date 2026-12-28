@@ -88,26 +88,35 @@ if [ "$SRC_REAL" = "$DEST_REAL" ] || [[ "$SRC_REAL" == "${DEST_REAL}/"* ]]; then
   exit 1
 fi
 
-# Honor custom CACHE_ROOT from env -> config.env -> Antigravity config.json.
+# Honor custom CACHE_ROOT and STATE_DIR from env -> config.env -> Antigravity config.json.
 CACHE_ROOT="$(
-  python3 - "$REPO_ROOT/sidecars/pr-watcher" <<'PY'
+  python3 -I - "$REPO_ROOT/sidecars/pr-watcher" <<'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
 import notify
 print(notify.resolve_cache_root())
 PY
 )"
+STATE_DIR="$(
+  python3 -I - "$REPO_ROOT/sidecars/pr-watcher" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import notify
+print(notify.resolve_state_dir())
+PY
+)"
 
 if [ "$DRY_RUN" = true ]; then
   echo "==> Dry run complete. Would install plugin to: $PLUGIN_DEST"
   echo "    Would create cache directories under: $CACHE_ROOT"
+  echo "    Would store mirrors and draft baselines under: $STATE_DIR"
   [ "$WITH_SWIFT_MASTER" = true ] && echo "    Would sync skills from sahinraj/ios-swift-master-copilot"
   [ "$HEADLESS" = true ] && echo "    Would stage launchd plist at: $PLIST_STAGE (copied to $PLIST_DEST only when WATCHED_REPOS is set)"
   exit 0
 fi
 
 echo "==> Creating isolated build/worktree cache under $CACHE_ROOT"
-mkdir -p "$CACHE_ROOT/bare" "$CACHE_ROOT/worktrees" "$CACHE_ROOT/DerivedData" "$CACHE_ROOT/logs" "$CACHE_ROOT/reviews"
+mkdir -p "$CACHE_ROOT/worktrees" "$CACHE_ROOT/DerivedData" "$CACHE_ROOT/logs" "$CACHE_ROOT/reviews" "$STATE_DIR/bare" "$STATE_DIR/drafts"
 
 echo "==> Staging plugin into temporary directory"
 mkdir -p "$PLUGINS_PARENT"
@@ -143,21 +152,21 @@ elif [ -d "$PLUGIN_DEST/skills" ]; then
   done
 fi
 
-# Inject the user's actual cache workspace URI and resolved plugin path into sidecar.json.
-python3 - "$STAGE_DIR/sidecars/pr-watcher/sidecar.json" "$CACHE_ROOT" "$PLUGIN_DEST" <<'PY'
+# Inject resolved plugin and cache paths into sidecar.json access_grants (no broad workspace_uris).
+python3 -I - "$STAGE_DIR/sidecars/pr-watcher/sidecar.json" "$CACHE_ROOT" "$PLUGIN_DEST" <<'PY'
 import json
 import sys
 from pathlib import Path
 
 sidecar_path = Path(sys.argv[1])
-cache_root = Path(sys.argv[2]).resolve()
+cache_root = str(Path(sys.argv[2]).resolve())
 plugin_dest = str(Path(sys.argv[3]).resolve())
 data = json.loads(sidecar_path.read_text(encoding="utf-8"))
 perms = data.setdefault("agent_permissions", {})
-perms["workspace_uris"] = [cache_root.as_uri()]
+perms["workspace_uris"] = []
 grants = perms.get("access_grants", [])
 perms["access_grants"] = [
-    g.replace("${PLUGIN_ROOT}", plugin_dest) if isinstance(g, str) else g
+    g.replace("${PLUGIN_ROOT}", plugin_dest).replace("${CACHE_ROOT}", cache_root) if isinstance(g, str) else g
     for g in grants
 ]
 sidecar_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
@@ -336,8 +345,10 @@ if [ "$HEADLESS" = true ]; then
 
 Headless mode setup (~/.gemini/antigravity-cli/settings.json):
   Headless \`agy -p\` does NOT use sidecar.json agent_permissions. Add these
-  scoped allow and deny rules to ~/.gemini/antigravity-cli/settings.json so
-  unattended runs use only the bundled helpers and cannot modify plugin files:
+  scoped allow and deny rules to ~/.gemini/antigravity-cli/settings.json (and
+  if upgrading from an earlier version, DELETE old broad rules such as
+  command(gh api), command(python3), command(xcodebuild), command(xcrun simctl),
+  command(swift test), and bare command(${PLUGIN_DEST}/scripts/pr-worktree.sh)):
 
   {
     "permissions": {
@@ -357,11 +368,14 @@ Headless mode setup (~/.gemini/antigravity-cli/settings.json):
         "command(python3 ${PLUGIN_DEST}/sidecars/pr-watcher/notify.py)",
         "command(python3 ${PLUGIN_DEST}/sidecars/pr-watcher/watch_prs.py --mark-reviewed)",
         "command(python3 ${PLUGIN_DEST}/sidecars/pr-watcher/watch_prs.py --heartbeat)",
+        "read_file(${CACHE_ROOT}/worktrees)",
         "write_file(${CACHE_ROOT}/reviews)"
       ],
       "deny": [
         "write_file(${PLUGIN_DEST})",
         "write_file(${CONFIG_DIR})",
+        "write_file(${STATE_DIR})",
+        "write_file(${CACHE_ROOT}/worktrees)",
         "write_file(${HOME}/.gemini/antigravity-cli/settings.json)",
         "write_file(${HOME}/.gemini/config/config.json)"
       ]

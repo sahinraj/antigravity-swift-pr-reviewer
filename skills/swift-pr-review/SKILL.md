@@ -77,7 +77,7 @@ Use the bundled `GITHUB_SCRIPT` (`scripts/pr-github.py`) with literal paths — 
     ```bash
     python3 /abs/path/to/plugins/swift-pr-reviewer/scripts/pr-github.py draft-replace <GITHUB_HOST> <REPO> <PR_NUMBER> <REVIEW_ID> --payload-file <CACHE_ROOT>/reviews/<REPO_SLUG>-pr-<PR_NUMBER>.payload.json
     ```
-    The script replaces the draft **only** when both `body` and inline `comments` match the saved `.last-draft.json` baseline verbatim; otherwise it refuses and leaves the existing draft untouched.
+    The script replaces the draft **only** when both `body` and inline `comments` match the saved `STATE_DIR/drafts/*.last-draft.json` baseline verbatim; otherwise it refuses and leaves the existing draft untouched.
   - Otherwise call:
     ```bash
     python3 /abs/path/to/plugins/swift-pr-reviewer/scripts/pr-github.py draft-create <GITHUB_HOST> <REPO> <PR_NUMBER> --payload-file <CACHE_ROOT>/reviews/<REPO_SLUG>-pr-<PR_NUMBER>.payload.json

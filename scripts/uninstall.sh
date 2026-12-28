@@ -39,7 +39,7 @@ echo "Removed plugin directory: $PLUGIN_DEST"
 if [ "${1:-}" = "--purge-cache" ]; then
   # CACHE_ROOT always resolves to a dedicated agy-pr-reviewer folder. STATE_DIR can be shared with
   # other files, so remove only the files the watcher writes, then the folder if it is empty.
-  rm -rf "$CACHE_ROOT" "$SIDECAR_DATA_DIR" "$LOG_OUT" "$LOG_ERR"
+  rm -rf "$CACHE_ROOT" "$SIDECAR_DATA_DIR" "$LOG_OUT" "$LOG_ERR" "$STATE_DIR/bare" "$STATE_DIR/drafts"
   for name in state.json meta.json review.lock; do
     rm -f "$STATE_DIR/$name" "$STATE_DIR/$name".*
   done

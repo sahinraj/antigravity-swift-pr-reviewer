@@ -22,15 +22,37 @@ class PrGithubTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.cache_root = Path(self.tmp.name) / "cache"
+        self.state_dir = Path(self.tmp.name) / "state"
         (self.cache_root / "reviews").mkdir(parents=True)
+        self.state_dir.mkdir(parents=True)
+        self._target_patch = mock.patch.object(
+            pr_github.notify, "validate_configured_target", return_value=("github.com", "acme/app")
+        )
+        self._state_patch = mock.patch.object(pr_github.notify, "resolve_state_dir", return_value=self.state_dir)
+        self._target_patch.start()
+        self._state_patch.start()
 
     def tearDown(self) -> None:
+        self._state_patch.stop()
+        self._target_patch.stop()
         self.tmp.cleanup()
 
     def _write_payload(self, name: str, payload: dict[str, object]) -> Path:
         path = self.cache_root / "reviews" / name
         path.write_text(json.dumps(payload), encoding="utf-8")
         return path
+
+    def test_refuses_unconfigured_host_or_repo_before_api_call(self) -> None:
+        self._target_patch.stop()
+        try:
+            with mock.patch.dict(
+                "os.environ", {"GITHUB_HOST": "ghe.corp.com", "WATCHED_REPOS": "acme/app"}, clear=False
+            ), mock.patch.object(pr_github, "_run_gh_api") as mocked_api:
+                self.assertEqual(pr_github.main(["read-reviews", "github.com", "acme/app", "12"]), 2)
+                self.assertEqual(pr_github.main(["read-reviews", "ghe.corp.com", "other/repo", "12"]), 2)
+                mocked_api.assert_not_called()
+        finally:
+            self._target_patch.start()
 
     def test_rejects_approve_request_changes_unknown_event_and_unknown_subcommand(self) -> None:
         approve = self._write_payload("approve.json", {"event": "APPROVE", "body": "LGTM"})
@@ -82,7 +104,8 @@ class PrGithubTests(unittest.TestCase):
             with mock.patch.object(pr_github.notify, "load_setting", return_value="draft"):
                 self.assertEqual(pr_github.main(["comment", "github.com", "acme/app", "12", "--payload-file", str(comment_payload)]), 3)
                 self.assertEqual(pr_github.main(["draft-create", "github.com", "acme/app", "12", "--payload-file", str(draft_payload)]), 0)
-                self.assertTrue((self.cache_root / "reviews" / "acme__app-pr-12.last-draft.json").is_file())
+                self.assertTrue((self.state_dir / "drafts" / "acme__app-pr-12.last-draft.json").is_file())
+                self.assertFalse((self.cache_root / "reviews" / "acme__app-pr-12.last-draft.json").exists())
 
             with mock.patch.object(pr_github.notify, "load_setting", return_value="comment"):
                 self.assertEqual(pr_github.main(["draft-create", "github.com", "acme/app", "12", "--payload-file", str(draft_payload)]), 3)
@@ -98,12 +121,10 @@ class PrGithubTests(unittest.TestCase):
         with mock.patch.object(pr_github.notify, "resolve_cache_root", return_value=self.cache_root), mock.patch.object(
             pr_github.notify, "load_setting", return_value="draft"
         ):
-            # Missing baseline must refuse.
             with mock.patch.object(pr_github, "_run_gh_api") as mocked_api:
                 self.assertEqual(pr_github.main(["draft-replace", "github.com", "acme/app", "12", "55", "--payload-file", str(updated)]), 4)
                 mocked_api.assert_not_called()
 
-            # Save baseline via draft-create (read-back returns created comment list).
             def fake_create(host: str, method: str, endpoint: str, **kwargs: object) -> object:
                 if method == "POST":
                     return {"id": 55}
@@ -114,7 +135,6 @@ class PrGithubTests(unittest.TestCase):
             with mock.patch.object(pr_github, "_run_gh_api", side_effect=fake_create):
                 self.assertEqual(pr_github.main(["draft-create", "github.com", "acme/app", "12", "--payload-file", str(initial)]), 0)
 
-            # Edited remote body must refuse without DELETE.
             def fake_edited(host: str, method: str, endpoint: str, **kwargs: object) -> object:
                 if endpoint == "user":
                     return {"login": "alice"}
@@ -127,7 +147,6 @@ class PrGithubTests(unittest.TestCase):
             with mock.patch.object(pr_github, "_run_gh_api", side_effect=fake_edited):
                 self.assertEqual(pr_github.main(["draft-replace", "github.com", "acme/app", "12", "55", "--payload-file", str(updated)]), 4)
 
-            # Matching unmodified draft owned by current user succeeds.
             calls: list[tuple[str, str]] = []
 
             def fake_matching(host: str, method: str, endpoint: str, **kwargs: object) -> object:
@@ -162,7 +181,6 @@ class PrGithubTests(unittest.TestCase):
         with mock.patch.object(pr_github.notify, "resolve_cache_root", return_value=self.cache_root), mock.patch.object(
             pr_github.notify, "load_setting", return_value="draft"
         ):
-            # Capture remote comment shape on create (where line/original_line/side are null).
             def fake_create(host: str, method: str, endpoint: str, **kwargs: object) -> object:
                 if method == "POST":
                     return {"id": 101}
@@ -176,7 +194,6 @@ class PrGithubTests(unittest.TestCase):
                     0,
                 )
 
-            # Simulate failed replacement POST after DELETE -> previous draft must be restored.
             post_calls: list[dict[str, object]] = []
 
             def fake_replace_fail_then_restore(host: str, method: str, endpoint: str, **kwargs: object) -> object:
@@ -205,7 +222,7 @@ class PrGithubTests(unittest.TestCase):
                 )
             self.assertEqual(rc, 1)
             self.assertEqual([c["body"] for c in post_calls], ["Next body", "Initial body"])
-            backup = self.cache_root / "reviews" / "acme__app-pr-12.replaced-draft-backup.json"
+            backup = self.state_dir / "drafts" / "acme__app-pr-12.replaced-draft-backup.json"
             self.assertTrue(backup.is_file())
 
     def test_read_reviews_paginates_and_invalid_review_mode_is_consistent(self) -> None:
@@ -231,6 +248,23 @@ class PrGithubTests(unittest.TestCase):
                     3,
                 )
                 mocked_api.assert_not_called()
+
+    def test_main_handles_runtime_json_and_timeout_errors_without_traceback(self) -> None:
+        import io
+        import subprocess
+        from contextlib import redirect_stderr
+
+        for exc in (
+            RuntimeError("api down"),
+            json.JSONDecodeError("bad", "{", 1),
+            subprocess.TimeoutExpired(cmd=["gh"], timeout=60),
+        ):
+            err = io.StringIO()
+            with mock.patch.object(pr_github, "_run_gh_api", side_effect=exc), redirect_stderr(err):
+                rc = pr_github.main(["read-reviews", "github.com", "acme/app", "12"])
+            self.assertEqual(rc, 1)
+            self.assertNotIn("Traceback", err.getvalue())
+            self.assertIn("[pr-github] Error:", err.getvalue())
 
 
 if __name__ == "__main__":
