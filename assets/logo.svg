@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Swift PR Auto-Reviewer logo">
+  <defs>
+    <linearGradient id="bg" x1="12" y1="12" x2="116" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10203a"/>
+      <stop offset="100%" stop-color="#070d1a"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="28" y1="28" x2="100" y2="100" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#62e6bd"/>
+      <stop offset="55%" stop-color="#63a8ff"/>
+      <stop offset="100%" stop-color="#a78bfa"/>
+    </linearGradient>
+    <linearGradient id="ring" x1="12" y1="12" x2="116" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#62e6bd" stop-opacity="0.85"/>
+      <stop offset="100%" stop-color="#63a8ff" stop-opacity="0.65"/>
+    </linearGradient>
+  </defs>
+
+  <!-- 104x104 rounded square inside 128x128 canvas (~10% transparent padding on all sides) -->
+  <rect x="12" y="12" width="104" height="104" rx="24" fill="url(#bg)" stroke="url(#ring)" stroke-width="3"/>
+
+  <!-- Pull request branch + merge node -->
+  <circle cx="44" cy="40" r="8" fill="none" stroke="#62e6bd" stroke-width="5"/>
+  <circle cx="44" cy="88" r="8" fill="none" stroke="#63a8ff" stroke-width="5"/>
+  <line x1="44" y1="48" x2="44" y2="80" stroke="#e8eefc" stroke-width="5" stroke-linecap="round"/>
+
+  <!-- Branch curve into review check node -->
+  <path d="M52 40 H68 C78 40 84 46 84 56 V62" fill="none" stroke="url(#accent)" stroke-width="5" stroke-linecap="round"/>
+
+  <!-- Checkmark badge on right representing verified review -->
+  <circle cx="84" cy="80" r="16" fill="#0f2933" stroke="#62e6bd" stroke-width="3.5"/>
+  <path d="M77 80.5 L82 85.5 L91.5 75" fill="none" stroke="#62e6bd" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

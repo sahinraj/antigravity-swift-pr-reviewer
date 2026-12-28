@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import sys
 from pathlib import Path
 
@@ -20,8 +22,39 @@ def main() -> int:
     plugin_json_path = ROOT / "plugin.json"
     assert_true(plugin_json_path.is_file(), "plugin.json missing")
     plugin = json.loads(plugin_json_path.read_text(encoding="utf-8"))
-    for key in ("name", "displayName", "version", "description", "license"):
+    for key in ("name", "displayName", "version", "description", "license", "logo"):
         assert_true(bool(plugin.get(key)), f"plugin.json missing {key}")
+    assert_true(
+        plugin.get("$schema") == "https://antigravity.google/schemas/v1/plugin.json",
+        "plugin.json must declare official Antigravity $schema URL",
+    )
+    assert_true(
+        bool(re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", str(plugin["name"]))),
+        f"plugin.json name must be lowercase kebab-case: {plugin['name']!r}",
+    )
+    display_name = str(plugin["displayName"])
+    for banned_word in ("Plugin", "MCP", "Antigravity", "Gemini", "Claude", "Cursor"):
+        assert_true(banned_word not in display_name, f"plugin.json displayName should omit {banned_word!r}")
+    assert_true(
+        len(str(plugin["description"])) <= 180,
+        f"plugin.json description too long for Marketplace cards ({len(str(plugin['description']))} chars)",
+    )
+    logo_path = ROOT / str(plugin["logo"])
+    assert_true(logo_path.is_file(), f"plugin.json logo file missing: {plugin['logo']}")
+    suggested_prompts = plugin.get("suggestedPrompts")
+    assert_true(
+        isinstance(suggested_prompts, list)
+        and 1 <= len(suggested_prompts) <= 3
+        and all(isinstance(p, str) and p.strip() for p in suggested_prompts),
+        "plugin.json suggestedPrompts must contain 1-3 non-empty strings",
+    )
+    author = plugin.get("author")
+    assert_true(
+        isinstance(author, dict) and bool(author.get("name")) and str(author.get("url", "")).startswith("https://"),
+        "plugin.json author must have name and https:// url",
+    )
+    for url_key in ("homepage", "repository"):
+        assert_true(str(plugin.get(url_key, "")).startswith("https://"), f"plugin.json {url_key} must use https://")
 
     sidecar_path = ROOT / "sidecars" / "pr-watcher" / "sidecar.json"
     assert_true(sidecar_path.is_file(), "sidecar.json missing")
@@ -166,7 +199,6 @@ def main() -> int:
 
     sync_script = (ROOT / "scripts" / "sync-swift-master-skills.sh").read_text(encoding="utf-8")
     assert_true(">/dev/null 2>&1" not in sync_script, "sync-swift-master-skills.sh must not hide git clone errors")
-    import re
     assert_true(
         re.search(r'^PINNED_REF="[0-9a-f]{40}"$', sync_script, re.MULTILINE) is not None,
         "sync-swift-master-skills.sh must define a 40-character PINNED_REF commit SHA",
@@ -231,6 +263,8 @@ def main() -> int:
         assert_true(f'"{forbidden}"' not in readme_text, f"README.md contains broad/forbidden grant: {forbidden}")
 
     for rel in (
+        "assets/logo.svg",
+        "CHANGELOG.md",
         "mcp_config.json",
         "rules/AGENTS.md",
         "docs/index.html",
@@ -254,6 +288,9 @@ def main() -> int:
         "sidecars/pr-watcher/notify.py",
     ):
         assert_true((ROOT / rel).is_file(), f"required file missing: {rel}")
+
+    for script in sorted((ROOT / "scripts").glob("*.sh")) + sorted((ROOT / "scripts").glob("*.py")):
+        assert_true(os.access(script, os.X_OK), f"script must be executable (0755): {script.relative_to(ROOT)}")
 
     print("[ok] All plugin manifests, sidecar schema, frontmatter, guardrails, and required files validated.")
     return 0

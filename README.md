@@ -260,8 +260,10 @@ python3 ~/.gemini/config/plugins/swift-pr-reviewer/sidecars/pr-watcher/notify.py
 
 ```text
 antigravity-swift-pr-reviewer/
-├── plugin.json                                     # Antigravity plugin manifest
+├── plugin.json                                     # Antigravity plugin manifest ($schema, logo, suggestedPrompts)
 ├── mcp_config.json                                 # Local stdio MCP App registration (settings panel)
+├── assets/logo.svg                                 # 1:1 Marketplace icon (light & dark theme safe)
+├── CHANGELOG.md                                    # Release notes (Keep a Changelog)
 ├── SECURITY.md                                     # Security policy & reporting instructions
 ├── rules/AGENTS.md                                 # Principal Engineer tone & hard guardrails
 ├── agents/swift-pr-reviewer.md                     # Custom reviewer agent
