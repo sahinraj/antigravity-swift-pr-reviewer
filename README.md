@@ -130,6 +130,12 @@ cd antigravity-swift-pr-reviewer
 5. Check **Automations → Swift PR Auto-Reviewer** to confirm the hourly sidecar is active (plugin-bundled sidecar scripts don't show a **Run Now** button; test immediately with `watch_prs.py --mode sidecar --dry-run` or by running `/swift-pr-review review ORG/REPO#PR in dry-run mode` in a New Conversation). Sidecar logs are stored under `~/.gemini/antigravity/sidecar_data/swift-pr-reviewer/pr-watcher/logs/`.
 6. In **Settings → General → Application**, enable **Prevent sleep** and **Keep in menu bar** so hourly checks fire even when app windows are closed.
 
+### Changing Settings Live (While Enabled)
+You don't need to disable and re-enable the plugin to toggle settings:
+- **Interactive UI panel (MCP App):** Run `/swift-pr-config` and ask to open the settings panel (or launch **PR Reviewer Settings** from the Plugins / side panel menu in Antigravity App; if using the Knowledge Work layout, switch **Settings → General → Interface Layout** to **Software Engineering**). Toggle `REVIEW_MODE` (`dry-run` / `draft` / `comment`), `NOTIFY_CHANNEL`, `INCLUDE_DRAFTS`, repo/build/timeout fields, reset tracked PRs, or send a test notification.
+- **Chat skill (`/swift-pr-config`):** Ask in chat, e.g. `/swift-pr-config set REVIEW_MODE=draft NOTIFY_CHANNEL=macos,teams` or `reset PR org/repo#42`.
+- All changes are validated and saved atomically to `~/.config/swift-pr-reviewer/config.env` (mode `600`), never echoing `WEBHOOK_URL`, and apply immediately on the next run. Neither the MCP server nor `scripts/pr-config.py` is granted in `sidecar.json`, so unattended PR reviews cannot alter their own settings.
+
 ---
 
 ## Configuration Reference

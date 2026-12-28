@@ -1,0 +1,520 @@
+#!/usr/bin/env python3
+"""Validated configuration and state helper for Swift PR Auto-Reviewer.
+
+Reads effective settings from environment -> config.env -> Antigravity config.json,
+writes user overrides atomically to config.env (mode 0600, preserving symlinks),
+and never prints WEBHOOK_URL values back in output.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+WATCHER_DIR = Path(__file__).resolve().parents[1] / "sidecars" / "pr-watcher"
+if str(WATCHER_DIR) not in sys.path:
+    sys.path.insert(0, str(WATCHER_DIR))
+
+import notify  # noqa: E402
+import validators  # noqa: E402
+import watch_prs  # noqa: E402
+
+ALLOWED_REVIEW_MODES = ("dry-run", "draft", "comment")
+ALLOWED_CHANNELS = ("macos", "slack", "teams")
+_GH_LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
+_PR_KEY_RE = re.compile(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)$")
+
+SECRET_KEYS = frozenset({"WEBHOOK_URL"})
+ALLOWED_KEYS = (
+    "REVIEW_MODE",
+    "NOTIFY_CHANNEL",
+    "WEBHOOK_URL",
+    "INCLUDE_DRAFTS",
+    "WATCHED_REPOS",
+    "GITHUB_HOST",
+    "GITHUB_USERNAME",
+    "TRUSTED_AUTHORS",
+    "XCODE_SCHEME",
+    "SIMULATOR_NAME",
+    "MAX_PRS_PER_RUN",
+    "BUILD_TIMEOUT_MINUTES",
+    "REVIEW_TIMEOUT_MINUTES",
+    "GH_TIMEOUT_SECONDS",
+)
+ALLOWED_KEYS_SET = frozenset(ALLOWED_KEYS)
+
+DEFAULTS: dict[str, str] = {
+    "REVIEW_MODE": "draft",
+    "NOTIFY_CHANNEL": "macos",
+    "WEBHOOK_URL": "",
+    "INCLUDE_DRAFTS": "false",
+    "WATCHED_REPOS": "",
+    "GITHUB_HOST": "github.com",
+    "GITHUB_USERNAME": "",
+    "TRUSTED_AUTHORS": "",
+    "XCODE_SCHEME": "",
+    "SIMULATOR_NAME": "",
+    "MAX_PRS_PER_RUN": "1",
+    "BUILD_TIMEOUT_MINUTES": "180",
+    "REVIEW_TIMEOUT_MINUTES": "45",
+    "GH_TIMEOUT_SECONDS": "60",
+}
+
+
+def _check_safe_value(key: str, value: str) -> None:
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError(f"{key} must not contain control characters or newlines.")
+    if '"' in value:
+        # Reject double quotes to keep _parse_env_file round-trips lossless.
+        raise ValueError(f"{key} must not contain double quotes.")
+
+
+def _validate_int_range(key: str, raw: str, *, minimum: int, maximum: int) -> str:
+    stripped = raw.strip()
+    if not stripped.isdigit():
+        raise ValueError(f"{key} must be an integer between {minimum} and {maximum}.")
+    num = int(stripped)
+    if num < minimum or num > maximum:
+        raise ValueError(f"{key} must be between {minimum} and {maximum}.")
+    return str(num)
+
+
+def _validate_login_list(key: str, raw: str, *, single: bool = False) -> str:
+    stripped = raw.strip()
+    if not stripped or stripped.lower() == "(none)":
+        return ""
+    items = [stripped] if single else [part.strip() for part in stripped.split(",") if part.strip()]
+    cleaned: list[str] = []
+    for item in items:
+        login = item.lstrip("@").strip()
+        if not login or login.lower() == "(none)":
+            continue
+        if not _GH_LOGIN_RE.match(login):
+            raise ValueError(f"{key} contains an invalid GitHub handle: {item!r}.")
+        cleaned.append(login)
+    return ",".join(cleaned)
+
+
+def validate_setting(key: str, raw_value: Any) -> str:
+    """Validate and normalize one allowed setting key/value pair."""
+    norm_key = str(key).strip().upper()
+    if norm_key not in ALLOWED_KEYS_SET:
+        raise ValueError(f"Unsupported setting key: {key!r}.")
+    if raw_value is None:
+        raw = ""
+    elif isinstance(raw_value, bool):
+        raw = "true" if raw_value else "false"
+    else:
+        raw = str(raw_value)
+
+    _check_safe_value(norm_key, raw)
+    stripped = raw.strip()
+
+    if norm_key == "REVIEW_MODE":
+        val = stripped.lower()
+        if val not in ALLOWED_REVIEW_MODES:
+            raise ValueError(f"REVIEW_MODE must be one of: {', '.join(ALLOWED_REVIEW_MODES)}.")
+        return val
+
+    if norm_key == "NOTIFY_CHANNEL":
+        parts = [p.strip().lower() for p in stripped.split(",") if p.strip()]
+        if not parts:
+            raise ValueError("NOTIFY_CHANNEL must include at least one of: macos, slack, teams.")
+        bad = [p for p in parts if p not in ALLOWED_CHANNELS]
+        if bad:
+            raise ValueError(f"NOTIFY_CHANNEL contains unsupported channel(s): {', '.join(bad)}.")
+        deduped: list[str] = []
+        for ch in parts:
+            if ch not in deduped:
+                deduped.append(ch)
+        return ",".join(deduped)
+
+    if norm_key == "WEBHOOK_URL":
+        if not stripped or stripped.lower() == "(none)":
+            return ""
+        if any(ch.isspace() for ch in stripped):
+            raise ValueError("WEBHOOK_URL must not contain whitespace.")
+        if not stripped.startswith(("https://", "http://")):
+            raise ValueError("WEBHOOK_URL must start with https:// or http://.")
+        return stripped
+
+    if norm_key == "INCLUDE_DRAFTS":
+        val = stripped.lower()
+        if val in ("true", "1", "yes"):
+            return "true"
+        if val in ("false", "0", "no", ""):
+            return "false"
+        raise ValueError("INCLUDE_DRAFTS must be 'true' or 'false'.")
+
+    if norm_key == "WATCHED_REPOS":
+        parts = [p.strip() for p in stripped.split(",") if p.strip()]
+        if not parts:
+            return ""
+        return ",".join(validators.validate_repo(p) for p in parts)
+
+    if norm_key == "GITHUB_HOST":
+        return validators.validate_github_host(stripped or "github.com")
+
+    if norm_key == "GITHUB_USERNAME":
+        return _validate_login_list(norm_key, stripped, single=True)
+
+    if norm_key == "TRUSTED_AUTHORS":
+        return _validate_login_list(norm_key, stripped, single=False)
+
+    if norm_key == "XCODE_SCHEME":
+        if not stripped or stripped.lower() in ("auto", "(none)"):
+            return ""
+        return validators.validate_scheme(stripped)
+
+    if norm_key == "SIMULATOR_NAME":
+        if not stripped or stripped.lower() in ("auto", "(none)"):
+            return ""
+        if "," in stripped or len(stripped) > 120:
+            raise ValueError("SIMULATOR_NAME must be a single simulator name up to 120 characters.")
+        return stripped
+
+    if norm_key == "MAX_PRS_PER_RUN":
+        return _validate_int_range(norm_key, stripped, minimum=1, maximum=10)
+
+    if norm_key in ("BUILD_TIMEOUT_MINUTES", "REVIEW_TIMEOUT_MINUTES"):
+        return _validate_int_range(norm_key, stripped, minimum=1, maximum=1440)
+
+    if norm_key == "GH_TIMEOUT_SECONDS":
+        return _validate_int_range(norm_key, stripped, minimum=5, maximum=600)
+
+    raise ValueError(f"Unsupported setting key: {key!r}.")
+
+
+def _resolve_source(key: str, env_vals: dict[str, str], agy_vals: dict[str, str]) -> str:
+    if key == "WATCHED_REPOS":
+        for src_name, candidate in (
+            ("env", os.environ.get(key, "")),
+            ("config.env", env_vals.get(key, "")),
+            ("config.json", agy_vals.get(key, "")),
+        ):
+            stripped = candidate.strip()
+            if stripped and not notify.is_placeholder_repos(stripped):
+                return src_name
+        return "default"
+
+    if key in os.environ and os.environ[key] != "" and not notify._is_unset_sentinel(key, os.environ[key]):
+        return "env"
+    legacy_unconfigured = notify.is_placeholder_repos(env_vals.get("WATCHED_REPOS", ""))
+    if key in env_vals and env_vals[key] != "":
+        if not (legacy_unconfigured and env_vals[key] == notify.LEGACY_V1_DEFAULTS.get(key)):
+            if not notify._is_unset_sentinel(key, env_vals[key]):
+                return "config.env"
+    if key in agy_vals and agy_vals[key] != "" and not notify._is_unset_sentinel(key, agy_vals[key]):
+        return "config.json"
+    return "default"
+
+
+def get_snapshot(
+    *,
+    config_env_path: Path | None = None,
+    agy_config_path: Path | None = None,
+    state_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Return masked settings, their sources, and tracked PR state entries."""
+    env_path = config_env_path if config_env_path is not None else notify.CONFIG_ENV_PATH
+    agy_path = agy_config_path if agy_config_path is not None else notify.AGY_CONFIG_PATH
+    env_vals = notify._parse_env_file(env_path)
+    agy_vals = notify._load_agy_sidecar_args(agy_path)
+
+    orig_env, orig_agy = notify.CONFIG_ENV_PATH, notify.AGY_CONFIG_PATH
+    notify.CONFIG_ENV_PATH = env_path
+    notify.AGY_CONFIG_PATH = agy_path
+    try:
+        settings: dict[str, str] = {}
+        sources: dict[str, str] = {}
+        webhook_configured = False
+        for key in ALLOWED_KEYS:
+            val = notify.load_setting(key, DEFAULTS[key])
+            sources[key] = _resolve_source(key, env_vals, agy_vals)
+            if key in SECRET_KEYS:
+                webhook_configured = bool(val.strip())
+                settings[key] = ""
+            else:
+                settings[key] = val
+        resolved_state_dir = state_dir if state_dir is not None else notify.resolve_state_dir()
+    finally:
+        notify.CONFIG_ENV_PATH = orig_env
+        notify.AGY_CONFIG_PATH = orig_agy
+
+    state_entries = list_tracked_prs(resolved_state_dir)
+    return {
+        "settings": settings,
+        "sources": sources,
+        "webhook_configured": webhook_configured,
+        "config_env_path": str(env_path),
+        "state_dir": str(resolved_state_dir),
+        "tracked_prs": state_entries,
+    }
+
+
+def list_tracked_prs(state_dir: Path) -> list[dict[str, Any]]:
+    state_path = state_dir / "state.json"
+    state = watch_prs.load_state(state_path, backup_corrupt=False)
+    items: list[dict[str, Any]] = []
+    for pr_key, entry in state.items():
+        if not isinstance(entry, dict):
+            continue
+        items.append(
+            {
+                "pr_key": pr_key,
+                "head_sha": str(entry.get("head_sha", "")),
+                "status": str(entry.get("status", "")),
+                "pr_state": str(entry.get("pr_state", "OPEN")),
+                "attempts": watch_prs._safe_int(entry.get("attempts"), 0),
+                "updated_at": watch_prs._safe_int(entry.get("updated_at"), 0),
+            }
+        )
+    items.sort(key=lambda item: (-item["updated_at"], item["pr_key"]))
+    return items
+
+
+def _write_env_updates(
+    updates: dict[str, str],
+    *,
+    unset_keys: set[str] | None = None,
+    config_env_path: Path | None = None,
+) -> Path:
+    env_path = config_env_path if config_env_path is not None else notify.CONFIG_ENV_PATH
+    target_path = env_path.resolve() if env_path.exists() or env_path.is_symlink() else env_path
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    remove_set = unset_keys or set()
+
+    existing_lines: list[str] = []
+    if target_path.is_file():
+        existing_lines = target_path.read_text(encoding="utf-8").splitlines(keepends=True)
+
+    written: set[str] = set()
+    new_lines: list[str] = []
+    for line in existing_lines:
+        stripped = line.strip()
+        matched_key = ""
+        if stripped and not stripped.startswith("#"):
+            body = stripped[len("export "):].strip() if stripped.startswith("export ") else stripped
+            if "=" in body:
+                candidate = body.split("=", 1)[0].strip()
+                if candidate in updates or candidate in remove_set:
+                    matched_key = candidate
+        if matched_key:
+            if matched_key in remove_set:
+                continue
+            new_lines.append(f'{matched_key}="{updates[matched_key]}"\n')
+            written.add(matched_key)
+        else:
+            new_lines.append(line if line.endswith("\n") else f"{line}\n")
+
+    if not new_lines:
+        new_lines.append("# Swift PR Auto-Reviewer configuration (parsed as data; mode 600)\n")
+    for key, val in updates.items():
+        if key not in written:
+            new_lines.append(f'{key}="{val}"\n')
+
+    fd, tmp_name = tempfile.mkstemp(prefix=f"{target_path.name}.", suffix=".tmp", dir=str(target_path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.writelines(new_lines)
+        os.chmod(tmp_name, 0o600)
+        Path(tmp_name).replace(target_path)
+    except Exception:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+    return target_path
+
+
+def apply_updates(
+    raw_updates: dict[str, Any],
+    *,
+    config_env_path: Path | None = None,
+) -> dict[str, str]:
+    """Validate and atomically save allowed settings to config.env."""
+    if not isinstance(raw_updates, dict) or not raw_updates:
+        raise ValueError("Provide at least one setting to update.")
+    validated: dict[str, str] = {}
+    for key, val in raw_updates.items():
+        norm_key = str(key).strip().upper()
+        # Treat blank WEBHOOK_URL as no-op when sent by UI forms unless explicitly unset.
+        validated[norm_key] = validate_setting(norm_key, val)
+    _write_env_updates(validated, config_env_path=config_env_path)
+    return validated
+
+
+def unset_settings(keys: list[str], *, config_env_path: Path | None = None) -> list[str]:
+    norm_keys: list[str] = []
+    for raw in keys:
+        key = str(raw).strip().upper()
+        if key not in ALLOWED_KEYS_SET:
+            raise ValueError(f"Unsupported setting key: {raw!r}.")
+        if key not in norm_keys:
+            norm_keys.append(key)
+    if not norm_keys:
+        raise ValueError("Provide at least one setting key to unset.")
+    _write_env_updates({}, unset_keys=set(norm_keys), config_env_path=config_env_path)
+    return norm_keys
+
+
+def reset_pr_state(pr_key: str, *, state_dir: Path | None = None) -> bool:
+    match = _PR_KEY_RE.match(pr_key.strip())
+    if not match:
+        raise ValueError("PR key must be in owner/repo#number format.")
+    clean_key = f"{match.group(1)}#{match.group(2)}"
+    resolved_dir = state_dir if state_dir is not None else notify.resolve_state_dir()
+    state_path = resolved_dir / "state.json"
+    if not state_path.is_file():
+        return False
+    with watch_prs._lock_guard(state_path):
+        latest = watch_prs.load_state(state_path, backup_corrupt=False)
+        if clean_key not in latest:
+            return False
+        del latest[clean_key]
+        watch_prs.save_state(state_path, latest)
+    return True
+
+
+def send_test_notification(
+    repo: str = "",
+    *,
+    config_env_path: Path | None = None,
+    agy_config_path: Path | None = None,
+) -> dict[str, Any]:
+    env_path = config_env_path if config_env_path is not None else notify.CONFIG_ENV_PATH
+    agy_path = agy_config_path if agy_config_path is not None else notify.AGY_CONFIG_PATH
+    orig_env, orig_agy = notify.CONFIG_ENV_PATH, notify.AGY_CONFIG_PATH
+    notify.CONFIG_ENV_PATH = env_path
+    notify.AGY_CONFIG_PATH = agy_path
+    try:
+        host = notify.load_setting("GITHUB_HOST", "github.com").strip() or "github.com"
+        watched = [r.strip() for r in notify.load_watched_repos().split(",") if r.strip()]
+        target_repo = repo.strip() or (watched[0] if watched else "")
+        if not target_repo:
+            raise ValueError("WATCHED_REPOS is not configured yet.")
+        clean_host, clean_repo = notify.validate_configured_target(host, target_repo, check_host=True)
+        channel_str = notify.load_setting("NOTIFY_CHANNEL", "macos")
+        webhook_url = notify.load_setting("WEBHOOK_URL", "")
+        channels = [c.strip() for c in channel_str.split(",") if c.strip()]
+        results = notify.dispatch(
+            channels=channels,
+            status="clean",
+            repo=clean_repo,
+            pr="1",
+            title="Live Settings Test",
+            url=f"https://{clean_host}/{clean_repo}/pull/1",
+            summary="Notification check from Swift PR Auto-Reviewer settings.",
+            webhook_url=webhook_url,
+        )
+        return {"repo": clean_repo, "channels": results, "ok": any(results.values())}
+    finally:
+        notify.CONFIG_ENV_PATH = orig_env
+        notify.AGY_CONFIG_PATH = orig_agy
+
+
+def format_snapshot_text(snap: dict[str, Any]) -> str:
+    lines = ["Swift PR Auto-Reviewer settings (effective):"]
+    settings = snap["settings"]
+    sources = snap["sources"]
+    for key in ALLOWED_KEYS:
+        if key in SECRET_KEYS:
+            display = "(configured)" if snap.get("webhook_configured") else "(not set)"
+        else:
+            display = settings.get(key, "") or "(unset)"
+        lines.append(f"- {key}: {display} [{sources.get(key, 'default')}]")
+    tracked = snap.get("tracked_prs") or []
+    if tracked:
+        lines.append("")
+        lines.append(f"Tracked PRs ({len(tracked)}):")
+        for item in tracked[:15]:
+            sha = item["head_sha"][:7] if item["head_sha"] else "-"
+            lines.append(f"- {item['pr_key']} @ {sha} ({item['status'] or item['pr_state']})")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Live settings helper for Swift PR Auto-Reviewer.")
+    parser.add_argument("--json", action="store_true", help="Emit JSON output")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("show", help="Show effective settings (WEBHOOK_URL masked)")
+
+    p_set = sub.add_parser("set", help="Set one or more KEY=VALUE overrides in config.env")
+    p_set.add_argument("pairs", nargs="+", help="KEY=VALUE pairs")
+
+    p_unset = sub.add_parser("unset", help="Remove one or more key overrides from config.env")
+    p_unset.add_argument("keys", nargs="+", help="Setting keys")
+
+    sub.add_parser("list-state", help="List tracked PR entries in state.json")
+
+    p_reset = sub.add_parser("reset-pr", help="Remove a PR entry from state.json so it can be re-reviewed")
+    p_reset.add_argument("pr_key", help="PR identifier in owner/repo#number format")
+
+    p_notify = sub.add_parser("test-notify", help="Send a test notification using current settings")
+    p_notify.add_argument("--repo", default="", help="Optional repo from WATCHED_REPOS")
+
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "show":
+            snap = get_snapshot()
+            print(json.dumps(snap, indent=2) if args.json else format_snapshot_text(snap))
+            return 0
+        if args.command == "set":
+            updates: dict[str, str] = {}
+            for pair in args.pairs:
+                if "=" not in pair:
+                    raise ValueError(f"Expected KEY=VALUE, got {pair!r}.")
+                key, val = pair.split("=", 1)
+                updates[key] = val
+            saved = apply_updates(updates)
+            snap = get_snapshot()
+            if args.json:
+                print(json.dumps({"updated": sorted(saved.keys()), **snap}, indent=2))
+            else:
+                print(f"Updated: {', '.join(sorted(saved.keys()))}")
+                print(format_snapshot_text(snap))
+            return 0
+        if args.command == "unset":
+            removed = unset_settings(args.keys)
+            snap = get_snapshot()
+            if args.json:
+                print(json.dumps({"unset": removed, **snap}, indent=2))
+            else:
+                print(f"Removed override(s): {', '.join(removed)}")
+                print(format_snapshot_text(snap))
+            return 0
+        if args.command == "list-state":
+            entries = list_tracked_prs(notify.resolve_state_dir())
+            if args.json:
+                print(json.dumps(entries, indent=2))
+            elif not entries:
+                print("No tracked PRs in state.json.")
+            else:
+                for item in entries:
+                    sha = item["head_sha"][:7] if item["head_sha"] else "-"
+                    print(f"{item['pr_key']} @ {sha} ({item['status'] or item['pr_state']})")
+            return 0
+        if args.command == "reset-pr":
+            removed = reset_pr_state(args.pr_key)
+            if args.json:
+                print(json.dumps({"pr_key": args.pr_key, "removed": removed}))
+            else:
+                print(f"{'Removed' if removed else 'Not found:'} {args.pr_key}")
+            return 0 if removed else 1
+        if args.command == "test-notify":
+            res = send_test_notification(args.repo)
+            print(json.dumps(res, indent=2) if args.json else f"Test notification ({res['repo']}): {res['channels']}")
+            return 0 if res["ok"] else 1
+    except (ValueError, RuntimeError, OSError) as exc:
+        print(f"[pr-config] {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
