@@ -1,7 +1,7 @@
 {
   "name": "swift-pr-reviewer",
   "displayName": "Swift PR Auto-Reviewer",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Automated Principal-level iOS & Swift pull request reviewer for Google Antigravity on macOS. Polls watched repositories hourly at zero LLM token cost, checks out PRs into isolated git worktrees, builds and runs unit tests, posts polite actionable feedback, and notifies you when a PR is ready for manual review.",
   "author": {
     "name": "Sahin Nisar Raj",
