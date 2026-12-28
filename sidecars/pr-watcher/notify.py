@@ -136,7 +136,10 @@ def load_watched_repos() -> str:
 
 
 def load_setting(key: str, default: str = "") -> str:
-    """Resolve a setting: environment -> config.env -> Antigravity config.json (skipping empty/sentinel values)."""
+    """Resolve a setting: environment -> config.env -> Antigravity config.json.
+
+    Empty values are skipped. An explicit "(none)" or "auto" stops the lookup, so it can clear a lower-priority value.
+    """
     if key == "WATCHED_REPOS":
         return load_watched_repos() or default
     if key in os.environ and os.environ[key] != "":
@@ -146,8 +149,7 @@ def load_setting(key: str, default: str = "") -> str:
     if key in env_vals and env_vals[key] != "":
         # Ignore unmodified v1.0.0 template defaults when config.env still has placeholder repos.
         if not (legacy_unconfigured and env_vals[key] == LEGACY_V1_DEFAULTS.get(key)):
-            if not _is_unset_sentinel(key, env_vals[key]):
-                return env_vals[key]
+            return default if _is_unset_sentinel(key, env_vals[key]) else env_vals[key]
     agy_vals = _load_agy_sidecar_args(AGY_CONFIG_PATH)
     if key in agy_vals and agy_vals[key] != "":
         if not _is_unset_sentinel(key, agy_vals[key]):
@@ -349,6 +351,11 @@ def build_teams_payload(heading: str, body: str, url: str, status: str) -> dict[
     }
 
 
+def _run_quietly(cmd: list[str]) -> bool:
+    """Run a notifier without sharing stdin/stdout, which carry JSON-RPC when the settings server calls us."""
+    return subprocess.run(cmd, check=False, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL).returncode == 0
+
+
 def send_macos(heading: str, body: str, url: str) -> bool:
     """Send a native macOS notification banner."""
     if sys.platform != "darwin":
@@ -360,7 +367,7 @@ def send_macos(heading: str, body: str, url: str) -> bool:
         cmd = [notifier, "-title", heading, "-message", body, "-sound", "default"]
         if _is_http_url(url):
             cmd.extend(["-open", url])
-        return subprocess.run(cmd, check=False).returncode == 0
+        return _run_quietly(cmd)
 
     osascript = shutil.which("osascript")
     if not osascript:
@@ -371,7 +378,7 @@ def send_macos(heading: str, body: str, url: str) -> bool:
         f'display notification "{escape_applescript_string(body)}" '
         f'with title "{escape_applescript_string(heading)}" sound name "default"'
     )
-    return subprocess.run([osascript, "-e", script], check=False).returncode == 0
+    return _run_quietly([osascript, "-e", script])
 
 
 def post_webhook(webhook_url: str, payload: dict[str, Any]) -> bool:

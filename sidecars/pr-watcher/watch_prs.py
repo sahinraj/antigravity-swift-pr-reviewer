@@ -54,6 +54,7 @@ DEFAULT_POLL_ERROR_COOLDOWN_SECONDS = 6 * 3600
 CLOSED_RECHECK_WINDOW_SECONDS = 7 * 86400
 REVIEW_REQUEST_LIMIT = 100  # gh defaults to 30
 SIGNAL_POLL_SECONDS = 0.2
+UNATTENDED_ENV = "SWIFT_PR_REVIEWER_UNATTENDED"
 
 
 @dataclass(frozen=True)
@@ -839,6 +840,7 @@ def invoke_headless_agent(
     if cache_root:
         # Pass the resolved cache folder to the agent subprocess.
         env["CACHE_ROOT"] = str(cache_root)
+    env[UNATTENDED_ENV] = "1"  # pr-config.py and the settings server are read-only during automated reviews.
 
     print_timeout = f"{max(1, int(timeout_minutes))}m"
     hard_timeout = (

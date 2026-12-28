@@ -74,6 +74,7 @@
     label.field { display: flex; flex-direction: column; gap: 4px; }
     .field-label { font-size: 12px; color: var(--text); font-weight: 500; display: flex; justify-content: space-between; gap: 6px; }
     .source { font-size: 10px; color: var(--muted); font-weight: 400; }
+    .source button { font: inherit; color: inherit; background: none; border: 0; padding: 0; text-decoration: underline; cursor: pointer; }
     input[type="text"], input[type="password"], input[type="number"] {
       width: 100%;
       padding: 7px 9px;
@@ -274,6 +275,7 @@
       let webhookConfigured = false;
       let initialized = false;
       let gotToolResult = false;
+      let loadedForm = {};
 
       const TEXT_KEYS = [
         "WATCHED_REPOS", "GITHUB_HOST", "GITHUB_USERNAME", "TRUSTED_AUTHORS",
@@ -379,6 +381,34 @@
         wrap.appendChild(table);
       }
 
+      function readForm() {
+        const form = {
+          REVIEW_MODE: selectedMode,
+          NOTIFY_CHANNEL: ["macos", "slack", "teams"].filter(
+            (ch) => document.getElementById("ch-" + ch).checked
+          ).join(","),
+          INCLUDE_DRAFTS: document.getElementById("INCLUDE_DRAFTS").checked ? "true" : "false"
+        };
+        TEXT_KEYS.forEach((key) => {
+          form[key] = document.getElementById(key).value.trim();
+        });
+        return form;
+      }
+
+      function renderSource(key, source) {
+        const badge = document.getElementById("src-" + key);
+        if (!badge) return;
+        badge.textContent = source;
+        if (source !== "config.env") return;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.textContent = "undo";
+        btn.title = "Remove this override and use the App setup value or default";
+        btn.setAttribute("aria-label", "Remove the " + key + " override");
+        btn.addEventListener("click", () => removeOverride(key));
+        badge.append(" · ", btn);
+      }
+
       function renderSnapshot(snap) {
         if (!snap || !snap.settings) return;
         const s = snap.settings;
@@ -399,10 +429,8 @@
           const el = document.getElementById(key);
           if (el) el.value = s[key] || "";
         });
-        Object.keys(src).forEach((key) => {
-          const badge = document.getElementById("src-" + key);
-          if (badge) badge.textContent = src[key];
-        });
+        loadedForm = readForm();
+        Object.keys(src).forEach((key) => renderSource(key, src[key]));
         renderTracked(snap.tracked_prs || []);
         notifySize();
       }
@@ -428,26 +456,26 @@
       }
 
       async function save() {
-        const channels = ["macos", "slack", "teams"].filter(
-          (ch) => document.getElementById("ch-" + ch).checked
-        );
-        const updates = {
-          REVIEW_MODE: selectedMode,
-          NOTIFY_CHANNEL: channels.join(","),
-          INCLUDE_DRAFTS: document.getElementById("INCLUDE_DRAFTS").checked ? "true" : "false"
-        };
-        TEXT_KEYS.forEach((key) => {
-          updates[key] = document.getElementById(key).value.trim();
+        // Send only what changed, so untouched settings keep following the App setup dialog.
+        const form = readForm();
+        const updates = {};
+        Object.keys(form).forEach((key) => {
+          if (form[key] !== loadedForm[key]) updates[key] = form[key];
         });
         const newWebhook = document.getElementById("WEBHOOK_URL").value.trim();
         if (newWebhook) {
           updates.WEBHOOK_URL = newWebhook;
         }
+        if (Object.keys(updates).length === 0) {
+          setStatus("Nothing to save.", "info");
+          return;
+        }
         setStatus("Saving…", "info");
         try {
           const out = await callTool("update_settings", { updates });
           renderSnapshot(out.structured);
-          setStatus("Saved to config.env (mode 600).", "ok");
+          const warning = out.structured && out.structured.warning;
+          setStatus(warning || "Saved to config.env (mode 600).", warning ? "err" : "ok");
         } catch (err) {
           setStatus(err.message || String(err), "err");
         }
@@ -458,7 +486,19 @@
         try {
           const out = await callTool("update_settings", { updates: { WEBHOOK_URL: "" } });
           renderSnapshot(out.structured);
-          setStatus("Cleared WEBHOOK_URL.", "ok");
+          const warning = out.structured && out.structured.warning;
+          setStatus(warning || "Cleared WEBHOOK_URL.", warning ? "err" : "ok");
+        } catch (err) {
+          setStatus(err.message || String(err), "err");
+        }
+      }
+
+      async function removeOverride(key) {
+        setStatus("Removing the " + key + " override…", "info");
+        try {
+          const out = await callTool("unset_settings", { keys: [key] });
+          renderSnapshot(out.structured);
+          setStatus("Removed the " + key + " override.", "ok");
         } catch (err) {
           setStatus(err.message || String(err), "err");
         }
@@ -524,7 +564,7 @@
 
       request("ui/initialize", {
         protocolVersion: "2026-01-26",
-        appInfo: { name: "swift-pr-reviewer-settings", version: "1.1.0" },
+        appInfo: { name: "swift-pr-reviewer-settings", version: "__PLUGIN_VERSION__" },
         appCapabilities: {}
       }).then((result) => {
         initialized = true;

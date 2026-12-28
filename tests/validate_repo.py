@@ -144,6 +144,13 @@ def main() -> int:
         "mcp_config.json settings server must launch ${PLUGIN_ROOT}/scripts/pr-config-mcp.py",
     )
 
+    readme_text = (ROOT / "README.md").read_text(encoding="utf-8")
+    installer_text = (ROOT / "install.sh").read_text(encoding="utf-8")
+    for doc_name, doc_text in (("README.md", readme_text), ("install.sh", installer_text)):
+        deny_rules = doc_text.split('"deny": [', 1)[-1].split("]", 1)[0]
+        assert_true("mcp(swift-pr-reviewer_settings/*)" in deny_rules, f"{doc_name} deny rules must cover the settings server")
+        assert_true("scripts/pr-config.py)" in deny_rules, f"{doc_name} deny rules must cover pr-config.py")
+
     config_skill_md = ROOT / "skills" / "swift-pr-config" / "SKILL.md"
     assert_true(config_skill_md.is_file(), "skills/swift-pr-config/SKILL.md missing")
     config_skill_text = config_skill_md.read_text(encoding="utf-8")

@@ -190,6 +190,8 @@ class NotifyTests(unittest.TestCase):
             ), mock.patch.object(notify.subprocess, "run", return_value=mock.Mock(returncode=0)) as mocked_run:
                 self.assertTrue(notify.send_macos("Heading", "Body", url))
                 self.assertEqual("-open" in mocked_run.call_args.args[0], expected)
+                # stdout carries JSON-RPC when the settings server sends the notification.
+                self.assertEqual(mocked_run.call_args.kwargs["stdout"], notify.subprocess.DEVNULL)
 
     def test_positive_ids_accept_64_bit_values(self) -> None:
         for value in ("1", "12345678901", "9" * 19):
@@ -375,6 +377,7 @@ class WatchPrsTests(unittest.TestCase):
             self.assertTrue(kwargs["start_new_session"])
             self.assertEqual(kwargs["env"]["CACHE_ROOT"], str(self.cache_root))
             self.assertEqual(kwargs["env"]["GH_HOST"], "github.enterprise.local")
+            self.assertEqual(kwargs["env"][watch_prs.UNATTENDED_ENV], "1")
             fake_proc.wait.assert_called_once_with(timeout=watch_prs.SIGNAL_POLL_SECONDS)
 
     def test_invoke_headless_agent_timeout_kills_child_process_group(self) -> None:

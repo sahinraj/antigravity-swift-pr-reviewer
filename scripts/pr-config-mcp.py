@@ -16,6 +16,7 @@ from typing import Any
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 UI_HTML_PATH = SCRIPTS_DIR / "pr-config-ui.html"
+PLUGIN_JSON_PATH = SCRIPTS_DIR.parent / "plugin.json"
 UI_RESOURCE_URI = "ui://swift-pr-reviewer/settings.html"
 UI_MIME_TYPE = "text/html;profile=mcp-app"
 SUPPORTED_PROTOCOL_VERSION = "2025-11-25"
@@ -28,6 +29,13 @@ def _load_pr_config() -> Any:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def _plugin_version() -> str:
+    try:
+        return str(json.loads(PLUGIN_JSON_PATH.read_text(encoding="utf-8"))["version"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return "unknown"
 
 
 pr_config = _load_pr_config()
@@ -55,6 +63,13 @@ _UI_META_PANEL = {
 _APP_AND_MODEL_META = {
     "ui": {
         "visibility": ["model", "app"],
+    }
+}
+
+# Tools that change something are for the panel's buttons. In chat, use the swift-pr-config skill.
+_APP_ONLY_META = {
+    "ui": {
+        "visibility": ["app"],
     }
 }
 
@@ -86,7 +101,7 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["updates"],
             "additionalProperties": False,
         },
-        "_meta": _APP_AND_MODEL_META,
+        "_meta": _APP_ONLY_META,
     },
     {
         "name": "unset_settings",
@@ -102,11 +117,11 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["keys"],
             "additionalProperties": False,
         },
-        "_meta": _APP_AND_MODEL_META,
+        "_meta": _APP_ONLY_META,
     },
     {
         "name": "reset_pr_state",
-        "description": "Remove a PR entry from state.json so it can be re-reviewed on the next run.",
+        "description": "Forget the last review of a tracked PR so the next run reviews it again.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -115,7 +130,7 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["pr_key"],
             "additionalProperties": False,
         },
-        "_meta": _APP_AND_MODEL_META,
+        "_meta": _APP_ONLY_META,
     },
     {
         "name": "send_test_notification",
@@ -127,7 +142,7 @@ TOOLS: list[dict[str, Any]] = [
             },
             "additionalProperties": False,
         },
-        "_meta": _APP_AND_MODEL_META,
+        "_meta": _APP_ONLY_META,
     },
 ]
 
@@ -156,7 +171,12 @@ def handle_tool_call(name: str, arguments: dict[str, Any] | None) -> dict[str, A
             saved = pr_config.apply_updates(updates)
             snap = pr_config.get_snapshot()
             snap["updated"] = sorted(saved.keys())
-            msg = f"Saved settings: {', '.join(sorted(saved.keys()))}\n\n{pr_config.format_snapshot_text(snap)}"
+            overridden = pr_config.overridden_keys(list(saved), snap["sources"])
+            headline = f"Saved settings: {', '.join(sorted(saved.keys()))}"
+            if overridden:
+                snap["warning"] = pr_config.overridden_message(overridden, snap["sources"])
+                headline += f"\n{snap['warning']}"
+            msg = f"{headline}\n\n{pr_config.format_snapshot_text(snap)}"
             return _tool_result(msg, snap)
 
         if name == "unset_settings":
@@ -171,11 +191,11 @@ def handle_tool_call(name: str, arguments: dict[str, Any] | None) -> dict[str, A
 
         if name == "reset_pr_state":
             pr_key = str(args.get("pr_key", "")).strip()
-            removed = pr_config.reset_pr_state(pr_key)
+            was_reset = pr_config.reset_pr_state(pr_key)
             snap = pr_config.get_snapshot()
-            snap["reset_pr"] = {"pr_key": pr_key, "removed": removed}
-            label = f"Removed {pr_key} from state.json." if removed else f"{pr_key} was not in state.json."
-            return _tool_result(f"{label}\n\n{pr_config.format_snapshot_text(snap)}", snap, is_error=not removed)
+            snap["reset_pr"] = {"pr_key": pr_key, "reset": was_reset}
+            label = f"Reset {pr_key}. The next run reviews it again." if was_reset else f"{pr_key} was not in state.json."
+            return _tool_result(f"{label}\n\n{pr_config.format_snapshot_text(snap)}", snap, is_error=not was_reset)
 
         if name == "send_test_notification":
             repo = str(args.get("repo", "")).strip()
@@ -217,7 +237,7 @@ def handle_request(msg: dict[str, Any]) -> dict[str, Any] | None:
                 },
                 "serverInfo": {
                     "name": "swift-pr-reviewer-settings",
-                    "version": "1.1.0",
+                    "version": _plugin_version(),
                 },
             },
         }
@@ -250,7 +270,7 @@ def handle_request(msg: dict[str, Any]) -> dict[str, Any] | None:
                 "id": msg_id,
                 "error": {"code": -32002, "message": f"Resource not found: {uri}"},
             }
-        html = UI_HTML_PATH.read_text(encoding="utf-8")
+        html = UI_HTML_PATH.read_text(encoding="utf-8").replace("__PLUGIN_VERSION__", _plugin_version())
         return {
             "jsonrpc": "2.0",
             "id": msg_id,

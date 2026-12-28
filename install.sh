@@ -414,7 +414,9 @@ Headless mode setup (~/.gemini/antigravity-cli/settings.json):
         "write_file(${STATE_DIR})",
         "write_file(${CACHE_ROOT}/worktrees)",
         "write_file(${HOME}/.gemini/antigravity-cli/settings.json)",
-        "write_file(${HOME}/.gemini/config/config.json)"
+        "write_file(${HOME}/.gemini/config/config.json)",
+        "command(python3 ${PLUGIN_DEST}/scripts/pr-config.py)",
+        "mcp(swift-pr-reviewer_settings/*)"
       ]
     }
   }
