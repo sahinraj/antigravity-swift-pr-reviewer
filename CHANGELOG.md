@@ -9,6 +9,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 - Rebuild a bare mirror that is damaged or has lost its `origin` remote, instead of failing on every run.
 - Send the failure alert and continue with the next PR when `agy` itself exits with 130 or 143. Only a signal to the watcher now stops the cycle.
+- Clearing a field in the settings panel now takes effect when the App's setup dialog also has a value, and the panel says so when an environment variable still wins.
+- **Save** in the settings panel stores only the changed fields, and **undo** removes a single override, so other settings keep following the App's setup dialog.
+- **Reset** keeps the PR tracked, so it is reviewed again even after GitHub has dropped the review request.
+- Notifier output no longer mixes with the settings server's replies.
+
+### Changed
+- Settings tools that make changes are now only for the panel. In chat, `/swift-pr-config` uses `scripts/pr-config.py`. Headless setups should add the two new `deny` rules from the README.
 
 ## [1.1.1] - 2026-12-28
 

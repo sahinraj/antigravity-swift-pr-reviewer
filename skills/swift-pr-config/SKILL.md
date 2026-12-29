@@ -14,7 +14,8 @@ Use this skill whenever the user wants to inspect or toggle Swift PR Auto-Review
 ## Safety Rules
 - **Interactive user requests only.** Never change settings during an automated PR review run.
 - **Never read or echo `WEBHOOK_URL`** from `config.env` or `config.json`. Only report whether it is configured (`configured` / `not set`).
-- Prefer the plugin's **`settings` MCP tools** when available (especially `open_settings` in the Antigravity App, which opens the interactive UI panel), or run `scripts/pr-config.py` directly.
+- Only make a change the user asked for in this conversation.
+- Use the **`settings` MCP tools** `open_settings` (opens the panel in the Antigravity App) and `get_settings` to view settings. Make changes with `scripts/pr-config.py`, or let the user make them in the panel.
 
 ## Common Workflows
 
@@ -28,26 +29,25 @@ python3 ~/.gemini/config/plugins/swift-pr-reviewer/scripts/pr-config.py show
 ```
 
 ### Update settings
-Use `update_settings` (MCP) or:
 ```bash
 python3 ~/.gemini/config/plugins/swift-pr-reviewer/scripts/pr-config.py set REVIEW_MODE=draft NOTIFY_CHANNEL=macos,teams
 ```
 Supported keys: `REVIEW_MODE` (`dry-run` | `draft` | `comment`), `NOTIFY_CHANNEL` (`macos`, `slack`, `teams`), `WEBHOOK_URL` (write-only), `INCLUDE_DRAFTS` (`true` | `false`), `WATCHED_REPOS`, `GITHUB_HOST`, `GITHUB_USERNAME`, `TRUSTED_AUTHORS`, `XCODE_SCHEME`, `SIMULATOR_NAME`, `MAX_PRS_PER_RUN`, `BUILD_TIMEOUT_MINUTES`, `REVIEW_TIMEOUT_MINUTES`, `GH_TIMEOUT_SECONDS`.
 
+To clear a setting, set it to an empty value, such as `TRUSTED_AUTHORS=`. This also overrides the App's setup dialog.
+
 ### Remove an override (fall back to App `config.json` / default)
-Use `unset_settings` (MCP) or:
 ```bash
 python3 ~/.gemini/config/plugins/swift-pr-reviewer/scripts/pr-config.py unset REVIEW_MODE
 ```
 
 ### Reset a tracked PR so it can be re-reviewed
-Use `reset_pr_state` (MCP) or:
+The PR stays tracked and the next run reviews it again. This is refused while it is being reviewed.
 ```bash
 python3 ~/.gemini/config/plugins/swift-pr-reviewer/scripts/pr-config.py reset-pr "owner/repo#42"
 ```
 
 ### Send a test notification
-Use `send_test_notification` (MCP) or:
 ```bash
 python3 ~/.gemini/config/plugins/swift-pr-reviewer/scripts/pr-config.py test-notify
 ```

@@ -14,6 +14,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +49,15 @@ ALLOWED_KEYS = (
     "GH_TIMEOUT_SECONDS",
 )
 ALLOWED_KEYS_SET = frozenset(ALLOWED_KEYS)
+
+# Written to config.env when a setting is cleared, so a value in config.json does not take over again.
+CLEARED_VALUES: dict[str, str] = {
+    "GITHUB_USERNAME": "(none)",
+    "WEBHOOK_URL": "(none)",
+    "TRUSTED_AUTHORS": "(none)",
+    "XCODE_SCHEME": "auto",
+    "SIMULATOR_NAME": "auto",
+}
 
 DEFAULTS: dict[str, str] = {
     "REVIEW_MODE": "draft",
@@ -155,7 +165,7 @@ def validate_setting(key: str, raw_value: Any) -> str:
     if norm_key == "WATCHED_REPOS":
         parts = [p.strip() for p in stripped.split(",") if p.strip()]
         if not parts:
-            return ""
+            raise ValueError("WATCHED_REPOS must not be empty. Unset it to use the App's list again.")
         return ",".join(validators.validate_repo(p) for p in parts)
 
     if norm_key == "GITHUB_HOST":
@@ -203,13 +213,12 @@ def _resolve_source(key: str, env_vals: dict[str, str], agy_vals: dict[str, str]
                 return src_name
         return "default"
 
-    if key in os.environ and os.environ[key] != "" and not notify._is_unset_sentinel(key, os.environ[key]):
+    if key in os.environ and os.environ[key] != "":
         return "env"
     legacy_unconfigured = notify.is_placeholder_repos(env_vals.get("WATCHED_REPOS", ""))
     if key in env_vals and env_vals[key] != "":
         if not (legacy_unconfigured and env_vals[key] == notify.LEGACY_V1_DEFAULTS.get(key)):
-            if not notify._is_unset_sentinel(key, env_vals[key]):
-                return "config.env"
+            return "config.env"
     if key in agy_vals and agy_vals[key] != "" and not notify._is_unset_sentinel(key, agy_vals[key]):
         return "config.json"
     return "default"
@@ -331,24 +340,40 @@ def _write_env_updates(
     return target_path
 
 
+def _require_interactive() -> None:
+    if os.environ.get(watch_prs.UNATTENDED_ENV):
+        raise ValueError("Settings are read-only during an automated review.")
+
+
+def overridden_keys(saved_keys: list[str], sources: dict[str, str]) -> list[str]:
+    """Return saved keys whose config.env value is not the one in effect (e.g. an environment variable wins)."""
+    return [key for key in sorted(saved_keys) if sources.get(key) in ("env", "config.json")]
+
+
+def overridden_message(keys: list[str], sources: dict[str, str]) -> str:
+    details = ", ".join(f"{key} ({sources[key]})" for key in keys)
+    return f"Saved, but another value is still in effect for: {details}."
+
+
 def apply_updates(
     raw_updates: dict[str, Any],
     *,
     config_env_path: Path | None = None,
 ) -> dict[str, str]:
     """Validate and atomically save allowed settings to config.env."""
+    _require_interactive()
     if not isinstance(raw_updates, dict) or not raw_updates:
         raise ValueError("Provide at least one setting to update.")
     validated: dict[str, str] = {}
     for key, val in raw_updates.items():
         norm_key = str(key).strip().upper()
-        # Treat blank WEBHOOK_URL as no-op when sent by UI forms unless explicitly unset.
-        validated[norm_key] = validate_setting(norm_key, val)
+        validated[norm_key] = validate_setting(norm_key, val) or CLEARED_VALUES.get(norm_key, "")
     _write_env_updates(validated, config_env_path=config_env_path)
     return validated
 
 
 def unset_settings(keys: list[str], *, config_env_path: Path | None = None) -> list[str]:
+    _require_interactive()
     norm_keys: list[str] = []
     for raw in keys:
         key = str(raw).strip().upper()
@@ -362,7 +387,21 @@ def unset_settings(keys: list[str], *, config_env_path: Path | None = None) -> l
     return norm_keys
 
 
+def _pending_ttl() -> int:
+    minutes = watch_prs._parse_positive_int(
+        notify.load_setting("REVIEW_TIMEOUT_MINUTES", DEFAULTS["REVIEW_TIMEOUT_MINUTES"]),
+        watch_prs.DEFAULT_REVIEW_TIMEOUT_MINUTES,
+    )
+    return max(watch_prs.DEFAULT_STALE_LOCK_SECONDS, minutes * 60 + 600)
+
+
 def reset_pr_state(pr_key: str, *, state_dir: Path | None = None) -> bool:
+    """Forget the last review of a PR but keep tracking it, so the next poll reviews its current commit.
+
+    The entry must stay: GitHub drops the review request after a COMMENT review, so state.json may be the
+    only place the PR is still listed.
+    """
+    _require_interactive()
     match = _PR_KEY_RE.match(pr_key.strip())
     if not match:
         raise ValueError("PR key must be in owner/repo#number format.")
@@ -373,9 +412,18 @@ def reset_pr_state(pr_key: str, *, state_dir: Path | None = None) -> bool:
         return False
     with watch_prs._lock_guard(state_path):
         latest = watch_prs.load_state(state_path, backup_corrupt=False)
-        if clean_key not in latest:
+        entry = latest.get(clean_key)
+        if not isinstance(entry, dict):
             return False
-        del latest[clean_key]
+        if entry.get("status") == "pending" and not watch_prs.is_pending_expired(entry, pending_ttl=_pending_ttl()):
+            raise ValueError(f"{clean_key} is being reviewed right now. Try again when the review finishes.")
+        latest[clean_key] = {
+            "head_sha": "",
+            "status": "",
+            "attempts": 0,
+            "pr_state": "OPEN",
+            "updated_at": int(time.time()),
+        }
         watch_prs.save_state(state_path, latest)
     return True
 
@@ -386,6 +434,7 @@ def send_test_notification(
     config_env_path: Path | None = None,
     agy_config_path: Path | None = None,
 ) -> dict[str, Any]:
+    _require_interactive()
     env_path = config_env_path if config_env_path is not None else notify.CONFIG_ENV_PATH
     agy_path = agy_config_path if agy_config_path is not None else notify.AGY_CONFIG_PATH
     orig_env, orig_agy = notify.CONFIG_ENV_PATH, notify.AGY_CONFIG_PATH
@@ -452,7 +501,7 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("list-state", help="List tracked PR entries in state.json")
 
-    p_reset = sub.add_parser("reset-pr", help="Remove a PR entry from state.json so it can be re-reviewed")
+    p_reset = sub.add_parser("reset-pr", help="Forget the last review of a tracked PR so the next poll reviews it again")
     p_reset.add_argument("pr_key", help="PR identifier in owner/repo#number format")
 
     p_notify = sub.add_parser("test-notify", help="Send a test notification using current settings")
@@ -473,8 +522,11 @@ def main(argv: list[str] | None = None) -> int:
                 updates[key] = val
             saved = apply_updates(updates)
             snap = get_snapshot()
+            overridden = overridden_keys(list(saved), snap["sources"])
+            if overridden:
+                print(f"[pr-config] {overridden_message(overridden, snap['sources'])}", file=sys.stderr)
             if args.json:
-                print(json.dumps({"updated": sorted(saved.keys()), **snap}, indent=2))
+                print(json.dumps({"updated": sorted(saved.keys()), "overridden": overridden, **snap}, indent=2))
             else:
                 print(f"Updated: {', '.join(sorted(saved.keys()))}")
                 print(format_snapshot_text(snap))
@@ -500,12 +552,12 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"{item['pr_key']} @ {sha} ({item['status'] or item['pr_state']})")
             return 0
         if args.command == "reset-pr":
-            removed = reset_pr_state(args.pr_key)
+            was_reset = reset_pr_state(args.pr_key)
             if args.json:
-                print(json.dumps({"pr_key": args.pr_key, "removed": removed}))
+                print(json.dumps({"pr_key": args.pr_key, "reset": was_reset}))
             else:
-                print(f"{'Removed' if removed else 'Not found:'} {args.pr_key}")
-            return 0 if removed else 1
+                print(f"{'Reset' if was_reset else 'Not found:'} {args.pr_key}")
+            return 0 if was_reset else 1
         if args.command == "test-notify":
             res = send_test_notification(args.repo)
             print(json.dumps(res, indent=2) if args.json else f"Test notification ({res['repo']}): {res['channels']}")

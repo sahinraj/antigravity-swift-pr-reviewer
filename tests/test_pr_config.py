@@ -66,6 +66,7 @@ class PrConfigTests(unittest.TestCase):
             ("WEBHOOK_URL", "javascript:alert(1)"),
             ("WEBHOOK_URL", "https://example.com/a b"),
             ("WATCHED_REPOS", "../bad"),
+            ("WATCHED_REPOS", ""),
             ("GITHUB_HOST", "https://github.com"),
             ("GITHUB_USERNAME", "bad user!"),
             ("TRUSTED_AUTHORS", "alice,bad!user"),
@@ -129,23 +130,116 @@ class PrConfigTests(unittest.TestCase):
             self.assertEqual(snap2["settings"]["REVIEW_MODE"], "dry-run")
             self.assertEqual(snap2["sources"]["REVIEW_MODE"], "config.json")
 
-    def test_reset_pr_state_removes_entry_and_validates_key(self) -> None:
-        state_path = self.state_dir / "state.json"
-        state_path.write_text(
-            json.dumps(
-                {
-                    "acme/ios-app#327": {"head_sha": "d0d2e7a", "status": "dry-run", "updated_at": 100},
-                    "acme/ios-app#12": {"head_sha": "1111111", "status": "clean", "updated_at": 90},
-                }
-            ),
-            encoding="utf-8",
+    def _snapshot(self) -> dict:
+        return pr_config.get_snapshot(
+            config_env_path=self.config_env, agy_config_path=self.agy_config, state_dir=self.state_dir
         )
-        with self.assertRaises(ValueError):
-            pr_config.reset_pr_state("not-a-pr-key", state_dir=self.state_dir)
-        self.assertTrue(pr_config.reset_pr_state("acme/ios-app#327", state_dir=self.state_dir))
-        self.assertFalse(pr_config.reset_pr_state("acme/ios-app#327", state_dir=self.state_dir))
-        remaining = json.loads(state_path.read_text(encoding="utf-8"))
-        self.assertEqual(list(remaining.keys()), ["acme/ios-app#12"])
+
+    def _set_app_values(self, **values: str) -> None:
+        data = json.loads(self.agy_config.read_text(encoding="utf-8"))
+        data["sidecars"]["swift-pr-reviewer/pr-watcher"]["argumentValues"].update(values)
+        self.agy_config.write_text(json.dumps(data), encoding="utf-8")
+
+    def test_clearing_a_setting_overrides_the_app_value(self) -> None:
+        self._set_app_values(
+            TRUSTED_AUTHORS="alice", GITHUB_USERNAME="bob", XCODE_SCHEME="App", SIMULATOR_NAME="iPhone 17"
+        )
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(self._snapshot()["settings"]["TRUSTED_AUTHORS"], "alice")
+            pr_config.apply_updates({key: "" for key in pr_config.CLEARED_VALUES}, config_env_path=self.config_env)
+            snap = self._snapshot()
+            for key in pr_config.CLEARED_VALUES:
+                self.assertEqual(snap["settings"][key], "", key)
+                self.assertEqual(snap["sources"][key], "config.env", key)
+            self.assertFalse(snap["webhook_configured"])
+            with mock.patch.object(pr_config.notify, "CONFIG_ENV_PATH", self.config_env), mock.patch.object(
+                pr_config.notify, "AGY_CONFIG_PATH", self.agy_config
+            ):
+                self.assertEqual(pr_config.notify.load_trusted_authors(), set())
+
+            pr_config.unset_settings(["TRUSTED_AUTHORS"], config_env_path=self.config_env)
+            self.assertEqual(self._snapshot()["settings"]["TRUSTED_AUTHORS"], "alice")
+
+    def test_saving_one_setting_leaves_the_others_following_the_app(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            pr_config.apply_updates({"NOTIFY_CHANNEL": "teams"}, config_env_path=self.config_env)
+            self._set_app_values(REVIEW_MODE="comment", WATCHED_REPOS="acme/other")
+            settings = self._snapshot()["settings"]
+        self.assertEqual(settings["NOTIFY_CHANNEL"], "teams")
+        self.assertEqual(settings["REVIEW_MODE"], "comment")
+        self.assertEqual(settings["WATCHED_REPOS"], "acme/other")
+
+    def test_reports_saved_values_that_an_environment_variable_overrides(self) -> None:
+        with mock.patch.dict(os.environ, {"REVIEW_MODE": "comment"}, clear=True):
+            pr_config.apply_updates({"REVIEW_MODE": "draft", "MAX_PRS_PER_RUN": 2}, config_env_path=self.config_env)
+            sources = self._snapshot()["sources"]
+        overridden = pr_config.overridden_keys(["REVIEW_MODE", "MAX_PRS_PER_RUN"], sources)
+        self.assertEqual(overridden, ["REVIEW_MODE"])
+        self.assertIn("REVIEW_MODE (env)", pr_config.overridden_message(overridden, sources))
+
+    def _write_state(self, **entry: object) -> Path:
+        state_path = self.state_dir / "state.json"
+        state_path.write_text(json.dumps({"acme/ios-app#327": entry}), encoding="utf-8")
+        return state_path
+
+    def test_reset_keeps_the_pr_tracked_and_the_next_poll_reviews_it(self) -> None:
+        sha = "d" * 40
+        self._write_state(head_sha=sha, status="issues", pr_state="OPEN", attempts=2, updated_at=100)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(ValueError):
+                pr_config.reset_pr_state("not-a-pr-key", state_dir=self.state_dir)
+            self.assertFalse(pr_config.reset_pr_state("acme/ios-app#1", state_dir=self.state_dir))
+
+        watch_prs = pr_config.watch_prs
+        env = {"WATCHED_REPOS": "acme/ios-app", "HOME": str(self.base)}
+        pr = {"number": 327, "title": "t", "url": "u", "author": {"login": "a"}, "headRefOid": sha, "state": "OPEN"}
+
+        def dry_run_launches() -> int:
+            # GitHub no longer lists the PR, because a COMMENT review clears the review request.
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+                watch_prs, "fetch_review_requests", return_value=[]
+            ), mock.patch.object(watch_prs, "fetch_pr_status", return_value=dict(pr)), mock.patch(
+                "builtins.print"
+            ) as printed:
+                cfg = watch_prs.load_config(data_dir_override=str(self.state_dir))
+                watch_prs.poll_once(cfg, mode="headless", dry_run=True)
+            return sum("Would review acme/ios-app#327" in str(call) for call in printed.call_args_list)
+
+        self.assertEqual(dry_run_launches(), 0)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertTrue(pr_config.reset_pr_state("acme/ios-app#327", state_dir=self.state_dir))
+        self.assertEqual(dry_run_launches(), 1)
+
+    def test_reset_is_refused_only_while_a_review_is_active(self) -> None:
+        now = int(pr_config.time.time())
+        with mock.patch.dict(os.environ, {}, clear=True):
+            state_path = self._write_state(head_sha="abcdef1", status="pending", attempts=1, updated_at=now)
+            before = state_path.read_text(encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "being reviewed"):
+                pr_config.reset_pr_state("acme/ios-app#327", state_dir=self.state_dir)
+            self.assertEqual(state_path.read_text(encoding="utf-8"), before)
+            self._write_state(head_sha="abcdef1", status="pending", attempts=1, updated_at=now - 8 * 3600)
+            self.assertTrue(pr_config.reset_pr_state("acme/ios-app#327", state_dir=self.state_dir))
+
+    def test_settings_are_read_only_during_automated_reviews(self) -> None:
+        with mock.patch.dict(os.environ, {pr_config.watch_prs.UNATTENDED_ENV: "1"}, clear=True):
+            for change in (
+                lambda: pr_config.apply_updates({"REVIEW_MODE": "draft"}, config_env_path=self.config_env),
+                lambda: pr_config.unset_settings(["REVIEW_MODE"], config_env_path=self.config_env),
+                lambda: pr_config.reset_pr_state("acme/ios-app#327", state_dir=self.state_dir),
+                lambda: pr_config.send_test_notification(
+                    config_env_path=self.config_env, agy_config_path=self.agy_config
+                ),
+            ):
+                with self.assertRaisesRegex(ValueError, "read-only"):
+                    change()
+            self.assertFalse(self.config_env.exists())
+            self.assertEqual(self._snapshot()["settings"]["REVIEW_MODE"], "dry-run")
+
+    def test_only_viewing_tools_are_visible_in_chat(self) -> None:
+        in_chat = {t["name"] for t in pr_mcp.TOOLS if "model" in t["_meta"]["ui"]["visibility"]}
+        self.assertEqual(in_chat, {"open_settings", "get_settings"})
+        self.assertTrue(all("app" in t["_meta"]["ui"]["visibility"] for t in pr_mcp.TOOLS))
 
     def test_mcp_app_stdio_protocol_and_round_trip(self) -> None:
         # Check initialize, resources/list, resources/read, tools/list, and tools/call over real stdio.
@@ -181,6 +275,9 @@ class PrConfigTests(unittest.TestCase):
         replies = {json.loads(line)["id"]: json.loads(line) for line in proc.stdout.splitlines() if line.strip()}
         self.assertIn("io.modelcontextprotocol/ui", replies[1]["result"]["capabilities"]["extensions"])
         self.assertEqual(replies[2]["result"]["resources"][0]["mimeType"], "text/html;profile=mcp-app")
+        version = json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"]
+        self.assertEqual(replies[1]["result"]["serverInfo"]["version"], version)
+        self.assertIn(f'version: "{version}"', replies[3]["result"]["contents"][0]["text"])
         self.assertIn("ui/initialize", replies[3]["result"]["contents"][0]["text"])
         open_tool = next(t for t in replies[4]["result"]["tools"] if t["name"] == "open_settings")
         self.assertEqual(open_tool["_meta"]["ui"]["resourceUri"], pr_mcp.UI_RESOURCE_URI)

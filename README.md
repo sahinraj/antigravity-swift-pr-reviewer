@@ -135,7 +135,10 @@ cd antigravity-swift-pr-reviewer
 You don't need to disable and re-enable the plugin to toggle settings:
 - **Interactive UI panel (MCP App):** Run `/swift-pr-config` and ask to open the settings panel (or launch **PR Reviewer Settings** from the Plugins / side panel menu in Antigravity App; if using the Knowledge Work layout, switch **Settings → General → Interface Layout** to **Software Engineering**). Toggle `REVIEW_MODE` (`dry-run` / `draft` / `comment`), `NOTIFY_CHANNEL`, `INCLUDE_DRAFTS`, repo/build/timeout fields, reset tracked PRs, or send a test notification.
 - **Chat skill (`/swift-pr-config`):** Ask in chat, e.g. `/swift-pr-config set REVIEW_MODE=draft NOTIFY_CHANNEL=macos,teams` or `reset PR org/repo#42`.
-- All changes are validated and saved atomically to `~/.config/swift-pr-reviewer/config.env` (mode `600`), never echoing `WEBHOOK_URL`, and apply immediately on the next run. Neither the MCP server nor `scripts/pr-config.py` is granted in `sidecar.json`, so unattended PR reviews cannot alter their own settings.
+- All changes are validated and saved atomically to `~/.config/swift-pr-reviewer/config.env` (mode `600`), never echoing `WEBHOOK_URL`, and apply immediately on the next run. Neither the MCP server nor `scripts/pr-config.py` is granted in `sidecar.json`, and the settings tools that make changes are only for the panel. Approve settings changes one at a time rather than always allowing them.
+- **Save** stores only the fields you changed, so the rest keep following the App's setup dialog. Clearing a field also overrides the setup dialog. Click **undo** next to a field (or run `pr-config.py unset KEY`) to use the setup dialog's value again.
+- **Reset** makes the next run review a tracked PR again. It's refused while that PR is being reviewed.
+- On headless Macs, the `deny` rules below also cover the settings tools, so run `pr-config.py` in Terminal there.
 
 ---
 
@@ -202,7 +205,9 @@ Sidecar `agent_permissions` apply only to conversations launched by `agentapi` i
       "write_file(/Users/YOUR_USER/.local/state/swift-pr-reviewer)",
       "write_file(/Users/YOUR_USER/Library/Caches/agy-pr-reviewer/worktrees)",
       "write_file(/Users/YOUR_USER/.gemini/antigravity-cli/settings.json)",
-      "write_file(/Users/YOUR_USER/.gemini/config/config.json)"
+      "write_file(/Users/YOUR_USER/.gemini/config/config.json)",
+      "command(python3 /Users/YOUR_USER/.gemini/config/plugins/swift-pr-reviewer/scripts/pr-config.py)",
+      "mcp(swift-pr-reviewer_settings/*)"
     ]
   }
 }
