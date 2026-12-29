@@ -377,7 +377,8 @@ class WatchPrsTests(unittest.TestCase):
             "isCrossRepository": False,
         }
         trusted_prompt = watch_prs.build_review_prompt("acme/ios-app", base_pr, self.cfg)
-        self.assertIn("gh pr view --json files", trusted_prompt)
+        self.assertIn("gh pr view --json files,changedFiles", trusted_prompt)
+        self.assertIn("len(files) < changedFiles", trusted_prompt)
         for term in (
             "docs",
             "plans",
@@ -395,7 +396,8 @@ class WatchPrsTests(unittest.TestCase):
         untrusted_pr = {**base_pr, "isCrossRepository": True}
         diff_only_prompt = watch_prs.build_review_prompt("acme/ios-app", untrusted_pr, self.cfg)
         self.assertIn("do NOT build, run tests, or initialize submodules", diff_only_prompt)
-        self.assertIn("gh pr view --json files", diff_only_prompt)
+        self.assertIn("gh pr view --json files,changedFiles", diff_only_prompt)
+        self.assertIn("len(files) < changedFiles", diff_only_prompt)
         self.assertIn("Coverage: Reviewed X/Y changed files", diff_only_prompt)
         self.assertIn("docs", diff_only_prompt)
         self.assertIn("plans", diff_only_prompt)

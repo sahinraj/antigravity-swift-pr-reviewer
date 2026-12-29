@@ -702,12 +702,12 @@ def build_review_prompt(
         build_step = (
             f'2. Run build/tests via the bundled helper (checks repo trust, worktree HEAD, and initializes submodules when `.gitmodules` exists): '
             f'`python3 "{build_script}" test "{clean_host}" "{clean_repo}" "{clean_number}" --sha "{clean_sha}" --data-dir "{cfg.data_dir}"{lock_flag}` '
-            f'(use `list` first if needed). Then review **every** changed file in `gh pr view --json files` (code, tests, docs, plans, specs, config/scripts, and submodule updates) using the `swift-pr-review` skill — read surrounding context in the worktree before commenting, drop speculative/unrelated noise, and include a `Coverage: Reviewed X/Y changed files` line in the review body.'
+            f'(use `list` first if needed). Then review **every** changed file in `gh pr view --json files,changedFiles` (use `changedFiles` as the total; if `len(files) < changedFiles`, take the full list from `pr-worktree.sh diff`) — covering code, tests, docs, plans, specs, config/scripts, and submodule updates using the `swift-pr-review` skill. Read surrounding context in the worktree before commenting, drop speculative/unrelated noise, and include a `Coverage: Reviewed X/Y changed files` line in the review body.'
         )
     else:
         build_step = (
             f'2. Diff-only review ({_clean_untrusted(trust_reason, 160)}): do NOT build, run tests, or initialize submodules. '
-            f'Review **every** changed file in `gh pr view --json files` (code, tests, docs, plans, specs, config/scripts, and submodule updates) via `gh pr diff`, include a `Coverage: Reviewed X/Y changed files` line, and state clearly that nothing was built or tested.'
+            f'Review **every** changed file in `gh pr view --json files,changedFiles` (use `changedFiles` as the total; if `len(files) < changedFiles`, take the full list from `pr-worktree.sh diff`) — covering code, tests, docs, plans, specs, config/scripts, and submodule updates via `gh pr diff`, include a `Coverage: Reviewed X/Y changed files` line, and state clearly that nothing was built or tested.'
         )
 
     return f"""Act as the `swift-pr-reviewer` custom agent (or delegate to it if running under the default agent) to review GitHub pull request {clean_host}/{clean_repo}#{clean_number} using the `swift-pr-review` skill and `rules/AGENTS.md`.

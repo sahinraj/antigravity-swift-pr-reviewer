@@ -17,11 +17,11 @@ Read the PR details using `gh` with explicit hostname qualifiers:
 
 ```bash
 gh pr view <PR_NUMBER> --repo <GITHUB_HOST>/<REPO> \
-  --json number,title,body,author,baseRefName,headRefName,headRefOid,files,url,isDraft,isCrossRepository,reviewDecision,reviews
+  --json number,title,body,author,baseRefName,headRefName,headRefOid,files,changedFiles,url,isDraft,isCrossRepository,reviewDecision,reviews
 gh pr diff <PR_NUMBER> --repo <GITHUB_HOST>/<REPO>
 ```
 
-From `files`, build a **complete inventory of every changed file** before reviewing anything, grouped by category:
+From `files`, build a **complete inventory of every changed file** before reviewing anything, grouped by category. Because `gh pr view --json files` returns at most 100 entries, always use `changedFiles` as the total `Y`; if `len(files) < changedFiles`, generate the local diff via `pr-worktree.sh diff` in Step 2 and build the full file list from its `diff --git` headers:
 - **Code** (`.swift`, `.m`, `.mm`, `.h`, `.c`, `.cpp`, storyboards/xibs, asset/localization catalogs)
 - **Tests** (unit/UI test files, fixtures, snapshots)
 - **Docs, plans & specs** (`.md`, `docs/`, `plans/`, ADRs, PRDs, changelogs, inline README updates)

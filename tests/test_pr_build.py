@@ -873,6 +873,72 @@ raise SystemExit(rc)
             self.assertEqual(rc2, 0)
             self.assertEqual(mocked_pick.call_args.kwargs["preferred_family"], "iphone")
 
+    def test_real_submodule_skipped_by_detect_project_and_cleaned_on_second_build(self) -> None:
+        git_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        # Create a real local submodule repo containing an Example.xcworkspace.
+        sub_repo = Path(self.tmp.name) / "kit_sub"
+        (sub_repo / "Example.xcworkspace").mkdir(parents=True)
+        (sub_repo / "Example.xcworkspace" / "contents.xcworkspacedata").write_text("<Workspace/>\n", encoding="utf-8")
+        (sub_repo / "Kit.swift").write_text("public let k = 1\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-b", "main", str(sub_repo)], env=git_env, check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(sub_repo), "add", "."], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(sub_repo), "commit", "-m", "kit init"], env=git_env, check=True, capture_output=True)
+
+        # Build a separate parent worktree with App.xcodeproj at root and Vendor/Kit submodule.
+        wt = self.cache_root / "worktrees" / "acme__subapp-pr-99"
+        (wt / "App.xcodeproj").mkdir(parents=True)
+        (wt / "App.xcodeproj" / "project.pbxproj").write_text("// pbxproj\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-b", "main", str(wt)], env=git_env, check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(wt), "add", "App.xcodeproj"], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(wt), "commit", "-m", "app init"], env=git_env, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-c", "protocol.file.allow=always", "-C", str(wt), "submodule", "add", str(sub_repo), "Vendor/Kit"],
+            env=git_env,
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(["git", "-C", str(wt), "commit", "-m", "add kit submodule"], env=git_env, check=True, capture_output=True)
+        pr_head = subprocess.check_output(["git", "-C", str(wt), "rev-parse", "HEAD"], text=True).strip()
+
+        # 1. _detect_project must ignore Vendor/Kit/Example.xcworkspace and pick root App.xcodeproj.
+        kind, target = pr_build._detect_project(wt)
+        self.assertEqual((kind, target), ("project", wt.resolve() / "App.xcodeproj"))
+        # Explicit --project-path may still target inside the submodule.
+        ex_kind, ex_target = pr_build._detect_project(wt, "Vendor/Kit/Example.xcworkspace")
+        self.assertEqual((ex_kind, ex_target), ("workspace", wt.resolve() / "Vendor" / "Kit" / "Example.xcworkspace"))
+
+        # 2. Leave modified + untracked files inside the submodule (like Package.resolved).
+        sub_wt = wt / "Vendor" / "Kit"
+        (sub_wt / "Kit.swift").write_text("public let k = 999\n", encoding="utf-8")
+        (sub_wt / "Package.resolved").write_text("{}\n", encoding="utf-8")
+        pr_data = {
+            "number": 99,
+            "headRefOid": pr_head,
+            "isCrossRepository": False,
+            "author": {"login": "teammate"},
+            "state": "OPEN",
+        }
+        with mock.patch.object(
+            pr_build.notify, "validate_configured_target", return_value=("github.com", "acme/subapp")
+        ), mock.patch.object(pr_build.validators, "fetch_pr_metadata", return_value=pr_data):
+            ok, reason, _, _ = pr_build.verify_build_allowed(
+                "github.com",
+                "acme/subapp",
+                "99",
+                pr_head,
+                cache_root=self.cache_root,
+                reset_worktree=True,
+            )
+        self.assertTrue(ok, reason)
+        self.assertEqual((sub_wt / "Kit.swift").read_text(encoding="utf-8"), "public let k = 1\n")
+        self.assertFalse((sub_wt / "Package.resolved").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

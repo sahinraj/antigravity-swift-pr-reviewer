@@ -73,14 +73,68 @@ def _clear_index_flags(git_bin: str, worktree_dir: Path) -> tuple[bool, str]:
     return True, ""
 
 
-def _reset_worktree(git_bin: str, worktree_dir: Path, commit_sha: str) -> tuple[bool, str]:
-    """Reset worktree to the expected PR commit and remove untracked/ignored files and nested repos."""
-    flags_ok, flags_err = _clear_index_flags(git_bin, worktree_dir)
+def _read_submodule_paths(repo_dir: Path, git_bin: str | None = None) -> set[Path]:
+    """Return resolved paths declared in .gitmodules that stay inside repo_dir."""
+    gitmodules = repo_dir / ".gitmodules"
+    if not gitmodules.is_file():
+        return set()
+    resolved_git = git_bin or shutil.which("git")
+    if not resolved_git:
+        return set()
+    proc = subprocess.run(
+        _safe_git_cmd(resolved_git, repo_dir, "config", "-f", str(gitmodules), "--get-regexp", r"^submodule\..*\.path$"),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=30,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        return set()
+    root = repo_dir.resolve()
+    paths: set[Path] = set()
+    for raw_line in proc.stdout.splitlines():
+        parts = raw_line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        rel = parts[1].strip()
+        if not rel:
+            continue
+        candidate = (root / rel).resolve()
+        try:
+            candidate.relative_to(root)
+        except ValueError:
+            continue
+        if candidate != root:
+            paths.add(candidate)
+    return paths
+
+
+def _collect_submodule_dirs(git_bin: str, worktree_dir: Path) -> list[Path]:
+    """Collect initialized submodule directories recursively (depth-first, cycle-safe)."""
+    collected: list[Path] = []
+    visited: set[Path] = {worktree_dir.resolve()}
+    stack = sorted(_read_submodule_paths(worktree_dir, git_bin))
+    while stack:
+        sub_dir = stack.pop(0)
+        if sub_dir in visited:
+            continue
+        visited.add(sub_dir)
+        if not sub_dir.is_dir() or not (sub_dir / ".git").exists():
+            continue
+        collected.append(sub_dir)
+        stack.extend(sorted(_read_submodule_paths(sub_dir, git_bin)))
+    return collected
+
+
+def _reset_one_repo(git_bin: str, repo_dir: Path, commit_sha: str, label: str) -> tuple[bool, str]:
+    flags_ok, flags_err = _clear_index_flags(git_bin, repo_dir)
     if not flags_ok:
         return False, flags_err
 
     reset_proc = subprocess.run(
-        _safe_git_cmd(git_bin, worktree_dir, "reset", "--hard", commit_sha),
+        _safe_git_cmd(git_bin, repo_dir, "reset", "--hard", commit_sha),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -89,10 +143,10 @@ def _reset_worktree(git_bin: str, worktree_dir: Path, commit_sha: str) -> tuple[
         timeout=30,
     )
     if reset_proc.returncode != 0:
-        return False, f"Could not reset worktree to PR HEAD: {reset_proc.stderr.strip()}"
+        return False, f"Could not reset {label}: {reset_proc.stderr.strip()}"
 
     clean_proc = subprocess.run(
-        _safe_git_cmd(git_bin, worktree_dir, "clean", "-ffdx"),
+        _safe_git_cmd(git_bin, repo_dir, "clean", "-ffdx"),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -101,7 +155,21 @@ def _reset_worktree(git_bin: str, worktree_dir: Path, commit_sha: str) -> tuple[
         timeout=30,
     )
     if clean_proc.returncode != 0:
-        return False, f"Could not clean worktree: {clean_proc.stderr.strip()}"
+        return False, f"Could not clean {label}: {clean_proc.stderr.strip()}"
+    return True, ""
+
+
+def _reset_worktree(git_bin: str, worktree_dir: Path, commit_sha: str) -> tuple[bool, str]:
+    """Reset worktree and initialized submodules to clean commits, removing untracked/ignored files."""
+    ok, err = _reset_one_repo(git_bin, worktree_dir, commit_sha, "worktree to PR HEAD")
+    if not ok:
+        return False, err
+
+    # Clean initialized submodules too so leftover build output inside them does not fail the clean check.
+    for sub_dir in _collect_submodule_dirs(git_bin, worktree_dir):
+        sub_ok, sub_err = _reset_one_repo(git_bin, sub_dir, "HEAD", f"submodule {sub_dir.name}")
+        if not sub_ok:
+            return False, sub_err
     return True, ""
 
 
@@ -324,6 +392,7 @@ def _detect_project(
     projects: list[tuple[int, str, Path]] = []
     packages: list[tuple[int, str, Path]] = []
     root = worktree_dir.resolve()
+    submodule_dirs = _read_submodule_paths(root)
     for dirpath, dirnames, filenames in os.walk(root):
         current = Path(dirpath)
         rel_parts = current.relative_to(root).parts
@@ -333,6 +402,8 @@ def _detect_project(
             if name in _SKIP_DIRS:
                 continue
             full = current / name
+            if submodule_dirs and full.resolve() in submodule_dirs:
+                continue
             if name.endswith(".xcworkspace"):
                 # Skip internal workspace embedded inside an .xcodeproj bundle.
                 if current.suffix != ".xcodeproj":
