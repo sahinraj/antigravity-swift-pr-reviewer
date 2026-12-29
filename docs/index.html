@@ -29,7 +29,7 @@
 
   <main id="top">
     <section class="hero">
-      <div class="eyebrow">v1.2.1 · Google Antigravity Plugin · Sidecar + MCP App + launchd · macOS</div>
+      <div class="eyebrow">v1.3.0 · Google Antigravity Plugin · Sidecar + MCP App + launchd · macOS</div>
       <h1>Hourly iOS PR reviews.<br><span>Zero wasted tokens.</span></h1>
       <p class="hero-copy">An open-source Antigravity plugin that watches your GitHub and GitHub Enterprise repos, checks out requested PRs into isolated git worktrees, builds and runs unit tests, posts polite Principal-level feedback, and pings you the moment a PR is ready for manual review.</p>
       <div class="actions">
@@ -126,13 +126,13 @@
       <div class="cards">
         <article>
           <span class="number">01</span>
-          <h3>Isolated builds, per-PR DerivedData</h3>
-          <p>Every PR runs inside a disposable <code>git worktree</code> under <code>~/Library/Caches/agy-pr-reviewer/</code> with its own <code>DerivedData</code> directory cleaned up after review. Trusted PRs build via <code>pr-build.py</code>; unlisted cross-repo PRs get a diff-only review. For stronger isolation, use a dedicated macOS user or VM.</p>
+          <h3>Isolated builds, submodules &amp; per-PR DerivedData</h3>
+          <p>Every PR runs inside a disposable <code>git worktree</code> under <code>~/Library/Caches/agy-pr-reviewer/</code> with its own <code>DerivedData</code> cleaned up after review. Trusted PRs recursively initialize submodules and build via <code>pr-build.py</code>; unlisted cross-repo PRs get a diff-only review. For stronger isolation, use a dedicated macOS user or VM.</p>
         </article>
         <article>
           <span class="number">02</span>
-          <h3>Principal-level Swift guidance</h3>
-          <p>Ships with a structured Swift 6 review checklist and polite feedback style guide. Pass <code>--with-swift-master</code> to sync all 9 skills from <a href="https://github.com/sahinraj/ios-swift-master-copilot">iOS Swift Master</a> covering Concurrency, SwiftUI, SwiftData, Testing, Accessibility, and Security.</p>
+          <h3>Principal-level coverage &amp; signal</h3>
+          <p>Inventories every changed file — code, tests, docs, plans, configs, scripts, and submodule updates — reports <code>Coverage: Reviewed X/Y changed files</code>, and verifies each finding against surrounding context before posting. Pass <code>--with-swift-master</code> to sync all 9 <a href="https://github.com/sahinraj/ios-swift-master-copilot">iOS Swift Master</a> skills.</p>
         </article>
         <article>
           <span class="number">03</span>
@@ -146,13 +146,13 @@
         </article>
         <article>
           <span class="number">05</span>
-          <h3>Live settings while enabled</h3>
-          <p>Toggle <code>REVIEW_MODE</code>, <code>NOTIFY_CHANNEL</code>, <code>INCLUDE_DRAFTS</code>, repo/build/timeout fields, write-only <code>WEBHOOK_URL</code>, test notifications, and tracked PR resets from the interactive <strong>PR Reviewer Settings</strong> panel (MCP App) or <code>/swift-pr-config</code> — saved atomically to <code>config.env</code> (mode <code>600</code>) without disabling the plugin. Update, or switch to any published release, from the same panel.</p>
+          <h3>Live dashboard &amp; schedule controls</h3>
+          <p>Auto-refreshing <strong>PR Reviewer Settings</strong> panel (<code>15s</code>/<code>30s</code>/<code>60s</code>) with KPI summary cards, filters, search, <strong>24×7</strong> / <strong>Weekdays 8–5</strong> / <strong>Custom</strong> schedules, instant <strong>Pause / Resume</strong>, <strong>Run Now</strong>, per-PR <strong>Review now</strong>, live <code>DEVICE_FAMILY</code> &amp; <code>REVIEW_MODE</code> toggles, and one-click updates to any published release.</p>
         </article>
         <article>
           <span class="number">06</span>
           <h3>Built for real Xcode &amp; enterprise repos</h3>
-          <p>Auto-detects iPad-only schemes (<code>TARGETED_DEVICE_FAMILY = 2</code>) with optional <code>SIMULATOR_NAME</code> override, falls back to local <code>pr-worktree.sh diff</code> when PRs exceed GitHub's 20,000-line <code>HTTP 406</code> limit, and documents enterprise OAuth &amp; Teams Workflows setup.</p>
+          <p>Pick <code>auto</code>, <code>iphone</code>, or <code>ipad</code> simulators with <code>DEVICE_FAMILY</code> (auto-detecting <code>TARGETED_DEVICE_FAMILY</code> across installed iOS runtimes), fall back to local <code>pr-worktree.sh diff</code> for large PRs over GitHub's <code>HTTP 406</code> limit, and follow enterprise OAuth &amp; Teams Workflows docs.</p>
         </article>
       </div>
     </section>
@@ -209,9 +209,34 @@
               <td>Optional override when a workspace has multiple app/framework schemes. When set, an Xcode project is built even if the repo also has a root <code>Package.swift</code>.</td>
             </tr>
             <tr>
+              <td>DEVICE_FAMILY</td>
+              <td><code>auto</code></td>
+              <td>Simulator device family when <code>SIMULATOR_NAME</code> is unset: <code>auto</code>, <code>iphone</code>, or <code>ipad</code> (toggle live in the panel).</td>
+            </tr>
+            <tr>
               <td>SIMULATOR_NAME</td>
               <td><code>auto</code></td>
               <td>Optional iOS Simulator name override (otherwise picks iPad for <code>TARGETED_DEVICE_FAMILY = 2</code> schemes and iPhone otherwise).</td>
+            </tr>
+            <tr>
+              <td>REVIEWER_PAUSED</td>
+              <td><code>false</code></td>
+              <td>Pause automatic polling without disabling the plugin (toggle live with <strong>Pause / Resume</strong>).</td>
+            </tr>
+            <tr>
+              <td>SCHEDULE_DAYS</td>
+              <td><code>mon..sun</code></td>
+              <td>Active days for automatic polling (e.g. <code>mon,tue,wed,thu,fri</code>; presets for <strong>24×7</strong> and <strong>Weekdays 8–5</strong>).</td>
+            </tr>
+            <tr>
+              <td>SCHEDULE_START / END</td>
+              <td><code>00:00</code> / <code>24:00</code></td>
+              <td>Daily <code>HH:MM</code> start and end window (supports overnight windows such as <code>22:00</code>–<code>06:00</code>).</td>
+            </tr>
+            <tr>
+              <td>SCHEDULE_TIMEZONE</td>
+              <td><em>(local)</em></td>
+              <td>Optional IANA timezone (e.g. <code>America/Chicago</code>) for evaluating the active window.</td>
             </tr>
             <tr>
               <td>MAX_PRS_PER_RUN</td>
@@ -276,7 +301,7 @@ cd antigravity-swift-pr-reviewer
         <div class="step">
           <span class="step-num">3</span>
           <h3>Verify once &amp; keep awake</h3>
-          <p>Run <code>watch_prs.py --dry-run</code> (or <code>/swift-pr-review</code> in chat) to test immediately, toggle settings or switch releases live in <strong>PR Reviewer Settings</strong> / <code>/swift-pr-config</code>, and enable <strong>Prevent sleep</strong> + <strong>Keep in menu bar</strong> in App settings.</p>
+          <p>Click <strong>Run Now</strong> or per-PR <strong>Review now</strong> in the auto-refreshing <strong>PR Reviewer Settings</strong> dashboard (or run <code>watch_prs.py --dry-run</code> / <code>/swift-pr-review</code>), set your active hours or pause anytime, and enable <strong>Prevent sleep</strong> + <strong>Keep in menu bar</strong> in App settings.</p>
         </div>
       </div>
 
