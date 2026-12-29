@@ -193,6 +193,32 @@ class NotifyTests(unittest.TestCase):
                 # stdout carries JSON-RPC when the settings server sends the notification.
                 self.assertEqual(mocked_run.call_args.kwargs["stdout"], notify.subprocess.DEVNULL)
 
+    def test_send_macos_finds_homebrew_terminal_notifier_and_hints_on_fallback(self) -> None:
+        url = "https://github.com/acme/app/pull/42"
+        brew_path = "/opt/homebrew/bin/terminal-notifier"
+        with mock.patch.object(notify.sys, "platform", "darwin"), mock.patch.object(
+            notify.shutil, "which", return_value=None
+        ), mock.patch.object(
+            notify.os.path, "isfile", side_effect=lambda p: p == brew_path
+        ), mock.patch.object(
+            notify.os, "access", side_effect=lambda p, _m: p == brew_path
+        ), mock.patch.object(notify.subprocess, "run", return_value=mock.Mock(returncode=0)) as mocked_run:
+            self.assertTrue(notify.send_macos("Heading", "Body", url))
+            cmd = mocked_run.call_args.args[0]
+            self.assertEqual(cmd[0], brew_path)
+            self.assertIn("-open", cmd)
+            self.assertIn(url, cmd)
+
+        err = io.StringIO()
+        with mock.patch.object(notify.sys, "platform", "darwin"), mock.patch.object(
+            notify.shutil, "which", side_effect=lambda name: "/usr/bin/osascript" if name == "osascript" else None
+        ), mock.patch.object(notify.os.path, "isfile", return_value=False), mock.patch.object(
+            notify.subprocess, "run", return_value=mock.Mock(returncode=0)
+        ) as mocked_run, redirect_stderr(err):
+            self.assertTrue(notify.send_macos("Heading", "Body", url))
+            self.assertEqual(mocked_run.call_args.args[0][0], "/usr/bin/osascript")
+            self.assertIn("brew install terminal-notifier", err.getvalue())
+
     def test_positive_ids_accept_64_bit_values(self) -> None:
         for value in ("1", "12345678901", "9" * 19):
             self.assertEqual(validators.validate_positive_id(value, "review_id"), value)

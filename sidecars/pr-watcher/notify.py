@@ -356,13 +356,30 @@ def _run_quietly(cmd: list[str]) -> bool:
     return subprocess.run(cmd, check=False, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL).returncode == 0
 
 
+TERMINAL_NOTIFIER_PATHS = (
+    "/opt/homebrew/bin/terminal-notifier",
+    "/usr/local/bin/terminal-notifier",
+)
+
+
+def _find_terminal_notifier() -> str | None:
+    """Locate terminal-notifier on PATH or common Homebrew prefixes (Dock/launchd PATH is often minimal)."""
+    found = shutil.which("terminal-notifier")
+    if found:
+        return found
+    for candidate in TERMINAL_NOTIFIER_PATHS:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
 def send_macos(heading: str, body: str, url: str) -> bool:
     """Send a native macOS notification banner."""
     if sys.platform != "darwin":
         print(f"[notify:macos] (non-macOS) {heading}: {body} {url}".strip(), file=sys.stderr)
         return False
 
-    notifier = shutil.which("terminal-notifier")
+    notifier = _find_terminal_notifier()
     if notifier:
         cmd = [notifier, "-title", heading, "-message", body, "-sound", "default"]
         if _is_http_url(url):
@@ -374,6 +391,11 @@ def send_macos(heading: str, body: str, url: str) -> bool:
         print("[notify:macos] osascript not found", file=sys.stderr)
         return False
 
+    print(
+        "[notify:macos] terminal-notifier not found; falling back to osascript "
+        "(clicking opens Script Editor). Install with: brew install terminal-notifier",
+        file=sys.stderr,
+    )
     script = (
         f'display notification "{escape_applescript_string(body)}" '
         f'with title "{escape_applescript_string(heading)}" sound name "default"'
