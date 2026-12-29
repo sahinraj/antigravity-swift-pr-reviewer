@@ -311,23 +311,32 @@ def evaluate_schedule(
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Evaluate whether automatic polling is currently allowed and build a status summary."""
+    warnings: list[str] = []
     try:
         days = parse_schedule_days(days_raw)
     except ValueError:
+        warnings.append(f"Invalid SCHEDULE_DAYS {days_raw!r}; using every day.")
         days = WEEKDAY_NAMES
     try:
         start_min, start_norm = parse_schedule_time(start_raw, allow_2400=False)
     except ValueError:
+        warnings.append(f"Invalid SCHEDULE_START {start_raw!r}; using {DEFAULT_SCHEDULE_START}.")
         start_min, start_norm = 0, DEFAULT_SCHEDULE_START
     try:
         end_min, end_norm = parse_schedule_time(end_raw, allow_2400=True)
     except ValueError:
+        warnings.append(f"Invalid SCHEDULE_END {end_raw!r}; using {DEFAULT_SCHEDULE_END}.")
         end_min, end_norm = 24 * 60, DEFAULT_SCHEDULE_END
     if start_min == end_min:
+        warnings.append(f"SCHEDULE_START equals SCHEDULE_END ({start_norm}); using 00:00–24:00.")
         start_min, start_norm = 0, DEFAULT_SCHEDULE_START
         end_min, end_norm = 24 * 60, DEFAULT_SCHEDULE_END
 
-    tz, tz_label = resolve_schedule_tz(tz_name, fallback_to_local=True)
+    clean_tz = str(tz_name or "").strip()
+    tz, tz_label = resolve_schedule_tz(clean_tz, fallback_to_local=True)
+    if clean_tz and clean_tz.lower() not in ("local", "(none)") and tz is None:
+        warnings.append(f"Unknown SCHEDULE_TIMEZONE {clean_tz!r}; using local time.")
+
     if days == WEEKDAY_NAMES and start_min == 0 and end_min == 24 * 60:
         preset = "24x7"
         label = "24×7"
@@ -347,6 +356,7 @@ def evaluate_schedule(
             "timezone": tz_label,
             "message": "Paused (REVIEWER_PAUSED=true)",
             "next_window": "",
+            "warnings": warnings,
         }
 
     if preset == "24x7":
@@ -358,6 +368,7 @@ def evaluate_schedule(
             "timezone": tz_label,
             "message": "Active (24×7)",
             "next_window": "",
+            "warnings": warnings,
         }
 
     if now is None:
@@ -389,6 +400,7 @@ def evaluate_schedule(
             "timezone": tz_label,
             "message": f"Active ({label})",
             "next_window": "",
+            "warnings": warnings,
         }
 
     next_win = _find_next_window_label(now_local, active_days, start_min)
@@ -401,6 +413,7 @@ def evaluate_schedule(
         "timezone": tz_label,
         "message": f"Outside schedule ({label}).{next_suffix}",
         "next_window": next_win,
+        "warnings": warnings,
     }
 
 
@@ -1350,6 +1363,21 @@ def _consume_manual_triggers(
             save_meta(meta_path, meta)
 
 
+def _enqueue_manual_trigger(meta_path: Path, pr_key: str = "") -> None:
+    """Persist a one-time manual run or per-PR re-review request in meta.json."""
+    with _lock_guard(meta_path):
+        meta = load_meta(meta_path)
+        if pr_key:
+            existing = meta.get("force_review_prs")
+            items = [str(x) for x in existing] if isinstance(existing, list) else []
+            if pr_key.lower() not in {x.lower() for x in items}:
+                items.append(pr_key)
+            meta["force_review_prs"] = items
+        else:
+            meta["manual_run_requested_at"] = int(time.time())
+        save_meta(meta_path, meta)
+
+
 def _poll_target_prs(
     cfg: Config,
     target_prs: list[str],
@@ -1358,9 +1386,10 @@ def _poll_target_prs(
     *,
     dry_run: bool,
     repo_errors: list[tuple[str, str]],
-) -> list[tuple[int, int, str, str, str, dict[str, Any]]]:
+) -> tuple[list[tuple[int, int, str, str, str, dict[str, Any]]], list[str]]:
     watched_map = {r.lower(): r for r in cfg.watched_repos}
     candidates: list[tuple[int, int, str, str, str, dict[str, Any]]] = []
+    terminal_keys: list[str] = []
     seen_keys: set[str] = set()
     ttl_seconds = cfg.lock_ttl_seconds
 
@@ -1370,12 +1399,14 @@ def _poll_target_prs(
         except ValueError as exc:
             print(f"[watch_prs] {exc}", file=sys.stderr)
             repo_errors.append((raw_key, str(exc)))
+            terminal_keys.append(raw_key)
             continue
         repo = watched_map.get(raw_repo.lower())
         if not repo:
             msg = f"Repository '{raw_repo}' is not in WATCHED_REPOS."
             print(f"[watch_prs] {msg}", file=sys.stderr)
             repo_errors.append((raw_repo, msg))
+            terminal_keys.append(raw_key)
             continue
         pr_key = f"{repo}#{number}"
         if pr_key.lower() in seen_keys:
@@ -1387,11 +1418,13 @@ def _poll_target_prs(
             print(f"[watch_prs] {exc}; no longer tracking {pr_key}.", file=sys.stderr)
             if not dry_run:
                 _set_pr_lifecycle(state_path, pr_key, "NOT_FOUND")
+            terminal_keys.append(pr_key)
             continue
         except RuntimeError as exc:
             msg = str(exc)
             print(f"[watch_prs] {msg}", file=sys.stderr)
             repo_errors.append((repo, msg))
+            # Keep queued on transient GitHub/network errors so the next poll retries.
             continue
         if not pr:
             continue
@@ -1400,6 +1433,7 @@ def _poll_target_prs(
             _set_pr_lifecycle(state_path, pr_key, pr_state)
         if pr_state in ("CLOSED", "MERGED"):
             print(f"[watch_prs] Skipping {pr_key}: PR is {pr_state}.")
+            terminal_keys.append(pr_key)
             continue
         head_sha = str(pr.get("headRefOid") or "")
         if not head_sha:
@@ -1410,7 +1444,7 @@ def _poll_target_prs(
             continue
         attempts = _safe_int(entry.get("attempts"), 0) if entry.get("head_sha") == head_sha else 0
         candidates.append((attempts, number, repo, pr_key, head_sha, pr))
-    return candidates
+    return candidates, terminal_keys
 
 
 def poll_once(
@@ -1427,20 +1461,21 @@ def poll_once(
 
     meta_path = cfg.data_dir / "meta.json"
     explicit_targets: list[str] | None = None
-    consume_run = False
-    consume_prs: list[str] = []
+    queued_targets: list[str] = []
+    clear_manual_run_after = False
+    clean_only_pr = ""
 
     if only_pr:
         try:
-            raw_repo, _, clean_pr_key = _validate_pr_key(only_pr)
+            raw_repo, _, clean_only_pr = _validate_pr_key(only_pr)
         except ValueError as exc:
             print(f"[watch_prs] {exc}", file=sys.stderr)
             return 2
         if raw_repo.lower() not in {r.lower() for r in cfg.watched_repos}:
             print(f"[watch_prs] Repository '{raw_repo}' is not in WATCHED_REPOS.", file=sys.stderr)
             return 2
-        explicit_targets = [clean_pr_key]
-        consume_prs = [clean_pr_key]
+        explicit_targets = [clean_only_pr]
+        queued_targets = [clean_only_pr]
     else:
         manual_run_requested, queued_prs = _read_manual_triggers(meta_path)
         sched = evaluate_schedule(
@@ -1450,12 +1485,13 @@ def poll_once(
             end_raw=cfg.schedule_end,
             tz_name=cfg.schedule_timezone,
         )
+        for warning in sched.get("warnings") or []:
+            print(f"[watch_prs] Warning: {warning}", file=sys.stderr)
+        queued_targets = list(queued_prs)
         if ignore_schedule or manual_run_requested or sched["allowed"]:
-            consume_run = manual_run_requested
-            consume_prs = queued_prs
+            clear_manual_run_after = manual_run_requested
         elif queued_prs:
-            explicit_targets = queued_prs
-            consume_prs = queued_prs
+            explicit_targets = list(queued_prs)
         else:
             print(f"[watch_prs] {sched['message']}; skipping this cycle.")
             return 0
@@ -1474,20 +1510,28 @@ def poll_once(
         migrate_legacy_data_dir(cfg.data_dir)
         lock_owner = acquire_lock(lock_path, stale_seconds=ttl_seconds)
         if not lock_owner:
-            print("[watch_prs] Another review run holds the lock; skipping this cycle.")
+            if clean_only_pr:
+                _enqueue_manual_trigger(meta_path, clean_only_pr)
+                print(f"[watch_prs] Another review run holds the lock; queued {clean_only_pr} for the next cycle.")
+            elif ignore_schedule:
+                _enqueue_manual_trigger(meta_path)
+                print("[watch_prs] Another review run holds the lock; queued manual run for the next cycle.")
+            else:
+                print("[watch_prs] Another review run holds the lock; skipping this cycle.")
             return 0
-        _consume_manual_triggers(meta_path, clear_run=consume_run, clear_prs=consume_prs)
 
     launched = 0
     keep_lock = False
     repo_errors: list[tuple[str, str]] = []
+    consumed_prs: list[str] = []
+    queued_lookup = {q.lower(): q for q in queued_targets}
     try:
         state = load_state(state_path, backup_corrupt=not dry_run)
         candidates: list[tuple[int, int, str, str, str, dict[str, Any]]] = []
         candidate_keys: set[str] = set()
 
         if explicit_targets is not None:
-            candidates = _poll_target_prs(
+            candidates, terminal = _poll_target_prs(
                 cfg,
                 explicit_targets,
                 state_path,
@@ -1495,9 +1539,26 @@ def poll_once(
                 dry_run=dry_run,
                 repo_errors=repo_errors,
             )
+            consumed_prs.extend(terminal)
             if only_pr and repo_errors and not candidates:
                 return 2
         else:
+            # Always prioritize queued PRs ahead of the normal scan so MAX_PRS_PER_RUN cannot drop them.
+            priority_candidates: list[tuple[int, int, str, str, str, dict[str, Any]]] = []
+            if queued_targets:
+                priority_candidates, terminal = _poll_target_prs(
+                    cfg,
+                    queued_targets,
+                    state_path,
+                    state,
+                    dry_run=dry_run,
+                    repo_errors=repo_errors,
+                )
+                consumed_prs.extend(terminal)
+                for _att, _num, _repo, pr_key, _sha, _pr in priority_candidates:
+                    candidate_keys.add(pr_key.lower())
+
+            scan_candidates: list[tuple[int, int, str, str, str, dict[str, Any]]] = []
             for repo in cfg.watched_repos:
                 seen_numbers: set[int] = set()
                 repo_prs: list[dict[str, Any]] = []
@@ -1600,10 +1661,11 @@ def poll_once(
                     if pr_key.lower() in candidate_keys:
                         continue
                     candidate_keys.add(pr_key.lower())
-                    candidates.append((attempts, number, repo, pr_key, head_sha, pr))
+                    scan_candidates.append((attempts, number, repo, pr_key, head_sha, pr))
 
             # Prefer PRs with the fewest attempts so one stuck PR never starves the queue.
-            candidates.sort(key=lambda item: (item[0], item[1]))
+            scan_candidates.sort(key=lambda item: (item[0], item[1]))
+            candidates = priority_candidates + scan_candidates
 
         # Hold a dispatch-phase reservation so an early callback cannot delete review.lock
         # while subsequent PRs in the same sidecar batch are still launching.
@@ -1649,6 +1711,8 @@ def poll_once(
                     rc = invoke_sidecar_agent(prompt)
                     if rc == 0:
                         keep_lock = True
+                        if pr_key.lower() in queued_lookup:
+                            consumed_prs.append(queued_lookup[pr_key.lower()])
                         print(f"[watch_prs] Dispatched sidecar review for {pr_key} @ {head_sha[:7]}")
                     else:
                         if lock_owner:
@@ -1674,6 +1738,8 @@ def poll_once(
                         )
                     except WatcherStopped as exc:
                         stopped = exc
+                    if not stopped and pr_key.lower() in queued_lookup:
+                        consumed_prs.append(queued_lookup[pr_key.lower()])
                     # Reload state to preserve whatever status (clean/issues/blocked) the agent wrote.
                     latest_state = load_state(state_path)
                     latest_entry = latest_state.get(pr_key)
@@ -1714,6 +1780,12 @@ def poll_once(
         finally:
             if holding_dispatch and lock_owner:
                 release_lock(lock_path, owner=lock_owner, pr_key=dispatch_sentinel)
+            if not dry_run:
+                _consume_manual_triggers(
+                    meta_path,
+                    clear_run=clear_manual_run_after and not repo_errors,
+                    clear_prs=consumed_prs,
+                )
 
         if repo_errors:
             if not dry_run:

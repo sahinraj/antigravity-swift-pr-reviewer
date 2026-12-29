@@ -173,7 +173,13 @@ App sidecar and headless `launchd` modes share `~/.local/state/swift-pr-reviewer
 | `NOTIFY_CHANNEL` | `macos` | `macos`, `slack`, `teams`, or comma-separated list (e.g. `macos,slack`) |
 | `WEBHOOK_URL` | `""` | Slack incoming webhook URL, or Microsoft Teams **Workflows** webhook URL (Adaptive Card; Office 365 Connectors were retired in May 2026) |
 | `XCODE_SCHEME` | *(auto)* | Optional default scheme override for `xcodebuild test`. When set, an Xcode workspace or project is built even if the repo also has a root `Package.swift` |
+| `DEVICE_FAMILY` | `auto` | Simulator device family when `SIMULATOR_NAME` is unset: `auto`, `iphone`, or `ipad` (also selectable in the settings panel) |
 | `SIMULATOR_NAME` | *(auto)* | Optional iOS Simulator name override (otherwise picks an iPad simulator for iPad-only `TARGETED_DEVICE_FAMILY = 2` schemes, and iPhone otherwise) |
+| `REVIEWER_PAUSED` | `false` | Pause automatic polling without disabling the plugin (`true` / `false`; toggle live with **Pause / Resume** in the settings panel) |
+| `SCHEDULE_DAYS` | `mon,tue,wed,thu,fri,sat,sun` | Comma-separated active days for automatic polling (e.g. `mon,tue,wed,thu,fri`) |
+| `SCHEDULE_START` | `00:00` | Active window start time in 24-hour `HH:MM` format (e.g. `08:00`) |
+| `SCHEDULE_END` | `24:00` | Active window end time in 24-hour `HH:MM` format or `24:00` (e.g. `17:00`; supports overnight windows when start > end) |
+| `SCHEDULE_TIMEZONE` | *(local)* | Optional IANA timezone (e.g. `America/Los_Angeles`); empty or `local` uses system local time |
 | `TRUSTED_AUTHORS` | `""` | Optional comma-separated GitHub handles allowed to run builds/tests on cross-repository PRs (same-repository PRs are trusted by default) |
 | `REVIEW_TIMEOUT_MINUTES` | `45` | Timeout passed to `agy -p --print-timeout` in headless mode (with a 2-minute subprocess grace buffer); lock/pending TTLs scale above this automatically |
 | `BUILD_TIMEOUT_MINUTES` | `180` | Maximum run time for a single `scripts/pr-build.py test` run before stopping the build process group and heartbeats |

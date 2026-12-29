@@ -306,7 +306,7 @@ def get_snapshot(
     )
     if shutil.which("agentapi"):
         run_now_available = "sidecar"
-    elif shutil.which("agy"):
+    elif _can_run_headless():
         run_now_available = "headless"
     else:
         run_now_available = "queued"
@@ -578,9 +578,23 @@ def trigger_run_now(
         reset_pr_state(clean_key, state_dir=resolved_dir)
 
     resolved_dir.mkdir(parents=True, exist_ok=True)
+    meta_path = resolved_dir / "meta.json"
+    if _is_review_lock_active(resolved_dir):
+        watch_prs._enqueue_manual_trigger(meta_path, clean_key)
+        target_label = clean_key or "a one-time run"
+        msg = f"Another review is running right now — queued {target_label} for the next cycle."
+        return {
+            "started": False,
+            "queued": True,
+            "mode": "queued",
+            "pr_key": clean_key,
+            "log_path": "",
+            "message": msg,
+        }
+
     if shutil.which("agentapi"):
         mode = "sidecar"
-    elif shutil.which("agy"):
+    elif _can_run_headless():
         mode = "headless"
     else:
         mode = ""
@@ -622,28 +636,17 @@ def trigger_run_now(
             "message": f"Started {mode} review check for {target_label}. Log: {log_path}",
         }
 
-    meta_path = resolved_dir / "meta.json"
-    with watch_prs._lock_guard(meta_path):
-        meta = watch_prs.load_meta(meta_path)
-        if clean_key:
-            existing = meta.get("force_review_prs")
-            items = [str(x) for x in existing] if isinstance(existing, list) else []
-            if clean_key.lower() not in {x.lower() for x in items}:
-                items.append(clean_key)
-            meta["force_review_prs"] = items
-        else:
-            meta["manual_run_requested_at"] = int(time.time())
-        watch_prs.save_meta(meta_path, meta)
+    watch_prs._enqueue_manual_trigger(meta_path, clean_key)
 
     if clean_key:
         msg = (
             f"Reset {clean_key} and queued it for the next poll (even if paused or outside schedule). "
-            "Neither agentapi nor agy was found on PATH in the settings server."
+            "No runnable sidecar or installed headless job was found in the settings server."
         )
     else:
         msg = (
             "Queued a one-time run for the next poll (even if paused or outside schedule). "
-            "Neither agentapi nor agy was found on PATH in the settings server."
+            "No runnable sidecar or installed headless job was found in the settings server."
         )
     return {
         "started": False,
@@ -655,11 +658,33 @@ def trigger_run_now(
     }
 
 
+def _headless_plist_path() -> Path:
+    return Path.home() / "Library" / "LaunchAgents" / "com.sahinraj.swift-pr-reviewer.plist"
+
+
+def _can_run_headless() -> bool:
+    return bool(shutil.which("agy")) and _headless_plist_path().is_file()
+
+
+def _is_review_lock_active(state_dir: Path) -> bool:
+    lock_path = state_dir / "review.lock"
+    if not lock_path.is_file():
+        return False
+    info = watch_prs._read_lock_info(lock_path)
+    if not info:
+        return False
+    acquired_at = watch_prs._safe_float(info.get("acquired_at"), 0.0)
+    ttl = max(_pending_ttl(), watch_prs._safe_int(info.get("ttl"), 0))
+    return acquired_at > 0 and (time.time() - acquired_at) < ttl
+
+
 def format_snapshot_text(snap: dict[str, Any]) -> str:
     lines = ["Swift PR Auto-Reviewer settings (effective):"]
     sched = snap.get("schedule_status")
     if isinstance(sched, dict) and sched.get("message"):
         lines.append(f"Status: {sched['message']}")
+        for warning in sched.get("warnings") or []:
+            lines.append(f"Warning: {warning}")
     if snap.get("manual_run_queued"):
         lines.append("Pending manual run: queued for next poll")
     queued_prs = snap.get("queued_prs") or []

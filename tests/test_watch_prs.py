@@ -1694,6 +1694,93 @@ wait
         self.assertEqual(watch_prs.poll_once(paused_cfg, mode="sidecar", dry_run=True, only_pr="bad-key"), 2)
         self.assertEqual(watch_prs.poll_once(paused_cfg, mode="sidecar", dry_run=True, only_pr="other/repo#9"), 2)
 
+    def test_manual_trigger_reliability_and_schedule_warnings(self) -> None:
+        # 1. Invalid schedule values emit warnings instead of failing silently.
+        bad = watch_prs.evaluate_schedule(
+            paused=False,
+            days_raw="mon-fri",
+            start_raw="8:00",
+            end_raw="25:00",
+            tz_name="Not/A_Zone",
+        )
+        self.assertTrue(any("SCHEDULE_DAYS" in w for w in bad["warnings"]))
+        self.assertTrue(any("SCHEDULE_START" in w for w in bad["warnings"]))
+        self.assertTrue(any("SCHEDULE_END" in w for w in bad["warnings"]))
+        self.assertTrue(any("SCHEDULE_TIMEZONE" in w for w in bad["warnings"]))
+
+        same = watch_prs.evaluate_schedule(paused=False, start_raw="09:00", end_raw="09:00")
+        self.assertTrue(any("equals" in w for w in same["warnings"]))
+
+        # 2. When review.lock is held, --only-pr and --ignore-schedule queue into meta.json.
+        meta_path = self.cfg.data_dir / "meta.json"
+        lock_path = self.cfg.data_dir / "review.lock"
+        owner = watch_prs.acquire_lock(lock_path, stale_seconds=3600)
+        assert owner
+        try:
+            self.assertEqual(
+                watch_prs.poll_once(self.cfg, mode="sidecar", dry_run=False, only_pr="acme/ios-app#7"),
+                0,
+            )
+            self.assertEqual(
+                watch_prs.poll_once(self.cfg, mode="sidecar", dry_run=False, ignore_schedule=True),
+                0,
+            )
+        finally:
+            watch_prs.release_lock(lock_path, owner=owner)
+        meta_after_lock = watch_prs.load_meta(meta_path)
+        self.assertIn("acme/ios-app#7", meta_after_lock.get("force_review_prs", []))
+        self.assertGreater(meta_after_lock.get("manual_run_requested_at", 0), 0)
+
+        # 3. Transient gh error keeps queued PR and manual_run_requested_at intact.
+        paused_cfg = watch_prs.Config(**{**self.cfg.__dict__, "reviewer_paused": True})
+        with mock.patch.object(watch_prs, "fetch_pr_status", side_effect=RuntimeError("offline")), mock.patch.object(
+            watch_prs, "fetch_review_requests", side_effect=RuntimeError("offline")
+        ):
+            rc = watch_prs.poll_once(paused_cfg, mode="sidecar", dry_run=False)
+            self.assertEqual(rc, 1)
+        meta_after_err = watch_prs.load_meta(meta_path)
+        self.assertIn("acme/ios-app#7", meta_after_err.get("force_review_prs", []))
+        self.assertGreater(meta_after_err.get("manual_run_requested_at", 0), 0)
+
+        # 4. Queued PR #7 is prioritized ahead of PR #3 when MAX_PRS_PER_RUN=1.
+        pr3 = {
+            "number": 3,
+            "state": "OPEN",
+            "isDraft": False,
+            "headRefOid": "3333333333333333333333333333333333333333",
+            "title": "Earlier PR",
+            "author": {"login": "bob"},
+            "baseRefName": "main",
+            "headRefName": "feat/3",
+            "url": "https://github.com/acme/ios-app/pull/3",
+            "isCrossRepository": False,
+        }
+        pr7 = {
+            **pr3,
+            "number": 7,
+            "headRefOid": "7777777777777777777777777777777777777777",
+            "title": "Queued PR",
+            "headRefName": "feat/7",
+            "url": "https://github.com/acme/ios-app/pull/7",
+        }
+        one_cfg = watch_prs.Config(**{**self.cfg.__dict__, "max_prs_per_run": 1})
+        watch_prs.save_meta(meta_path, {"force_review_prs": ["acme/ios-app#7"], "manual_run_requested_at": 1700000000})
+        dispatched: list[str] = []
+
+        def fake_dispatch(prompt: str) -> int:
+            dispatched.append(prompt)
+            return 0
+
+        with mock.patch.object(watch_prs, "fetch_pr_status", return_value=pr7), mock.patch.object(
+            watch_prs, "fetch_review_requests", return_value=[pr3, pr7]
+        ), mock.patch.object(watch_prs, "invoke_sidecar_agent", side_effect=fake_dispatch):
+            rc = watch_prs.poll_once(one_cfg, mode="sidecar", dry_run=False)
+            self.assertEqual(rc, 0)
+        self.assertEqual(len(dispatched), 1)
+        self.assertIn("acme/ios-app#7", dispatched[0])
+        self.assertNotIn("force_review_prs", watch_prs.load_meta(meta_path))
+        self.assertNotIn("manual_run_requested_at", watch_prs.load_meta(meta_path))
+
 
 if __name__ == "__main__":
     unittest.main()

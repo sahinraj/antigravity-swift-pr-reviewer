@@ -507,7 +507,11 @@
         document.getElementById("scheduleSummary").textContent = parts.join(" ");
 
         currentPaused = String((snap.settings || {}).REVIEWER_PAUSED || "false").toLowerCase() === "true";
+        loadedForm.REVIEWER_PAUSED = currentPaused ? "true" : "false";
         document.getElementById("pauseBtn").textContent = currentPaused ? "Resume" : "Pause";
+        if (Array.isArray(st.warnings) && st.warnings.length > 0) {
+          setStatus(st.warnings.join(" "), "err", "scheduleMsg");
+        }
       }
 
       function renderTracked(items) {
@@ -868,9 +872,21 @@
         setStatus(nextPaused ? "Pausing…" : "Resuming…", "info", "scheduleMsg");
         try {
           const out = await callTool("update_settings", { updates: { REVIEWER_PAUSED: nextPaused ? "true" : "false" } });
-          renderSnapshot(out.structured);
-          const warning = out.structured && out.structured.warning;
-          setStatus(warning || (nextPaused ? "Paused. Automatic checks are skipped until you resume." : "Resumed automatic checks."), warning ? "err" : "ok", "scheduleMsg");
+          const snap = out.structured;
+          if (snap) {
+            queuedPrKeys = new Set((snap.queued_prs || []).map((k) => String(k).toLowerCase()));
+            renderScheduleStatus(snap);
+            if (snap.sources && snap.sources.REVIEWER_PAUSED) {
+              renderSource("REVIEWER_PAUSED", snap.sources.REVIEWER_PAUSED);
+            }
+            renderTracked(snap.tracked_prs || []);
+          }
+          const warning = snap && snap.warning;
+          const schedWarn = snap && snap.schedule_status && Array.isArray(snap.schedule_status.warnings)
+            ? snap.schedule_status.warnings.join(" ")
+            : "";
+          const combined = [warning, schedWarn].filter(Boolean).join(" ");
+          setStatus(combined || (nextPaused ? "Paused. Automatic checks are skipped until you resume." : "Resumed automatic checks."), combined ? "err" : "ok", "scheduleMsg");
         } catch (err) {
           setStatus(err.message || String(err), "err", "scheduleMsg");
         }
