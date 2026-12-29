@@ -13,6 +13,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Improved
 - **Evidence-based comment filtering:** Required verifying every draft finding against surrounding context in the isolated worktree and dropping speculative, pre-existing, duplicate, and stylistic comments.
 
+### Fixed
+- **Simulator device family selection:** Stripped quotes from `TARGETED_DEVICE_FAMILY` values, searched all available iOS runtimes for the preferred family before falling back to any simulator, and added `DEVICE_FAMILY` / `--device-family` (`auto` | `iphone` | `ipad`).
+
 ## [1.2.1] - 2026-12-28
 
 ### Fixed

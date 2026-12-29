@@ -802,6 +802,77 @@ raise SystemExit(rc)
         self.assertEqual(rc, 4)
         mocked_sub.assert_not_called()
 
+    def test_detect_quoted_device_family_and_older_runtime_ipad(self) -> None:
+        proj = self.worktree / "QuotedPad.xcodeproj"
+        proj.mkdir()
+        quoted_settings = mock.Mock(
+            returncode=0,
+            stdout='    TARGETED_DEVICE_FAMILY = "2"\n',
+            stderr="",
+        )
+        with mock.patch.object(pr_build.subprocess, "run", return_value=quoted_settings):
+            self.assertEqual(pr_build._detect_device_family("xcodebuild", "project", proj, "QuotedPad"), "ipad")
+
+        # Newer iOS runtime only has iPhone; older runtime has iPad -> must pick iPad for preferred_family="ipad".
+        sim_json = json.dumps(
+            {
+                "devices": {
+                    "com.apple.CoreSimulator.SimRuntime.iOS-26-2": [
+                        {"name": "iPhone Duo", "udid": "PHONE-NEW", "isAvailable": True},
+                    ],
+                    "com.apple.CoreSimulator.SimRuntime.iOS-26-0": [
+                        {"name": "iPad Pro 13-inch (M5)", "udid": "PAD-OLD", "isAvailable": True},
+                    ],
+                }
+            }
+        )
+        with mock.patch.object(
+            pr_build.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=sim_json, stderr="")
+        ):
+            self.assertEqual(
+                pr_build._pick_ios_simulator("xcrun", preferred_family="ipad"),
+                ("iPad Pro 13-inch (M5)", "id=PAD-OLD"),
+            )
+
+    def test_run_test_respects_device_family_setting_and_override(self) -> None:
+        proj = self.worktree / "App.xcodeproj"
+        proj.mkdir()
+        with mock.patch.object(pr_build.shutil, "which", return_value="/usr/bin/tool"), mock.patch.object(
+            pr_build, "_detect_device_family"
+        ) as mocked_detect, mock.patch.object(
+            pr_build, "_pick_ios_simulator", return_value=("iPad Pro", "id=PAD-1")
+        ) as mocked_pick, mock.patch.object(
+            pr_build, "_run_with_heartbeat", return_value=0
+        ):
+            with mock.patch.dict(os.environ, {"DEVICE_FAMILY": "ipad"}, clear=False):
+                rc = pr_build._run_test(
+                    "project",
+                    proj,
+                    worktree_dir=self.worktree,
+                    cache_root=self.cache_root,
+                    repo="acme/app",
+                    pr_number="42",
+                    head_sha=self.actual_head,
+                    scheme_override="App",
+                )
+            self.assertEqual(rc, 0)
+            mocked_detect.assert_not_called()
+            self.assertEqual(mocked_pick.call_args.kwargs["preferred_family"], "ipad")
+
+            rc2 = pr_build._run_test(
+                "project",
+                proj,
+                worktree_dir=self.worktree,
+                cache_root=self.cache_root,
+                repo="acme/app",
+                pr_number="42",
+                head_sha=self.actual_head,
+                scheme_override="App",
+                device_family_override="iphone",
+            )
+            self.assertEqual(rc2, 0)
+            self.assertEqual(mocked_pick.call_args.kwargs["preferred_family"], "iphone")
+
 
 if __name__ == "__main__":
     unittest.main()

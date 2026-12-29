@@ -398,7 +398,8 @@ def _detect_device_family(xcodebuild: str, kind: str, target: Path, scheme: str)
         key, val = line.split("=", 1)
         if key.strip() != "TARGETED_DEVICE_FAMILY":
             continue
-        tokens = {tok.strip() for tok in val.split(",") if tok.strip()}
+        tokens = {tok.strip().strip('"').strip("'").strip() for tok in val.split(",") if tok.strip()}
+        tokens.discard("")
         if tokens:
             families.append(tokens)
     if families and any(f == {"2"} for f in families) and not any(f == {"1"} for f in families):
@@ -440,10 +441,10 @@ def _pick_ios_simulator(
     if not isinstance(devices_map, dict):
         return fallback
 
+    ios_runtimes = [r for r in sorted(devices_map.keys(), key=_runtime_version, reverse=True) if "iOS" in r]
     preferred_token = "iPad" if preferred_family.lower() == "ipad" else "iPhone"
-    for runtime in sorted(devices_map.keys(), key=_runtime_version, reverse=True):
-        if "iOS" not in runtime:
-            continue
+    # Search all iOS runtimes for the preferred device family before falling back to any simulator.
+    for runtime in ios_runtimes:
         entries = devices_map.get(runtime)
         if not isinstance(entries, list):
             continue
@@ -452,7 +453,11 @@ def _pick_ios_simulator(
                 name = str(entry["name"])
                 if name == wanted_name if wanted_name else preferred_token in name:
                     return name, _simulator_specifier(entry)
-        if wanted_name:
+    if wanted_name:
+        return fallback
+    for runtime in ios_runtimes:
+        entries = devices_map.get(runtime)
+        if not isinstance(entries, list):
             continue
         for entry in entries:
             if isinstance(entry, dict) and entry.get("isAvailable") and entry.get("name"):
@@ -528,6 +533,7 @@ def _run_test(
     head_sha: str,
     scheme_override: str,
     simulator_override: str = "",
+    device_family_override: str = "",
     data_dir: Path | None = None,
     lock_owner: str = "",
     heartbeat_interval_seconds: float = DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
@@ -582,7 +588,13 @@ def _run_test(
         scheme = str(schemes[0])
 
     sim_setting = simulator_override or notify.load_setting("SIMULATOR_NAME", "").strip()
-    preferred_family = "iphone" if sim_setting else _detect_device_family(xcodebuild, kind, target, scheme)
+    family_setting = (device_family_override or notify.load_setting("DEVICE_FAMILY", "auto")).strip().lower()
+    if sim_setting:
+        preferred_family = "iphone"
+    elif family_setting in ("iphone", "ipad"):
+        preferred_family = family_setting
+    else:
+        preferred_family = _detect_device_family(xcodebuild, kind, target, scheme)
     sim_name, sim_specifier = _pick_ios_simulator(simctl, preferred_family=preferred_family, simulator_override=sim_setting)
     if not sim_name:
         print("No available iOS Simulator found.", file=sys.stderr)
@@ -703,6 +715,12 @@ def main(argv: list[str] | None = None) -> int:
         if name == "test":
             sp.add_argument("--scheme", default="", help="Optional Xcode scheme override")
             sp.add_argument("--simulator", default="", help="Optional iOS Simulator name override")
+            sp.add_argument(
+                "--device-family",
+                choices=["auto", "iphone", "ipad"],
+                default="",
+                help="Optional simulator device family override (auto, iphone, or ipad)",
+            )
             sp.add_argument("--data-dir", default="", help="Optional watcher state directory for periodic heartbeats")
             sp.add_argument("--lock-owner", default="", help="Optional lock owner ID for periodic heartbeats")
 
@@ -753,6 +771,7 @@ def main(argv: list[str] | None = None) -> int:
             head_sha=head_sha,
             scheme_override=args.scheme,
             simulator_override=args.simulator,
+            device_family_override=args.device_family,
             data_dir=data_dir,
             lock_owner=lock_owner,
         )
