@@ -29,7 +29,7 @@
 
   <main id="top">
     <section class="hero">
-      <div class="eyebrow">v1.1.1 · Google Antigravity Plugin · Sidecar + MCP App + launchd · macOS</div>
+      <div class="eyebrow">v1.2.0 · Google Antigravity Plugin · Sidecar + MCP App + launchd · macOS</div>
       <h1>Hourly iOS PR reviews.<br><span>Zero wasted tokens.</span></h1>
       <p class="hero-copy">An open-source Antigravity plugin that watches your GitHub and GitHub Enterprise repos, checks out requested PRs into isolated git worktrees, builds and runs unit tests, posts polite Principal-level feedback, and pings you the moment a PR is ready for manual review.</p>
       <div class="actions">
@@ -260,7 +260,7 @@
 cd antigravity-swift-pr-reviewer
 ./install.sh --with-swift-master --headless</code></pre>
       </div>
-      <p class="section-lead">Upgrading an existing headless setup? Replace the rules in <code>~/.gemini/antigravity-cli/settings.json</code> and delete old broad grants (<code>command(gh api)</code>, <code>command(python3)</code>, <code>command(xcodebuild)</code>, <code>command(xcrun simctl)</code>, and <code>command(swift test)</code>) as shown in the <a class="inline-link" href="https://github.com/sahinraj/antigravity-swift-pr-reviewer#headless-mode-permissions-geminiantigravity-clisettingsjson">headless permissions guide</a>.</p>
+      <p class="section-lead">Upgrading an existing headless setup? Replace the rules in <code>~/.gemini/antigravity-cli/settings.json</code>, delete old broad grants (<code>command(gh api)</code>, <code>command(python3)</code>, <code>command(xcodebuild)</code>, <code>command(xcrun simctl)</code>, and <code>command(swift test)</code>), and add the two new <code>deny</code> entries (<code>scripts/pr-config.py</code> and <code>mcp(swift-pr-reviewer_settings/*)</code>) as shown in the <a class="inline-link" href="https://github.com/sahinraj/antigravity-swift-pr-reviewer#headless-mode-permissions-geminiantigravity-clisettingsjson">headless permissions guide</a>.</p>
 
       <div class="steps">
         <div class="step">
@@ -276,7 +276,7 @@ cd antigravity-swift-pr-reviewer
         <div class="step">
           <span class="step-num">3</span>
           <h3>Verify once &amp; keep awake</h3>
-          <p>Run <code>watch_prs.py --dry-run</code> (or <code>/swift-pr-review</code> in chat) to test immediately, toggle settings live anytime with <code>/swift-pr-config</code>, and enable <strong>Prevent sleep</strong> + <strong>Keep in menu bar</strong> in App settings.</p>
+          <p>Run <code>watch_prs.py --dry-run</code> (or <code>/swift-pr-review</code> in chat) to test immediately, toggle settings or switch releases live in <strong>PR Reviewer Settings</strong> / <code>/swift-pr-config</code>, and enable <strong>Prevent sleep</strong> + <strong>Keep in menu bar</strong> in App settings.</p>
         </div>
       </div>
 
@@ -294,7 +294,7 @@ cd antigravity-swift-pr-reviewer
 
   <footer>
     <span>Built by <a class="inline-link" href="https://github.com/sahinraj">Sahin Nisar Raj</a></span>
-    <span>Independent open-source project · MIT licensed · Pairs with <a class="inline-link" href="https://sahinraj.github.io/ios-swift-master-copilot/">iOS Swift Master</a></span>
+    <span><a class="inline-link" href="https://github.com/sahinraj/antigravity-swift-pr-reviewer/releases">Releases</a> · MIT licensed · Pairs with <a class="inline-link" href="https://sahinraj.github.io/ios-swift-master-copilot/">iOS Swift Master</a></span>
   </footer>
 
   <script>
