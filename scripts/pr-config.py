@@ -295,8 +295,14 @@ def get_snapshot(
         notify.CONFIG_ENV_PATH = orig_env
         notify.AGY_CONFIG_PATH = orig_agy
 
-    state_entries = list_tracked_prs(resolved_state_dir)
     manual_run_queued, queued_prs = watch_prs._read_manual_triggers(resolved_state_dir / "meta.json")
+    state_entries = list_tracked_prs(
+        resolved_state_dir,
+        github_host=settings.get("GITHUB_HOST", "github.com"),
+        queued_prs=queued_prs,
+    )
+    watched_list = [r.strip() for r in settings.get("WATCHED_REPOS", "").split(",") if r.strip()]
+    dashboard_summary = build_dashboard_summary(state_entries, watched_repos=watched_list)
     schedule_status = watch_prs.evaluate_schedule(
         paused=settings["REVIEWER_PAUSED"].lower() in ("true", "1", "yes"),
         days_raw=settings["SCHEDULE_DAYS"],
@@ -317,28 +323,99 @@ def get_snapshot(
         "config_env_path": str(env_path),
         "state_dir": str(resolved_state_dir),
         "tracked_prs": state_entries,
+        "dashboard_summary": dashboard_summary,
         "schedule_status": schedule_status,
         "manual_run_queued": manual_run_queued,
         "queued_prs": queued_prs,
         "run_now_available": run_now_available,
+        "generated_at": int(time.time()),
     }
 
 
-def list_tracked_prs(state_dir: Path) -> list[dict[str, Any]]:
+def _safe_pr_url(github_host: str, repo: str, number: int) -> str:
+    try:
+        host = validators.validate_github_host(github_host or "github.com")
+        clean_repo = validators.validate_repo(repo)
+    except ValueError:
+        return ""
+    if number < 1:
+        return ""
+    return f"https://{host}/{clean_repo}/pull/{number}"
+
+
+def build_dashboard_summary(
+    entries: list[dict[str, Any]],
+    *,
+    watched_repos: list[str] | None = None,
+) -> dict[str, Any]:
+    counts = {
+        "total": len(entries),
+        "open": 0,
+        "pending": 0,
+        "clean": 0,
+        "attention": 0,
+        "queued": 0,
+        "closed_merged": 0,
+    }
+    repos: set[str] = {r for r in (watched_repos or []) if r}
+    for item in entries:
+        repo = str(item.get("repo") or "")
+        if repo:
+            repos.add(repo)
+        pr_state = str(item.get("pr_state") or "OPEN").upper()
+        status = str(item.get("status") or "").lower()
+        if item.get("queued"):
+            counts["queued"] += 1
+        if pr_state in ("CLOSED", "MERGED"):
+            counts["closed_merged"] += 1
+            continue
+        if pr_state == "OPEN":
+            counts["open"] += 1
+            if status == "pending":
+                counts["pending"] += 1
+            elif status == "clean":
+                counts["clean"] += 1
+            elif status in ("issues", "blocked", "failed"):
+                counts["attention"] += 1
+    return {**counts, "repos": sorted(repos, key=str.lower)}
+
+
+def list_tracked_prs(
+    state_dir: Path,
+    *,
+    github_host: str = "github.com",
+    queued_prs: list[str] | None = None,
+) -> list[dict[str, Any]]:
     state_path = state_dir / "state.json"
     state = watch_prs.load_state(state_path, backup_corrupt=False)
+    queued_set = {q.lower() for q in (queued_prs or [])}
     items: list[dict[str, Any]] = []
     for pr_key, entry in state.items():
         if not isinstance(entry, dict):
             continue
+        repo = ""
+        number = 0
+        url = ""
+        match = _PR_KEY_RE.match(pr_key)
+        if match:
+            repo = match.group(1)
+            number = int(match.group(2))
+            url = _safe_pr_url(github_host, repo, number)
         items.append(
             {
                 "pr_key": pr_key,
+                "repo": repo,
+                "number": number,
+                "url": url,
                 "head_sha": str(entry.get("head_sha", "")),
                 "status": str(entry.get("status", "")),
                 "pr_state": str(entry.get("pr_state", "OPEN")),
                 "attempts": watch_prs._safe_int(entry.get("attempts"), 0),
                 "updated_at": watch_prs._safe_int(entry.get("updated_at"), 0),
+                "closed_at": watch_prs._safe_int(entry.get("closed_at"), 0),
+                "error": str(entry.get("error", ""))[:240],
+                "gave_up": bool(entry.get("gave_up", False)),
+                "queued": pr_key.lower() in queued_set,
             }
         )
     items.sort(key=lambda item: (-item["updated_at"], item["pr_key"]))
