@@ -64,7 +64,7 @@ def _git(args: list[str], *, timeout: int, failure: str) -> str:
     # stdin must be closed: the settings server's own stdin carries its requests.
     try:
         proc = subprocess.run(
-            ["git", *args],
+            ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *args],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
