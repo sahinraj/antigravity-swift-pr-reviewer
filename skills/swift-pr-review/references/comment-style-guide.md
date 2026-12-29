@@ -36,10 +36,14 @@ Use consistent, scannable prefixes so authors know immediately what blocks merge
 ### Good (SwiftUI)
 > **[suggestion]** Using array index (`indices`) in `ForEach` here means row identity shifts when items are inserted or deleted, which can reset local `@State` and break animations. If `Item` is `Identifiable`, keying by `item.id` will keep animations and state stable.
 
+### Good (Docs / Plan Mismatch)
+> **[issue]** `docs/migration-plan.md:42` says the new offline queue retries up to 5 times with exponential backoff, but `SyncQueue.swift:88` stops after 3 attempts with a fixed 2-second delay. Could we align the plan doc or the retry constants before merging?
+
 ### Good (Clean PR Summary)
 > Checked out this PR in an isolated worktree and ran the unit test suite:
-> - **Build & tests:** `xcodebuild test` — 48/48 passed (iPhone 17 Simulator, Xcode)
-> - **Code review:** Clean diff, clear naming, concurrency isolation looks solid, and new edge cases have test coverage.
+> - **Coverage:** Reviewed 11/11 changed files (5 code, 3 tests, 2 docs/plans, 1 submodule update)
+> - **Build & tests:** `xcodebuild test` — 48/48 passed (iPhone 17 Simulator, Xcode; submodules synced)
+> - **Review:** Clean diff, accurate docs, clear naming, concurrency isolation looks solid, and new edge cases have test coverage.
 >
 > Everything looks good from my automated checks — ready for manual review and approval.
 
@@ -47,6 +51,9 @@ Use consistent, scannable prefixes so authors know immediately what blocks merge
 - Vague criticism: *"This code is messy."*
 - Formatting bikeshedding: *"Add a blank line here."*
 - Unverified speculation: *"This might leak memory maybe?"* without pointing to the retain cycle.
+- Diff-hunk guessing: flagging a missing `@MainActor` or guard without checking the enclosing type/caller.
+- Pre-existing pile-on: commenting on untouched legacy code outside the PR's scope.
+- Generic nagging: *"Please add tests/docs."* without naming the exact untested branch or inaccurate doc line.
 - Overclaiming: *"LGTM, approved!"* (never approve automatically).
 
 ## Optional Transparent Footer

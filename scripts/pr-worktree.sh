@@ -154,10 +154,13 @@ case "$ACTION" in
 
     mirror_git fetch --force origin -- "pull/${ARG_PR_NUMBER}/head:refs/remotes/pr/${ARG_PR_NUMBER}" >&2
     mirror_git fetch --force origin -- "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}" >&2
-    mirror_git worktree remove "$WORKTREE_DIR" --force >/dev/null 2>&1 || true
+    mirror_git worktree remove "$WORKTREE_DIR" --force --force >/dev/null 2>&1 || true
     rm -rf "$WORKTREE_DIR"
     mirror_git worktree prune >/dev/null 2>&1 || true
     mirror_git worktree add --quiet --detach "$WORKTREE_DIR" "refs/remotes/pr/${ARG_PR_NUMBER}" >&2
+    if [ -f "$WORKTREE_DIR/.gitmodules" ]; then
+      echo "Note: .gitmodules detected; trusted builds will initialize and update submodules via pr-build.py." >&2
+    fi
 
     echo "$WORKTREE_DIR"
     ;;
@@ -215,7 +218,7 @@ case "$ACTION" in
 
     if [ -d "$BARE_DIR" ]; then
       lock_repo
-      mirror_git worktree remove "$WORKTREE_DIR" --force 2>/dev/null || true
+      mirror_git worktree remove "$WORKTREE_DIR" --force --force 2>/dev/null || true
       mirror_git worktree prune 2>/dev/null || true
     fi
     rm -rf "$WORKTREE_DIR" "$DIFF_PATH" "$DERIVED_DATA_DIR" \

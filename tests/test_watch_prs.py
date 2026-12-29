@@ -365,6 +365,45 @@ class WatchPrsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             watch_prs.build_review_prompt("acme/ios-app", {**pr, "headRefOid": "not-a-sha"}, ghes_cfg)
 
+    def test_build_review_prompt_requires_full_coverage_and_submodule_policy(self) -> None:
+        base_pr = {
+            "number": 42,
+            "headRefOid": "abcdef1234567890abcdef1234567890abcdef12",
+            "title": "Update docs and submodule",
+            "author": {"login": "bob"},
+            "baseRefName": "main",
+            "headRefName": "docs/plan-update",
+            "url": "https://github.com/acme/ios-app/pull/42",
+            "isCrossRepository": False,
+        }
+        trusted_prompt = watch_prs.build_review_prompt("acme/ios-app", base_pr, self.cfg)
+        self.assertIn("gh pr view --json files,changedFiles", trusted_prompt)
+        self.assertIn("len(files) < changedFiles", trusted_prompt)
+        for term in (
+            "docs",
+            "plans",
+            "specs",
+            "config/scripts",
+            "submodule",
+            "surrounding context",
+            "speculative/unrelated noise",
+            "Coverage: Reviewed X/Y changed files",
+            "looks truncated",
+            "initializes submodules when `.gitmodules` exists",
+        ):
+            self.assertIn(term, trusted_prompt)
+
+        untrusted_pr = {**base_pr, "isCrossRepository": True}
+        diff_only_prompt = watch_prs.build_review_prompt("acme/ios-app", untrusted_pr, self.cfg)
+        self.assertIn("do NOT build, run tests, or initialize submodules", diff_only_prompt)
+        self.assertIn("gh pr view --json files,changedFiles", diff_only_prompt)
+        self.assertIn("len(files) < changedFiles", diff_only_prompt)
+        self.assertIn("Coverage: Reviewed X/Y changed files", diff_only_prompt)
+        self.assertIn("docs", diff_only_prompt)
+        self.assertIn("plans", diff_only_prompt)
+        self.assertIn("submodule", diff_only_prompt)
+        self.assertIn("nothing was built or tested", diff_only_prompt)
+
     def test_fetch_review_requests_timeout_and_ghes_host(self) -> None:
         with mock.patch.object(watch_prs.shutil, "which", return_value="/usr/bin/gh"), mock.patch.object(
             watch_prs.subprocess,

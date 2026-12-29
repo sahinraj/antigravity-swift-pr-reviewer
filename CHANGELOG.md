@@ -11,6 +11,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Review now** button next to **Reset** on each tracked PR (plus `run_now` and `review_pr_now` app-only MCP tools, `pr-config.py run-now` / `review-pr`, and `watch_prs.py --ignore-schedule` / `--only-pr`).
 - **DEVICE_FAMILY** selector (`auto` | `iPhone` | `iPad`) in the settings panel (`scripts/pr-config.py` and `scripts/pr-config-ui.html`).
 - **Live PR Dashboard & auto-refresh** in the settings panel: automatic polling (`15s` / `30s` / `60s`, pauses when hidden and preserves unsaved edits), KPI summary cards (`Open Tracked`, `In Progress`, `Clean`, `Attention`, `Queued`), status filter pills, repo filter, search box, clickable PR links, relative timestamps, attempt counts, and inline failure details.
+- **Submodule support for trusted PR builds:** `scripts/pr-build.py` initializes and updates git submodules recursively (with hooks/fsmonitor disabled, `protocol.file.allow=never`, `GIT_TERMINAL_PROMPT=0`, and heartbeat/timeout support) when `.gitmodules` is present, and `scripts/pr-worktree.sh` uses `worktree remove --force --force` to clean up populated submodules.
+- **Full-PR coverage & docs/plans checklist:** Updated `swift-pr-review` skill, `review-checklist.md`, `comment-style-guide.md`, `rules/AGENTS.md`, `agents/swift-pr-reviewer.md`, and `watch_prs.py` prompt to inventory and review every changed file (code, tests, docs, plans, specs, configs, scripts, and submodule updates) and include a `Coverage: Reviewed X/Y changed files` line in the review body.
+
+### Improved
+- **Evidence-based comment filtering:** Required verifying every draft finding against surrounding context in the isolated worktree and dropping speculative, pre-existing, duplicate, and stylistic comments.
+
+### Fixed
+- **Simulator device family selection:** Stripped quotes from `TARGETED_DEVICE_FAMILY` values, searched all available iOS runtimes for the preferred family before falling back to any simulator, and added `DEVICE_FAMILY` / `--device-family` (`auto` | `iphone` | `ipad`).
 
 ## [1.2.1] - 2026-12-28
 
