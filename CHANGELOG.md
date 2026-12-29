@@ -4,7 +4,7 @@ All notable changes to **Swift PR Auto-Reviewer** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.2.0] - 2026-12-28
 
 ### Added
 - **Update button and release dropdown** in the settings panel. Update installs the newest release. The dropdown installs any published release, including an older one, and stays on it until you change it. Settings, tracked PRs and synced skills are kept.
@@ -19,6 +19,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 - Settings tools that make changes are now only for the panel. In chat, `/swift-pr-config` uses `scripts/pr-config.py`. Headless setups should add the two new `deny` rules from the README.
+- Disabled git hooks and `fsmonitor` inside `scripts/plugin_update.py` `_git()` to match the other helper scripts.
 
 ## [1.1.1] - 2026-12-28
 

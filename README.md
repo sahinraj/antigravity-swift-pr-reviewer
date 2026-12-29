@@ -1,6 +1,7 @@
 # Antigravity Swift PR Auto-Reviewer
 
 [![Validate](https://github.com/sahinraj/antigravity-swift-pr-reviewer/actions/workflows/validate.yml/badge.svg)](https://github.com/sahinraj/antigravity-swift-pr-reviewer/actions/workflows/validate.yml)
+[![Release](https://img.shields.io/github/v/release/sahinraj/antigravity-swift-pr-reviewer?color=a78bfa)](https://github.com/sahinraj/antigravity-swift-pr-reviewer/releases/latest)
 [![Website](https://img.shields.io/badge/docs-GitHub%20Pages-63a8ff)](https://sahinraj.github.io/antigravity-swift-pr-reviewer/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-62e6bd)](LICENSE)
 
@@ -10,7 +11,7 @@ An open-source, all-in-one **Google Antigravity plugin + scheduled sidecar** for
 - **Isolated local builds & unit tests** — checks out every PR into a temporary `git worktree` with per-PR `DerivedData` (removed during cleanup), auto-selects an iPad or iPhone simulator (with `SIMULATOR_NAME` override), provides a local diff fallback (`pr-worktree.sh diff`) for >20,000-line PRs, runs builds only for same-repository PRs or authors in `TRUSTED_AUTHORS` via `scripts/pr-build.py`, and **never touches your active Xcode branch**.
 - **Principal-level reviews** — pairs built-in review rules with optional synced skills from [ios-swift-master-copilot](https://github.com/sahinraj/ios-swift-master-copilot) (Swift 6.4, Concurrency, SwiftUI, SwiftData, Accessibility, Security, Testing).
 - **Polite, actionable comments & instant pings** — posts draft or live comments through `scripts/pr-github.py` (enforcing `REVIEW_MODE` and allowing only pending drafts or `COMMENT` reviews), and sends you a macOS / Slack / Teams notification whether issues were found **or** the PR passed cleanly.
-- **Live settings while enabled** — toggle `REVIEW_MODE`, `NOTIFY_CHANNEL`, `INCLUDE_DRAFTS`, repo/build/timeout fields, reset tracked PRs, or send a test notification anytime from the interactive **PR Reviewer Settings** panel (MCP App) or the **`/swift-pr-config`** chat skill without disabling the plugin.
+- **Live settings & updates while enabled** — toggle `REVIEW_MODE`, `NOTIFY_CHANNEL`, `INCLUDE_DRAFTS`, repo/build/timeout fields, reset tracked PRs, send a test notification, and update or switch between published releases anytime from the interactive **PR Reviewer Settings** panel (MCP App) — or use the **`/swift-pr-config`** chat skill — without disabling the plugin.
 - **Enterprise ready** — supports GitHub Enterprise Server (`GH_HOST`), scoped `agent_permissions`, JSON-encoded PR metadata, lockfiles, and a headless macOS `launchd` fallback.
 
 **[Website & Quickstart →](https://sahinraj.github.io/antigravity-swift-pr-reviewer/)**
