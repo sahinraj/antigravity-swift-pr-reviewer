@@ -68,6 +68,10 @@ check_cmd agy optional
 check_cmd xcodebuild optional
 check_cmd swift optional
 check_cmd terminal-notifier optional
+if [ "$(uname -s)" = "Darwin" ] && ! command -v terminal-notifier >/dev/null 2>&1 \
+  && [ ! -x /opt/homebrew/bin/terminal-notifier ] && [ ! -x /usr/local/bin/terminal-notifier ]; then
+  echo "  [tip] Install terminal-notifier (brew install terminal-notifier) so clicking macOS banners opens the PR instead of Script Editor."
+fi
 
 if [ "$MISSING" -ne 0 ]; then
   echo "Please install missing required tools first (e.g., brew install gh python3)." >&2
