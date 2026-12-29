@@ -1523,6 +1523,7 @@ def poll_once(
     launched = 0
     keep_lock = False
     repo_errors: list[tuple[str, str]] = []
+    listed_repos = 0
     consumed_prs: list[str] = []
     queued_lookup = {q.lower(): q for q in queued_targets}
     try:
@@ -1569,6 +1570,7 @@ def poll_once(
                         include_drafts=cfg.include_drafts,
                         timeout_seconds=cfg.gh_timeout_seconds,
                     )
+                    listed_repos += 1
                     for pr in prs:
                         num = _safe_int(pr.get("number"), -1)
                         if num > 0:
@@ -1783,7 +1785,7 @@ def poll_once(
             if not dry_run:
                 _consume_manual_triggers(
                     meta_path,
-                    clear_run=clear_manual_run_after and not repo_errors,
+                    clear_run=clear_manual_run_after and listed_repos > 0,
                     clear_prs=consumed_prs,
                 )
 

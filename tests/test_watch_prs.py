@@ -1812,6 +1812,34 @@ wait
             self.assertEqual(rc, 0)
         self.assertEqual(watch_prs.load_meta(meta_path).get("force_review_prs", []), ["acme/ios-app#10"])
 
+    def test_manual_run_cleared_when_one_repo_lists_and_next_poll_skipped(self) -> None:
+        meta_path = self.cfg.data_dir / "meta.json"
+        partial_cfg = watch_prs.Config(
+            **{
+                **self.cfg.__dict__,
+                "watched_repos": ["acme/ios-app", "acme/gone"],
+                "reviewer_paused": True,
+            }
+        )
+        watch_prs.save_meta(meta_path, {"manual_run_requested_at": 1700000000})
+
+        def partial_fetch(repo: str, *_args: object, **_kwargs: object) -> list[dict[str, object]]:
+            if repo == "acme/gone":
+                raise RuntimeError("not found")
+            return []
+
+        with mock.patch.object(watch_prs, "fetch_review_requests", side_effect=partial_fetch) as first_fetch:
+            rc = watch_prs.poll_once(partial_cfg, mode="sidecar", dry_run=False)
+            self.assertEqual(rc, 1)
+            self.assertEqual(first_fetch.call_count, 2)
+        self.assertNotIn("manual_run_requested_at", watch_prs.load_meta(meta_path))
+
+        # Subsequent poll must respect REVIEWER_PAUSED and skip GitHub calls entirely.
+        with mock.patch.object(watch_prs, "fetch_review_requests", side_effect=partial_fetch) as second_fetch:
+            rc = watch_prs.poll_once(partial_cfg, mode="sidecar", dry_run=False)
+            self.assertEqual(rc, 0)
+            second_fetch.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
