@@ -114,6 +114,7 @@ def _format_timeout(seconds: float) -> str:
 def _run_with_heartbeat(
     cmd: list[str],
     *,
+    env: dict[str, str] | None = None,
     heartbeat_fn: Callable[[], None] | None = None,
     interval_seconds: float = DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
     timeout_seconds: float | None = None,
@@ -140,7 +141,7 @@ def _run_with_heartbeat(
             thread = None
 
     with watch_prs.trap_termination_signals() as received:
-        proc = subprocess.Popen(cmd, start_new_session=True)
+        proc = subprocess.Popen(cmd, env=env, start_new_session=True)
         timed_out = False
         try:
             if heartbeat_fn is not None:
@@ -621,6 +622,73 @@ def _run_test(
     )
 
 
+DEFAULT_SUBMODULE_TIMEOUT_SECONDS = 600.0
+
+
+def _ensure_submodules(
+    worktree_dir: Path,
+    *,
+    host: str,
+    heartbeat_fn: Callable[[], None] | None = None,
+    timeout_seconds: float = DEFAULT_SUBMODULE_TIMEOUT_SECONDS,
+) -> tuple[bool, str]:
+    """Initialize and update git submodules recursively for trusted PRs when .gitmodules is present."""
+    if not (worktree_dir / ".gitmodules").is_file():
+        return True, ""
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return False, "git not found on PATH (required for submodule update)."
+
+    sub_env = os.environ.copy()
+    if host:
+        sub_env["GH_HOST"] = host
+    sub_env["GIT_TERMINAL_PROMPT"] = "0"
+
+    sync_cmd = _safe_git_cmd(git_bin, worktree_dir, "submodule", "sync", "--recursive")
+    sync_proc = subprocess.run(
+        sync_cmd,
+        env=sub_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=30,
+    )
+    if sync_proc.returncode != 0:
+        detail = sync_proc.stderr.strip() or "git submodule sync failed."
+        return False, f"Could not sync submodules: {detail}"
+
+    update_cmd = [
+        git_bin,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "protocol.file.allow=never",
+        "-C",
+        str(worktree_dir),
+        "submodule",
+        "update",
+        "--init",
+        "--recursive",
+        "--force",
+    ]
+    print("[pr-build] Initializing and updating git submodules...", file=sys.stderr)
+    rc = _run_with_heartbeat(
+        update_cmd,
+        env=sub_env,
+        heartbeat_fn=heartbeat_fn,
+        timeout_seconds=timeout_seconds,
+    )
+    if rc == 124:
+        return False, f"Submodule update timed out after {_format_timeout(timeout_seconds)}."
+    if rc != 0:
+        return False, f"Could not initialize/update submodules (git exited {rc}). Check submodule access/credentials."
+    return True, ""
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Trust-gated build and test helper for Swift PR Auto-Reviewer.")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -653,11 +721,28 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[pr-build] {reason}", file=sys.stderr)
             return 4
 
+        head_sha = str(pr_data.get("headRefOid") or args.sha)
+        data_dir = (
+            Path(args.data_dir).expanduser()
+            if getattr(args, "data_dir", "")
+            else notify.resolve_state_dir()
+        )
+        lock_owner = getattr(args, "lock_owner", "")
+        heartbeat_fn = _make_heartbeat_fn(data_dir, args.repo, args.pr_number, head_sha, lock_owner)
+        sub_ok, sub_err = _ensure_submodules(
+            worktree_dir,
+            host=args.host,
+            heartbeat_fn=heartbeat_fn if args.command == "test" else None,
+            timeout_seconds=min(_load_build_timeout_seconds(), DEFAULT_SUBMODULE_TIMEOUT_SECONDS),
+        )
+        if not sub_ok:
+            print(f"[pr-build] {sub_err}", file=sys.stderr)
+            return 1
+
         scheme = getattr(args, "scheme", "") or notify.load_setting("XCODE_SCHEME", "").strip()
         kind, target = _detect_project(worktree_dir, args.project_path, prefer_xcode=bool(scheme))
         if args.command == "list":
             return _run_list(kind, target)
-        data_dir = Path(args.data_dir).expanduser() if args.data_dir else notify.resolve_state_dir()
         return _run_test(
             kind,
             target,
@@ -665,11 +750,11 @@ def main(argv: list[str] | None = None) -> int:
             cache_root=cache_root,
             repo=args.repo,
             pr_number=args.pr_number,
-            head_sha=str(pr_data.get("headRefOid") or args.sha),
+            head_sha=head_sha,
             scheme_override=args.scheme,
             simulator_override=args.simulator,
             data_dir=data_dir,
-            lock_owner=args.lock_owner,
+            lock_owner=lock_owner,
         )
     except (RuntimeError, json.JSONDecodeError, subprocess.TimeoutExpired, OSError) as exc:
         print(f"[pr-build] Error: {exc}", file=sys.stderr)

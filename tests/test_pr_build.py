@@ -709,6 +709,99 @@ raise SystemExit(rc)
                 ("iPad Air 11-inch", "name=iPad Air 11-inch"),
             )
 
+    def test_ensure_submodules_skips_when_no_gitmodules(self) -> None:
+        with mock.patch.object(pr_build.subprocess, "run") as mocked_run, mock.patch.object(
+            pr_build, "_run_with_heartbeat"
+        ) as mocked_hb:
+            ok, err = pr_build._ensure_submodules(self.worktree, host="github.com")
+        self.assertTrue(ok)
+        self.assertEqual(err, "")
+        mocked_run.assert_not_called()
+        mocked_hb.assert_not_called()
+
+    def test_ensure_submodules_syncs_and_updates_with_safe_flags_and_env(self) -> None:
+        (self.worktree / ".gitmodules").write_text(
+            '[submodule "deps/kit"]\n\tpath = deps/kit\n\turl = https://github.com/acme/kit.git\n',
+            encoding="utf-8",
+        )
+        hb = mock.Mock()
+        sync_proc = mock.Mock(returncode=0, stderr="")
+        with mock.patch.object(pr_build.shutil, "which", return_value="/usr/bin/git"), mock.patch.object(
+            pr_build.subprocess, "run", return_value=sync_proc
+        ) as mocked_run, mock.patch.object(pr_build, "_run_with_heartbeat", return_value=0) as mocked_hb:
+            ok, err = pr_build._ensure_submodules(
+                self.worktree,
+                host="ghe.corp.com",
+                heartbeat_fn=hb,
+                timeout_seconds=120.0,
+            )
+        self.assertTrue(ok)
+        self.assertEqual(err, "")
+
+        sync_cmd = mocked_run.call_args.args[0]
+        sync_env = mocked_run.call_args.kwargs["env"]
+        self.assertEqual(sync_cmd[-3:], ["submodule", "sync", "--recursive"])
+        self.assertIn("core.hooksPath=/dev/null", sync_cmd)
+        self.assertIn("core.fsmonitor=false", sync_cmd)
+        self.assertEqual(sync_env["GH_HOST"], "ghe.corp.com")
+        self.assertEqual(sync_env["GIT_TERMINAL_PROMPT"], "0")
+
+        update_cmd = mocked_hb.call_args.args[0]
+        update_kwargs = mocked_hb.call_args.kwargs
+        self.assertEqual(update_cmd[-5:], ["submodule", "update", "--init", "--recursive", "--force"])
+        self.assertIn("core.hooksPath=/dev/null", update_cmd)
+        self.assertIn("core.fsmonitor=false", update_cmd)
+        self.assertIn("protocol.file.allow=never", update_cmd)
+        self.assertEqual(update_kwargs["env"]["GH_HOST"], "ghe.corp.com")
+        self.assertEqual(update_kwargs["env"]["GIT_TERMINAL_PROMPT"], "0")
+        self.assertIs(update_kwargs["heartbeat_fn"], hb)
+        self.assertEqual(update_kwargs["timeout_seconds"], 120.0)
+
+    def test_ensure_submodules_reports_sync_failure_timeout_and_nonzero_exit(self) -> None:
+        (self.worktree / ".gitmodules").write_text(
+            '[submodule "deps/kit"]\n\tpath = deps/kit\n\turl = https://github.com/acme/kit.git\n',
+            encoding="utf-8",
+        )
+        with mock.patch.object(pr_build.shutil, "which", return_value="/usr/bin/git"):
+            with mock.patch.object(
+                pr_build.subprocess,
+                "run",
+                return_value=mock.Mock(returncode=1, stderr="bad submodule config"),
+            ), mock.patch.object(pr_build, "_run_with_heartbeat") as mocked_hb:
+                ok, err = pr_build._ensure_submodules(self.worktree, host="github.com")
+                self.assertFalse(ok)
+                self.assertIn("Could not sync submodules", err)
+                self.assertIn("bad submodule config", err)
+                mocked_hb.assert_not_called()
+
+            with mock.patch.object(
+                pr_build.subprocess,
+                "run",
+                return_value=mock.Mock(returncode=0, stderr=""),
+            ), mock.patch.object(pr_build, "_run_with_heartbeat", return_value=124):
+                ok, err = pr_build._ensure_submodules(self.worktree, host="github.com", timeout_seconds=90.0)
+                self.assertFalse(ok)
+                self.assertIn("timed out", err)
+
+            with mock.patch.object(
+                pr_build.subprocess,
+                "run",
+                return_value=mock.Mock(returncode=0, stderr=""),
+            ), mock.patch.object(pr_build, "_run_with_heartbeat", return_value=128):
+                ok, err = pr_build._ensure_submodules(self.worktree, host="github.com")
+                self.assertFalse(ok)
+                self.assertIn("git exited 128", err)
+
+    def test_main_does_not_initialize_submodules_for_untrusted_pr(self) -> None:
+        with mock.patch.object(pr_build.notify, "resolve_cache_root", return_value=self.cache_root), mock.patch.object(
+            pr_build,
+            "verify_build_allowed",
+            return_value=(False, "Untrusted cross-repo PR", self.worktree, {}),
+        ), mock.patch.object(pr_build, "_ensure_submodules") as mocked_sub:
+            rc = pr_build.main(["test", "github.com", "acme/app", "42", "--sha", self.actual_head])
+        self.assertEqual(rc, 4)
+        mocked_sub.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

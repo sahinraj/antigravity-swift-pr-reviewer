@@ -4,6 +4,15 @@ All notable changes to **Swift PR Auto-Reviewer** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Submodule support for trusted PR builds:** `scripts/pr-build.py` initializes and updates git submodules recursively (with hooks/fsmonitor disabled, `protocol.file.allow=never`, `GIT_TERMINAL_PROMPT=0`, and heartbeat/timeout support) when `.gitmodules` is present, and `scripts/pr-worktree.sh` uses `worktree remove --force --force` to clean up populated submodules.
+- **Full-PR coverage & docs/plans checklist:** Updated `swift-pr-review` skill, `review-checklist.md`, `comment-style-guide.md`, `rules/AGENTS.md`, `agents/swift-pr-reviewer.md`, and `watch_prs.py` prompt to inventory and review every changed file (code, tests, docs, plans, specs, configs, scripts, and submodule updates) and include a `Coverage: Reviewed X/Y changed files` line in the review body.
+
+### Improved
+- **Evidence-based comment filtering:** Required verifying every draft finding against surrounding context in the isolated worktree and dropping speculative, pre-existing, duplicate, and stylistic comments.
+
 ## [1.2.1] - 2026-12-28
 
 ### Fixed

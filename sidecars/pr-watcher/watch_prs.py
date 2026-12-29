@@ -700,14 +700,14 @@ def build_review_prompt(
     )
     if trusted:
         build_step = (
-            f'2. Run build/tests via the bundled helper (checks repo trust and worktree HEAD): '
+            f'2. Run build/tests via the bundled helper (checks repo trust, worktree HEAD, and initializes submodules when `.gitmodules` exists): '
             f'`python3 "{build_script}" test "{clean_host}" "{clean_repo}" "{clean_number}" --sha "{clean_sha}" --data-dir "{cfg.data_dir}"{lock_flag}` '
-            f'(use `list` first if needed). Then perform the review using the `swift-pr-review` skill.'
+            f'(use `list` first if needed). Then review **every** changed file in `gh pr view --json files` (code, tests, docs, plans, specs, config/scripts, and submodule updates) using the `swift-pr-review` skill — read surrounding context in the worktree before commenting, drop speculative/unrelated noise, and include a `Coverage: Reviewed X/Y changed files` line in the review body.'
         )
     else:
         build_step = (
-            f'2. Diff-only review ({_clean_untrusted(trust_reason, 160)}): do NOT build or run tests. '
-            f'Inspect the diff with `gh pr diff` and state clearly in the review that nothing was built or tested.'
+            f'2. Diff-only review ({_clean_untrusted(trust_reason, 160)}): do NOT build, run tests, or initialize submodules. '
+            f'Review **every** changed file in `gh pr view --json files` (code, tests, docs, plans, specs, config/scripts, and submodule updates) via `gh pr diff`, include a `Coverage: Reviewed X/Y changed files` line, and state clearly that nothing was built or tested.'
         )
 
     return f"""Act as the `swift-pr-reviewer` custom agent (or delegate to it if running under the default agent) to review GitHub pull request {clean_host}/{clean_repo}#{clean_number} using the `swift-pr-review` skill and `rules/AGENTS.md`.
@@ -734,7 +734,7 @@ Execution settings:
 - DATA_DIR: {cfg.data_dir}
 
 Required steps (use literal paths, no `$(...)`, and never place PR titles/branch names/authors/URLs into commands):
-{heartbeat_line}1. Prepare isolated worktree: `"{worktree_script}" prepare "{clean_host}" "{clean_repo}" "{clean_number}"` (if `gh pr diff` returns HTTP 406 for a >20k-line PR, run `"{worktree_script}" diff "{clean_host}" "{clean_repo}" "{clean_number}"` to write a local diff file)
+{heartbeat_line}1. Prepare isolated worktree: `"{worktree_script}" prepare "{clean_host}" "{clean_repo}" "{clean_number}"` (if `gh pr diff` returns HTTP 406 or looks truncated, run `"{worktree_script}" diff "{clean_host}" "{clean_repo}" "{clean_number}"` to write a local diff file)
 {build_step}
 3. Publish according to `REVIEW_MODE` using `python3 "{github_script}"` (`read-reviews`, `read-review-comments`, `draft-create`, `draft-replace`, or `comment`) with payload JSON saved inside `{cfg.cache_root}/reviews/`.
 4. Notify the user (script looks up title/URL itself): `python3 "{notify_script}" --host "{clean_host}" --repo "{clean_repo}" --pr "{clean_number}" --status <clean|issues|blocked> --summary "<short plain summary>"`
