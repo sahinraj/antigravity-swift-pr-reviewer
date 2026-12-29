@@ -289,6 +289,7 @@ def main() -> int:
         "scripts/pr-github.py",
         "scripts/pr-config.py",
         "scripts/pr-config-mcp.py",
+        "scripts/plugin_update.py",
         "scripts/pr-config-ui.html",
         "scripts/run-headless.sh",
         "scripts/sync-swift-master-skills.sh",

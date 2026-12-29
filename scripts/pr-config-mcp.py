@@ -22,10 +22,10 @@ UI_MIME_TYPE = "text/html;profile=mcp-app"
 SUPPORTED_PROTOCOL_VERSION = "2025-11-25"
 
 
-def _load_pr_config() -> Any:
-    spec = importlib.util.spec_from_file_location("pr_config", SCRIPTS_DIR / "pr-config.py")
+def _load_script(name: str, filename: str) -> Any:
+    spec = importlib.util.spec_from_file_location(name, SCRIPTS_DIR / filename)
     if not spec or not spec.loader:
-        raise RuntimeError("Could not load pr-config.py")
+        raise RuntimeError(f"Could not load {filename}")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -38,7 +38,11 @@ def _plugin_version() -> str:
         return "unknown"
 
 
-pr_config = _load_pr_config()
+pr_config = _load_script("pr_config", "pr-config.py")
+plugin_update = _load_script("plugin_update", "plugin_update.py")
+
+# plugin.json changes on disk during an update, but this process keeps running the code it started with.
+RUNNING_VERSION = _plugin_version()
 
 _UI_META_PANEL = {
     "ui": {
@@ -144,6 +148,25 @@ TOOLS: list[dict[str, Any]] = [
         },
         "_meta": _APP_ONLY_META,
     },
+    {
+        "name": "list_releases",
+        "description": "List this plugin's published releases and the installed version.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "_meta": _APP_ONLY_META,
+    },
+    {
+        "name": "install_release",
+        "description": "Update this plugin to its newest release, or install one published release and stay on it.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "version": {"type": "string", "description": "Release number. Leave out for the newest release."},
+                "confirmed": {"type": "boolean", "description": "Install a release that has no release dropdown."},
+            },
+            "additionalProperties": False,
+        },
+        "_meta": _APP_ONLY_META,
+    },
 ]
 
 
@@ -155,6 +178,10 @@ def _tool_result(text: str, structured: dict[str, Any] | None = None, *, is_erro
     if structured is not None:
         result["structuredContent"] = structured
     return result
+
+
+def _config_dir() -> Path:
+    return pr_config.notify.CONFIG_ENV_PATH.parent
 
 
 def handle_tool_call(name: str, arguments: dict[str, Any] | None) -> dict[str, Any]:
@@ -203,6 +230,25 @@ def handle_tool_call(name: str, arguments: dict[str, Any] | None) -> dict[str, A
             ok = bool(res.get("ok"))
             summary = f"Test notification ({res['repo']}): {res['channels']}"
             return _tool_result(summary, res, is_error=not ok)
+
+        if name == "list_releases":
+            info = plugin_update.get_release_info(_config_dir())
+            info["running"] = RUNNING_VERSION
+            return _tool_result(f"Installed: {info['installed']}. Releases: {', '.join(info['versions'])}", info)
+
+        if name == "install_release":
+            pr_config._require_interactive()
+            version = args.get("version", "")
+            if not isinstance(version, str):
+                raise ValueError("'version' must be a string.")
+            res = plugin_update.install(
+                version,
+                confirmed=args.get("confirmed") is True,
+                watch_prs=pr_config.watch_prs,
+                state_dir=pr_config.notify.resolve_state_dir(),
+                config_dir=_config_dir(),
+            )
+            return _tool_result(f"{res['version']}: {res['status'].replace('_', ' ')}", res)
 
         return _tool_result(f"Unknown tool: {name}", is_error=True)
     except (ValueError, RuntimeError, OSError) as exc:

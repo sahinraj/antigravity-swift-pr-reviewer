@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Update button and release dropdown** in the settings panel. Update installs the newest release. The dropdown installs any published release, including an older one, and stays on it until you change it. Settings, tracked PRs and synced skills are kept.
+
 ### Fixed
 - Rebuild a bare mirror that is damaged or has lost its `origin` remote, instead of failing on every run.
 - Send the failure alert and continue with the next PR when `agy` itself exits with 130 or 143. Only a signal to the watcher now stops the cycle.

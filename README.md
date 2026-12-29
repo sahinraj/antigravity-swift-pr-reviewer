@@ -138,7 +138,22 @@ You don't need to disable and re-enable the plugin to toggle settings:
 - All changes are validated and saved atomically to `~/.config/swift-pr-reviewer/config.env` (mode `600`), never echoing `WEBHOOK_URL`, and apply immediately on the next run. Neither the MCP server nor `scripts/pr-config.py` is granted in `sidecar.json`, and the settings tools that make changes are only for the panel. Approve settings changes one at a time rather than always allowing them.
 - **Save** stores only the fields you changed, so the rest keep following the App's setup dialog. Clearing a field also overrides the setup dialog. Click **undo** next to a field (or run `pr-config.py unset KEY`) to use the setup dialog's value again.
 - **Reset** makes the next run review a tracked PR again. It's refused while that PR is being reviewed.
+- **Update** installs the newest release. To use a specific release, pick its number in the dropdown and click **Install this release**. See [Updating and Choosing a Release](#updating-and-choosing-a-release).
 - On headless Macs, the `deny` rules below also cover the settings tools, so run `pr-config.py` in Terminal there.
+
+### Updating and Choosing a Release
+The **Version** section at the top of the settings panel shows the installed release. After installing another one, quit and reopen Antigravity to start using it.
+
+- Your settings, tracked PRs and synced skills are kept. If the install fails, the current release stays in place.
+- A release you pick from the dropdown stays until you click **Update** or pick another one. Antigravity may still replace it if it updates the plugin itself; the panel tells you when that happened.
+- Releases 1.1.1 and older don't have the Update button or the dropdown. To come back from one, run the installer again in Terminal:
+  ```bash
+  curl -fsSL https://sahinraj.github.io/antigravity-swift-pr-reviewer/install.sh | bash
+  ```
+- Installing is refused while a review is running.
+- Opening the panel asks github.com for this repository's release tags, using `git`. No settings are sent.
+
+**Publishing a release:** the panel lists tags named `vMAJOR.MINOR.PATCH`. Set the same `version` in `plugin.json` first, because a release that doesn't match its tag is not installed.
 
 ---
 
@@ -293,6 +308,7 @@ antigravity-swift-pr-reviewer/
 │   ├── pr-config.py                                # Validated config.env / state.json helper (interactive only)
 │   ├── pr-config-mcp.py                            # Stdio MCP App server for PR Reviewer Settings
 │   ├── pr-config-ui.html                           # Self-contained MCP App settings UI panel
+│   ├── plugin_update.py                            # Release list and installer for the panel's Update button
 │   ├── sync-swift-master-skills.sh                 # Syncs all 9 skills from ios-swift-master-copilot (pinned SHA)
 │   ├── run-headless.sh                             # Headless runner for launchd
 │   └── uninstall.sh
