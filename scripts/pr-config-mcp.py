@@ -137,6 +137,25 @@ TOOLS: list[dict[str, Any]] = [
         "_meta": _APP_ONLY_META,
     },
     {
+        "name": "run_now",
+        "description": "Start (or queue) an immediate poll of watched repos, bypassing pause or schedule once.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "_meta": _APP_ONLY_META,
+    },
+    {
+        "name": "review_pr_now",
+        "description": "Reset a tracked PR and start (or queue) an immediate re-review for that PR.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "pr_key": {"type": "string", "description": "PR key in owner/repo#number format."}
+            },
+            "required": ["pr_key"],
+            "additionalProperties": False,
+        },
+        "_meta": _APP_ONLY_META,
+    },
+    {
         "name": "send_test_notification",
         "description": "Send a test notification using current NOTIFY_CHANNEL and WEBHOOK_URL settings.",
         "inputSchema": {
@@ -223,6 +242,19 @@ def handle_tool_call(name: str, arguments: dict[str, Any] | None) -> dict[str, A
             snap["reset_pr"] = {"pr_key": pr_key, "reset": was_reset}
             label = f"Reset {pr_key}. The next run reviews it again." if was_reset else f"{pr_key} was not in state.json."
             return _tool_result(f"{label}\n\n{pr_config.format_snapshot_text(snap)}", snap, is_error=not was_reset)
+
+        if name == "run_now":
+            res = pr_config.trigger_run_now()
+            snap = pr_config.get_snapshot()
+            snap["run_now"] = res
+            return _tool_result(f"{res['message']}\n\n{pr_config.format_snapshot_text(snap)}", snap)
+
+        if name == "review_pr_now":
+            pr_key = str(args.get("pr_key", "")).strip()
+            res = pr_config.trigger_run_now(pr_key)
+            snap = pr_config.get_snapshot()
+            snap["review_pr_now"] = res
+            return _tool_result(f"{res['message']}\n\n{pr_config.format_snapshot_text(snap)}", snap)
 
         if name == "send_test_notification":
             repo = str(args.get("repo", "")).strip()

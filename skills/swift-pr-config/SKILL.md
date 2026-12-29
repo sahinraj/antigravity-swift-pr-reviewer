@@ -32,19 +32,28 @@ python3 ~/.gemini/config/plugins/swift-pr-reviewer/scripts/pr-config.py show
 ```bash
 python3 ~/.gemini/config/plugins/swift-pr-reviewer/scripts/pr-config.py set REVIEW_MODE=draft NOTIFY_CHANNEL=macos,teams
 ```
-Supported keys: `REVIEW_MODE` (`dry-run` | `draft` | `comment`), `NOTIFY_CHANNEL` (`macos`, `slack`, `teams`), `WEBHOOK_URL` (write-only), `INCLUDE_DRAFTS` (`true` | `false`), `WATCHED_REPOS`, `GITHUB_HOST`, `GITHUB_USERNAME`, `TRUSTED_AUTHORS`, `XCODE_SCHEME`, `SIMULATOR_NAME`, `MAX_PRS_PER_RUN`, `BUILD_TIMEOUT_MINUTES`, `REVIEW_TIMEOUT_MINUTES`, `GH_TIMEOUT_SECONDS`.
+Supported keys: `REVIEW_MODE` (`dry-run` | `draft` | `comment`), `NOTIFY_CHANNEL` (`macos`, `slack`, `teams`), `WEBHOOK_URL` (write-only), `INCLUDE_DRAFTS` (`true` | `false`), `REVIEWER_PAUSED` (`true` | `false`), `SCHEDULE_DAYS` (e.g. `mon,tue,wed,thu,fri`), `SCHEDULE_START` (`HH:MM`, default `00:00`), `SCHEDULE_END` (`HH:MM` or `24:00`, default `24:00`), `SCHEDULE_TIMEZONE` (IANA timezone or empty/`local`), `WATCHED_REPOS`, `GITHUB_HOST`, `GITHUB_USERNAME`, `TRUSTED_AUTHORS`, `XCODE_SCHEME`, `SIMULATOR_NAME`, `MAX_PRS_PER_RUN`, `BUILD_TIMEOUT_MINUTES`, `REVIEW_TIMEOUT_MINUTES`, `GH_TIMEOUT_SECONDS`.
 
-To clear a setting, set it to an empty value, such as `TRUSTED_AUTHORS=`. This also overrides the App's setup dialog.
+To clear a setting, set it to an empty value, such as `TRUSTED_AUTHORS=` or `SCHEDULE_TIMEZONE=`. This also overrides the App's setup dialog.
 
 ### Remove an override (fall back to App `config.json` / default)
 ```bash
 python3 ~/.gemini/config/plugins/swift-pr-reviewer/scripts/pr-config.py unset REVIEW_MODE
 ```
 
-### Reset a tracked PR so it can be re-reviewed
-The PR stays tracked and the next run reviews it again. This is refused while it is being reviewed.
+### Pause, resume, or run outside schedule
+```bash
+python3 ~/.gemini/config/plugins/swift-pr-reviewer/scripts/pr-config.py set REVIEWER_PAUSED=true
+python3 ~/.gemini/config/plugins/swift-pr-reviewer/scripts/pr-config.py set REVIEWER_PAUSED=false
+python3 ~/.gemini/config/plugins/swift-pr-reviewer/scripts/pr-config.py set SCHEDULE_DAYS=mon,tue,wed,thu,fri SCHEDULE_START=08:00 SCHEDULE_END=17:00
+python3 ~/.gemini/config/plugins/swift-pr-reviewer/scripts/pr-config.py run-now
+```
+
+### Reset or immediately re-review a tracked PR
+The PR stays tracked and the next run reviews it again. Both are refused while it is being reviewed.
 ```bash
 python3 ~/.gemini/config/plugins/swift-pr-reviewer/scripts/pr-config.py reset-pr "owner/repo#42"
+python3 ~/.gemini/config/plugins/swift-pr-reviewer/scripts/pr-config.py review-pr "owner/repo#42"
 ```
 
 ### Send a test notification

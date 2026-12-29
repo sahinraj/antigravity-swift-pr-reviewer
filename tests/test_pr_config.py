@@ -287,6 +287,140 @@ class PrConfigTests(unittest.TestCase):
         self.assertEqual(replies[6]["result"]["structuredContent"]["settings"]["REVIEW_MODE"], "draft")
         self.assertEqual(replies[7]["error"]["code"], -32601)
 
+    def test_schedule_validation_and_round_trip(self) -> None:
+        invalid_cases = [
+            ("REVIEWER_PAUSED", "maybe"),
+            ("SCHEDULE_DAYS", ""),
+            ("SCHEDULE_DAYS", "mon,funday"),
+            ("SCHEDULE_START", "24:00"),
+            ("SCHEDULE_START", "8:00"),
+            ("SCHEDULE_END", "25:00"),
+            ("SCHEDULE_END", "12:60"),
+            ("SCHEDULE_TIMEZONE", "Not/A_Zone"),
+        ]
+        for key, val in invalid_cases:
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for {key}={val!r}"):
+                pr_config.validate_setting(key, val)
+
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(ValueError, "different times"):
+                pr_config.apply_updates(
+                    {"SCHEDULE_START": "09:00", "SCHEDULE_END": "09:00"},
+                    config_env_path=self.config_env,
+                )
+            pr_config.apply_updates(
+                {
+                    "REVIEWER_PAUSED": True,
+                    "SCHEDULE_DAYS": "fri, mon, wed, tue, thu",
+                    "SCHEDULE_START": "08:00",
+                    "SCHEDULE_END": "17:00",
+                    "SCHEDULE_TIMEZONE": "America/Los_Angeles",
+                },
+                config_env_path=self.config_env,
+            )
+            snap = self._snapshot()
+            self.assertEqual(snap["settings"]["REVIEWER_PAUSED"], "true")
+            self.assertEqual(snap["settings"]["SCHEDULE_DAYS"], "mon,tue,wed,thu,fri")
+            self.assertEqual(snap["settings"]["SCHEDULE_START"], "08:00")
+            self.assertEqual(snap["settings"]["SCHEDULE_END"], "17:00")
+            self.assertEqual(snap["settings"]["SCHEDULE_TIMEZONE"], "America/Los_Angeles")
+            self.assertEqual(snap["schedule_status"]["reason"], "paused")
+            self.assertEqual(snap["schedule_status"]["preset"], "weekdays_8_5")
+
+            # Clearing timezone writes sentinel 'local' and resolves back to empty.
+            pr_config.apply_updates({"SCHEDULE_TIMEZONE": ""}, config_env_path=self.config_env)
+            snap2 = self._snapshot()
+            self.assertEqual(snap2["settings"]["SCHEDULE_TIMEZONE"], "")
+
+    def test_trigger_run_now_launches_or_queues_and_enforces_guards(self) -> None:
+        self._write_state(head_sha="abcdef1", status="clean", attempts=1, updated_at=100)
+        with mock.patch.dict(os.environ, {pr_config.watch_prs.UNATTENDED_ENV: "1"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "read-only"):
+                pr_config.trigger_run_now(
+                    config_env_path=self.config_env,
+                    agy_config_path=self.agy_config,
+                    state_dir=self.state_dir,
+                )
+
+        # Reject repo not in WATCHED_REPOS.
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(ValueError, "WATCHED_REPOS"):
+                pr_config.trigger_run_now(
+                    "other/repo#5",
+                    config_env_path=self.config_env,
+                    agy_config_path=self.agy_config,
+                    state_dir=self.state_dir,
+                )
+
+        # Fallback queue mode when neither agentapi nor agy is on PATH.
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+            pr_config.shutil, "which", return_value=None
+        ):
+            res_all = pr_config.trigger_run_now(
+                config_env_path=self.config_env,
+                agy_config_path=self.agy_config,
+                state_dir=self.state_dir,
+            )
+            self.assertTrue(res_all["queued"])
+            self.assertFalse(res_all["started"])
+            res_pr = pr_config.trigger_run_now(
+                "acme/ios-app#327",
+                config_env_path=self.config_env,
+                agy_config_path=self.agy_config,
+                state_dir=self.state_dir,
+            )
+            self.assertTrue(res_pr["queued"])
+            meta = pr_config.watch_prs.load_meta(self.state_dir / "meta.json")
+            self.assertGreater(meta.get("manual_run_requested_at", 0), 0)
+            self.assertEqual(meta.get("force_review_prs"), ["acme/ios-app#327"])
+            state = pr_config.watch_prs.load_state(self.state_dir / "state.json")
+            self.assertEqual(state["acme/ios-app#327"]["head_sha"], "")
+
+        # Immediate detached launch when agentapi is on PATH.
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+            pr_config.shutil, "which", side_effect=lambda name: "/usr/local/bin/agentapi" if name == "agentapi" else None
+        ), mock.patch.object(pr_config.subprocess, "Popen") as mocked_popen:
+            res_live = pr_config.trigger_run_now(
+                "acme/ios-app#327",
+                config_env_path=self.config_env,
+                agy_config_path=self.agy_config,
+                state_dir=self.state_dir,
+            )
+            self.assertTrue(res_live["started"])
+            self.assertEqual(res_live["mode"], "sidecar")
+            cmd = mocked_popen.call_args.args[0]
+            self.assertIn("--ignore-schedule", cmd)
+            self.assertIn("--only-pr", cmd)
+            self.assertIn("acme/ios-app#327", cmd)
+
+        # Refuse review_pr_now while review is actively pending.
+        now = int(pr_config.time.time())
+        self._write_state(head_sha="abcdef1", status="pending", attempts=1, updated_at=now)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(ValueError, "being reviewed"):
+                pr_config.trigger_run_now(
+                    "acme/ios-app#327",
+                    config_env_path=self.config_env,
+                    agy_config_path=self.agy_config,
+                    state_dir=self.state_dir,
+                )
+
+    def test_mcp_ui_includes_schedule_controls_and_review_now_button(self) -> None:
+        html = pr_mcp.UI_HTML_PATH.read_text(encoding="utf-8")
+        for token in (
+            "Schedule &amp; Controls",
+            'id="pauseBtn"',
+            'id="runNowBtn"',
+            'data-preset="24x7"',
+            'data-preset="weekdays_8_5"',
+            'data-preset="custom"',
+            'id="saveScheduleBtn"',
+            '"Review now"',
+            'callTool("review_pr_now"',
+            'callTool("run_now"',
+        ):
+            self.assertIn(token, html)
+
 
 if __name__ == "__main__":
     unittest.main()
