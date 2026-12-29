@@ -4,7 +4,7 @@ All notable changes to **Swift PR Auto-Reviewer** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.3.0] - 2026-12-29
 
 ### Added
 - **Schedule & Controls** in the settings panel (`REVIEWER_PAUSED`, `SCHEDULE_DAYS`, `SCHEDULE_START`, `SCHEDULE_END`, `SCHEDULE_TIMEZONE`) with **24×7**, **Weekdays 8–5**, and **Custom** presets, instant **Pause / Resume**, and **Run Now** (launches immediately when `agentapi` or `agy` is on `PATH`, or queues a one-time run for the next poll).
