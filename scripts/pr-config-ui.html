@@ -156,7 +156,34 @@
       color: var(--muted);
     }
     .badge.clean { color: var(--good); }
-    .badge.issues, .badge.blocked, .badge.failed { color: var(--warn); }
+    .badge.issues, .badge.blocked, .badge.failed, .badge.outside_schedule, .badge.paused, .badge.queued { color: var(--warn); }
+    .badge.active { color: var(--good); }
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+    }
+    .status-pill.active { color: var(--good); border-color: rgba(52, 211, 153, 0.35); }
+    .status-pill.paused, .status-pill.outside_schedule { color: var(--warn); border-color: rgba(245, 158, 11, 0.35); }
+    .days { display: flex; flex-wrap: wrap; gap: 6px; }
+    .day-check {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 4px 8px;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      background: var(--surface-2);
+      cursor: pointer;
+      user-select: none;
+      font-size: 12px;
+    }
     [hidden] { display: none !important; }
     .muted { color: var(--muted); }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
@@ -186,6 +213,58 @@
       <button type="button" class="btn" id="confirmBtn">Install anyway</button>
       <button type="button" class="btn" id="cancelBtn">Cancel</button>
     </div>
+  </div>
+
+  <div class="card">
+    <div class="section-title">Schedule &amp; Controls</div>
+    <div class="row" style="justify-content:space-between; align-items:center;">
+      <div class="row" style="align-items:center;">
+        <span class="status-pill" id="schedulePill">Loading…</span>
+        <span class="muted" id="scheduleSummary" style="font-size:12px;"></span>
+      </div>
+      <div class="row">
+        <button type="button" class="btn" id="pauseBtn">Pause</button>
+        <button type="button" class="btn primary" id="runNowBtn">Run Now</button>
+      </div>
+    </div>
+    <div class="row" style="margin-top:12px;">
+      <div class="seg" role="group" aria-label="Schedule preset">
+        <button type="button" data-preset="24x7">24×7</button>
+        <button type="button" data-preset="weekdays_8_5">Weekdays 8–5</button>
+        <button type="button" data-preset="custom">Custom</button>
+      </div>
+      <span class="source" id="src-REVIEWER_PAUSED"></span>
+    </div>
+    <div style="margin-top:10px;">
+      <div class="field-label" style="margin-bottom:4px;">Active Days <span class="source" id="src-SCHEDULE_DAYS"></span></div>
+      <div class="days" id="scheduleDaysWrap">
+        <label class="day-check"><input type="checkbox" data-day="mon"> Mon</label>
+        <label class="day-check"><input type="checkbox" data-day="tue"> Tue</label>
+        <label class="day-check"><input type="checkbox" data-day="wed"> Wed</label>
+        <label class="day-check"><input type="checkbox" data-day="thu"> Thu</label>
+        <label class="day-check"><input type="checkbox" data-day="fri"> Fri</label>
+        <label class="day-check"><input type="checkbox" data-day="sat"> Sat</label>
+        <label class="day-check"><input type="checkbox" data-day="sun"> Sun</label>
+      </div>
+    </div>
+    <div class="grid" style="margin-top:10px;">
+      <label class="field">
+        <span class="field-label">SCHEDULE_START <span class="source" id="src-SCHEDULE_START"></span></span>
+        <input type="text" id="SCHEDULE_START" placeholder="08:00" maxlength="5">
+      </label>
+      <label class="field">
+        <span class="field-label">SCHEDULE_END <span class="source" id="src-SCHEDULE_END"></span></span>
+        <input type="text" id="SCHEDULE_END" placeholder="17:00 or 24:00" maxlength="5">
+      </label>
+      <label class="field">
+        <span class="field-label">SCHEDULE_TIMEZONE <span class="source" id="src-SCHEDULE_TIMEZONE"></span></span>
+        <input type="text" id="SCHEDULE_TIMEZONE" placeholder="local time (e.g. America/Los_Angeles)">
+      </label>
+    </div>
+    <div class="row" style="margin-top:10px;">
+      <button type="button" class="btn primary" id="saveScheduleBtn">Save Schedule</button>
+    </div>
+    <div class="status info" id="scheduleMsg" role="status"></div>
   </div>
 
   <div class="card">
@@ -250,9 +329,17 @@
         <span class="field-label">XCODE_SCHEME <span class="source" id="src-XCODE_SCHEME"></span></span>
         <input type="text" id="XCODE_SCHEME" placeholder="auto">
       </label>
+      <div class="field">
+        <span class="field-label">DEVICE_FAMILY <span class="source" id="src-DEVICE_FAMILY"></span></span>
+        <div class="seg" role="group" aria-label="Simulator device family">
+          <button type="button" data-family="auto">auto</button>
+          <button type="button" data-family="iphone">iPhone</button>
+          <button type="button" data-family="ipad">iPad</button>
+        </div>
+      </div>
       <label class="field">
         <span class="field-label">SIMULATOR_NAME <span class="source" id="src-SIMULATOR_NAME"></span></span>
-        <input type="text" id="SIMULATOR_NAME" placeholder="auto (iPad for iPad-only)">
+        <input type="text" id="SIMULATOR_NAME" placeholder="auto (uses DEVICE_FAMILY)">
       </label>
       <label class="field">
         <span class="field-label">MAX_PRS_PER_RUN <span class="source" id="src-MAX_PRS_PER_RUN"></span></span>
@@ -288,6 +375,7 @@
       let nextId = 1;
       const pending = new Map();
       let selectedMode = "draft";
+      let selectedFamily = "auto";
       let webhookConfigured = false;
       let initialized = false;
       let gotToolResult = false;
@@ -297,11 +385,15 @@
       let installing = false;
       let shownInstalled = "";
 
+      const WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
       const TEXT_KEYS = [
         "WATCHED_REPOS", "GITHUB_HOST", "GITHUB_USERNAME", "TRUSTED_AUTHORS",
         "XCODE_SCHEME", "SIMULATOR_NAME", "MAX_PRS_PER_RUN",
-        "BUILD_TIMEOUT_MINUTES", "REVIEW_TIMEOUT_MINUTES", "GH_TIMEOUT_SECONDS"
+        "BUILD_TIMEOUT_MINUTES", "REVIEW_TIMEOUT_MINUTES", "GH_TIMEOUT_SECONDS",
+        "SCHEDULE_START", "SCHEDULE_END", "SCHEDULE_TIMEZONE"
       ];
+      let currentPaused = false;
+      let queuedPrKeys = new Set();
 
       function post(msg) {
         window.parent.postMessage(msg, "*");
@@ -352,6 +444,76 @@
         });
       }
 
+      function setFamilyUI(family) {
+        selectedFamily = (family || "auto").toLowerCase();
+        document.querySelectorAll(".seg button[data-family]").forEach((btn) => {
+          btn.classList.toggle("active", btn.getAttribute("data-family") === selectedFamily);
+        });
+      }
+
+      function readSelectedDays() {
+        return WEEKDAYS.filter((day) => {
+          const el = document.querySelector('#scheduleDaysWrap input[data-day="' + day + '"]');
+          return el && el.checked;
+        });
+      }
+
+      function detectPreset(days, start, end) {
+        const allDays = days.length === 7;
+        const weekdaysOnly = days.length === 5 && WEEKDAYS.slice(0, 5).every((d) => days.includes(d));
+        if (allDays && start === "00:00" && end === "24:00") return "24x7";
+        if (weekdaysOnly && start === "08:00" && end === "17:00") return "weekdays_8_5";
+        return "custom";
+      }
+
+      function syncPresetUI() {
+        const preset = detectPreset(
+          readSelectedDays(),
+          document.getElementById("SCHEDULE_START").value.trim(),
+          document.getElementById("SCHEDULE_END").value.trim()
+        );
+        document.querySelectorAll(".seg button[data-preset]").forEach((btn) => {
+          btn.classList.toggle("active", btn.getAttribute("data-preset") === preset);
+        });
+      }
+
+      function applyPreset(preset) {
+        if (preset === "24x7") {
+          WEEKDAYS.forEach((d) => {
+            document.querySelector('#scheduleDaysWrap input[data-day="' + d + '"]').checked = true;
+          });
+          document.getElementById("SCHEDULE_START").value = "00:00";
+          document.getElementById("SCHEDULE_END").value = "24:00";
+        } else if (preset === "weekdays_8_5") {
+          WEEKDAYS.forEach((d, idx) => {
+            document.querySelector('#scheduleDaysWrap input[data-day="' + d + '"]').checked = idx < 5;
+          });
+          document.getElementById("SCHEDULE_START").value = "08:00";
+          document.getElementById("SCHEDULE_END").value = "17:00";
+        }
+        syncPresetUI();
+      }
+
+      function renderScheduleStatus(snap) {
+        const st = snap.schedule_status || {};
+        const pill = document.getElementById("schedulePill");
+        const reason = st.reason || "active";
+        pill.className = "status-pill " + reason;
+        pill.textContent = reason === "paused" ? "Paused" : (reason === "outside_schedule" ? "Outside hours" : "Active");
+
+        const parts = [];
+        if (st.message) parts.push(st.message);
+        if (snap.manual_run_queued) parts.push("Manual run queued.");
+        document.getElementById("scheduleSummary").textContent = parts.join(" ");
+
+        currentPaused = ["true", "1", "yes"].includes(String((snap.settings || {}).REVIEWER_PAUSED || "false").trim().toLowerCase());
+        loadedForm.REVIEWER_PAUSED = currentPaused ? "true" : "false";
+        document.getElementById("pauseBtn").textContent = currentPaused ? "Resume" : "Pause";
+        if (Array.isArray(st.warnings) && st.warnings.length > 0) {
+          setStatus(st.warnings.join(" "), "err", "scheduleMsg");
+        }
+      }
+
       function renderTracked(items) {
         const wrap = document.getElementById("stateWrap");
         wrap.textContent = "";
@@ -387,13 +549,29 @@
           badge.className = "badge " + statusVal;
           badge.textContent = statusVal;
           tdStatus.appendChild(badge);
+          if (item.pr_key && queuedPrKeys.has(item.pr_key.toLowerCase())) {
+            const qBadge = document.createElement("span");
+            qBadge.className = "badge queued";
+            qBadge.style.marginLeft = "4px";
+            qBadge.textContent = "queued";
+            tdStatus.appendChild(qBadge);
+          }
           const tdAct = document.createElement("td");
+          const actions = document.createElement("div");
+          actions.className = "row";
+          actions.style.gap = "6px";
+          const reviewBtn = document.createElement("button");
+          reviewBtn.type = "button";
+          reviewBtn.className = "btn small primary";
+          reviewBtn.textContent = "Review now";
+          reviewBtn.addEventListener("click", () => reviewPrNow(item.pr_key));
           const btn = document.createElement("button");
           btn.type = "button";
           btn.className = "btn small";
           btn.textContent = "Reset";
           btn.addEventListener("click", () => resetPr(item.pr_key));
-          tdAct.appendChild(btn);
+          actions.append(reviewBtn, btn);
+          tdAct.appendChild(actions);
           tr.append(tdKey, tdSha, tdStatus, tdAct);
           tbody.appendChild(tr);
         });
@@ -404,10 +582,13 @@
       function readForm() {
         const form = {
           REVIEW_MODE: selectedMode,
+          DEVICE_FAMILY: selectedFamily,
           NOTIFY_CHANNEL: ["macos", "slack", "teams"].filter(
             (ch) => document.getElementById("ch-" + ch).checked
           ).join(","),
-          INCLUDE_DRAFTS: document.getElementById("INCLUDE_DRAFTS").checked ? "true" : "false"
+          INCLUDE_DRAFTS: document.getElementById("INCLUDE_DRAFTS").checked ? "true" : "false",
+          REVIEWER_PAUSED: currentPaused ? "true" : "false",
+          SCHEDULE_DAYS: readSelectedDays().join(",")
         };
         TEXT_KEYS.forEach((key) => {
           form[key] = document.getElementById(key).value.trim();
@@ -434,11 +615,19 @@
         const s = snap.settings;
         const src = snap.sources || {};
         setModeUI(s.REVIEW_MODE || "draft");
+        setFamilyUI(s.DEVICE_FAMILY || "auto");
         const channels = (s.NOTIFY_CHANNEL || "macos").split(",").map((c) => c.trim().toLowerCase());
         ["macos", "slack", "teams"].forEach((ch) => {
           document.getElementById("ch-" + ch).checked = channels.includes(ch);
         });
         document.getElementById("INCLUDE_DRAFTS").checked = String(s.INCLUDE_DRAFTS).toLowerCase() === "true";
+
+        const activeDays = new Set((s.SCHEDULE_DAYS || WEEKDAYS.join(",")).split(",").map((d) => d.trim().toLowerCase()));
+        WEEKDAYS.forEach((d) => {
+          const el = document.querySelector('#scheduleDaysWrap input[data-day="' + d + '"]');
+          if (el) el.checked = activeDays.has(d);
+        });
+
         webhookConfigured = Boolean(snap.webhook_configured);
         const whInput = document.getElementById("WEBHOOK_URL");
         whInput.value = "";
@@ -449,6 +638,9 @@
           const el = document.getElementById(key);
           if (el) el.value = s[key] || "";
         });
+        queuedPrKeys = new Set((snap.queued_prs || []).map((k) => String(k).toLowerCase()));
+        syncPresetUI();
+        renderScheduleStatus(snap);
         loadedForm = readForm();
         Object.keys(src).forEach((key) => renderSource(key, src[key]));
         renderTracked(snap.tracked_prs || []);
@@ -663,9 +855,96 @@
         }
       }
 
+      async function reviewPrNow(prKey) {
+        setStatus("Starting re-review for " + prKey + "…", "info");
+        try {
+          const out = await callTool("review_pr_now", { pr_key: prKey });
+          renderSnapshot(out.structured);
+          const info = out.structured && out.structured.review_pr_now;
+          setStatus((info && info.message) || ("Re-review triggered for " + prKey + "."), "ok");
+        } catch (err) {
+          setStatus(err.message || String(err), "err");
+        }
+      }
+
+      async function togglePause() {
+        const nextPaused = !currentPaused;
+        setStatus(nextPaused ? "Pausing…" : "Resuming…", "info", "scheduleMsg");
+        try {
+          const out = await callTool("update_settings", { updates: { REVIEWER_PAUSED: nextPaused ? "true" : "false" } });
+          const snap = out.structured;
+          if (snap) {
+            queuedPrKeys = new Set((snap.queued_prs || []).map((k) => String(k).toLowerCase()));
+            renderScheduleStatus(snap);
+            if (snap.sources && snap.sources.REVIEWER_PAUSED) {
+              renderSource("REVIEWER_PAUSED", snap.sources.REVIEWER_PAUSED);
+            }
+            renderTracked(snap.tracked_prs || []);
+          }
+          const warning = snap && snap.warning;
+          const schedWarn = snap && snap.schedule_status && Array.isArray(snap.schedule_status.warnings)
+            ? snap.schedule_status.warnings.join(" ")
+            : "";
+          const combined = [warning, schedWarn].filter(Boolean).join(" ");
+          setStatus(combined || (nextPaused ? "Paused. Automatic checks are skipped until you resume." : "Resumed automatic checks."), combined ? "err" : "ok", "scheduleMsg");
+        } catch (err) {
+          setStatus(err.message || String(err), "err", "scheduleMsg");
+        }
+      }
+
+      async function saveSchedule() {
+        const days = readSelectedDays();
+        if (days.length === 0) {
+          setStatus("Select at least one active day.", "err", "scheduleMsg");
+          return;
+        }
+        const updates = {
+          SCHEDULE_DAYS: days.join(","),
+          SCHEDULE_START: document.getElementById("SCHEDULE_START").value.trim(),
+          SCHEDULE_END: document.getElementById("SCHEDULE_END").value.trim(),
+          SCHEDULE_TIMEZONE: document.getElementById("SCHEDULE_TIMEZONE").value.trim()
+        };
+        setStatus("Saving schedule…", "info", "scheduleMsg");
+        try {
+          const out = await callTool("update_settings", { updates });
+          renderSnapshot(out.structured);
+          const warning = out.structured && out.structured.warning;
+          setStatus(warning || "Schedule saved to config.env (mode 600).", warning ? "err" : "ok", "scheduleMsg");
+        } catch (err) {
+          setStatus(err.message || String(err), "err", "scheduleMsg");
+        }
+      }
+
+      async function runNow() {
+        setStatus("Starting immediate check…", "info", "scheduleMsg");
+        try {
+          const out = await callTool("run_now", {});
+          renderSnapshot(out.structured);
+          const info = out.structured && out.structured.run_now;
+          setStatus((info && info.message) || "Check triggered.", "ok", "scheduleMsg");
+        } catch (err) {
+          setStatus(err.message || String(err), "err", "scheduleMsg");
+        }
+      }
+
       document.querySelectorAll(".seg button[data-mode]").forEach((btn) => {
         btn.addEventListener("click", () => setModeUI(btn.getAttribute("data-mode")));
       });
+      document.querySelectorAll(".seg button[data-family]").forEach((btn) => {
+        btn.addEventListener("click", () => setFamilyUI(btn.getAttribute("data-family")));
+      });
+      document.querySelectorAll(".seg button[data-preset]").forEach((btn) => {
+        btn.addEventListener("click", () => applyPreset(btn.getAttribute("data-preset")));
+      });
+      document.querySelectorAll("#scheduleDaysWrap input[data-day]").forEach((el) => {
+        el.addEventListener("change", syncPresetUI);
+      });
+      ["SCHEDULE_START", "SCHEDULE_END"].forEach((id) => {
+        document.getElementById(id).addEventListener("input", syncPresetUI);
+      });
+      document.getElementById("pauseBtn").addEventListener("click", togglePause);
+      document.getElementById("runNowBtn").addEventListener("click", runNow);
+      document.getElementById("saveScheduleBtn").addEventListener("click", saveSchedule);
       document.getElementById("saveBtn").addEventListener("click", save);
       document.getElementById("refreshBtn").addEventListener("click", refreshAll);
       document.getElementById("updateBtn").addEventListener("click", () => installRelease("", false));

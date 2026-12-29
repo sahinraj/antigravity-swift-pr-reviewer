@@ -12,6 +12,8 @@ import argparse
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -27,6 +29,7 @@ import validators  # noqa: E402
 import watch_prs  # noqa: E402
 
 ALLOWED_REVIEW_MODES = ("dry-run", "draft", "comment")
+ALLOWED_DEVICE_FAMILIES = ("auto", "iphone", "ipad")
 ALLOWED_CHANNELS = ("macos", "slack", "teams")
 _GH_LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
 _PR_KEY_RE = re.compile(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)$")
@@ -37,11 +40,17 @@ ALLOWED_KEYS = (
     "NOTIFY_CHANNEL",
     "WEBHOOK_URL",
     "INCLUDE_DRAFTS",
+    "REVIEWER_PAUSED",
+    "SCHEDULE_DAYS",
+    "SCHEDULE_START",
+    "SCHEDULE_END",
+    "SCHEDULE_TIMEZONE",
     "WATCHED_REPOS",
     "GITHUB_HOST",
     "GITHUB_USERNAME",
     "TRUSTED_AUTHORS",
     "XCODE_SCHEME",
+    "DEVICE_FAMILY",
     "SIMULATOR_NAME",
     "MAX_PRS_PER_RUN",
     "BUILD_TIMEOUT_MINUTES",
@@ -57,6 +66,7 @@ CLEARED_VALUES: dict[str, str] = {
     "TRUSTED_AUTHORS": "(none)",
     "XCODE_SCHEME": "auto",
     "SIMULATOR_NAME": "auto",
+    "SCHEDULE_TIMEZONE": "local",
 }
 
 DEFAULTS: dict[str, str] = {
@@ -64,11 +74,17 @@ DEFAULTS: dict[str, str] = {
     "NOTIFY_CHANNEL": "macos",
     "WEBHOOK_URL": "",
     "INCLUDE_DRAFTS": "false",
+    "REVIEWER_PAUSED": "false",
+    "SCHEDULE_DAYS": watch_prs.DEFAULT_SCHEDULE_DAYS,
+    "SCHEDULE_START": watch_prs.DEFAULT_SCHEDULE_START,
+    "SCHEDULE_END": watch_prs.DEFAULT_SCHEDULE_END,
+    "SCHEDULE_TIMEZONE": "",
     "WATCHED_REPOS": "",
     "GITHUB_HOST": "github.com",
     "GITHUB_USERNAME": "",
     "TRUSTED_AUTHORS": "",
     "XCODE_SCHEME": "",
+    "DEVICE_FAMILY": "auto",
     "SIMULATOR_NAME": "",
     "MAX_PRS_PER_RUN": "1",
     "BUILD_TIMEOUT_MINUTES": "180",
@@ -154,13 +170,30 @@ def validate_setting(key: str, raw_value: Any) -> str:
             raise ValueError("WEBHOOK_URL must start with https:// or http://.")
         return stripped
 
-    if norm_key == "INCLUDE_DRAFTS":
+    if norm_key in ("INCLUDE_DRAFTS", "REVIEWER_PAUSED"):
         val = stripped.lower()
         if val in ("true", "1", "yes"):
             return "true"
         if val in ("false", "0", "no", ""):
             return "false"
-        raise ValueError("INCLUDE_DRAFTS must be 'true' or 'false'.")
+        raise ValueError(f"{norm_key} must be 'true' or 'false'.")
+
+    if norm_key == "SCHEDULE_DAYS":
+        return ",".join(watch_prs.parse_schedule_days(stripped))
+
+    if norm_key == "SCHEDULE_START":
+        _, norm = watch_prs.parse_schedule_time(stripped, allow_2400=False)
+        return norm
+
+    if norm_key == "SCHEDULE_END":
+        _, norm = watch_prs.parse_schedule_time(stripped, allow_2400=True)
+        return norm
+
+    if norm_key == "SCHEDULE_TIMEZONE":
+        if not stripped or stripped.lower() in ("local", "(none)"):
+            return ""
+        _, label = watch_prs.resolve_schedule_tz(stripped, fallback_to_local=False)
+        return label
 
     if norm_key == "WATCHED_REPOS":
         parts = [p.strip() for p in stripped.split(",") if p.strip()]
@@ -181,6 +214,12 @@ def validate_setting(key: str, raw_value: Any) -> str:
         if not stripped or stripped.lower() in ("auto", "(none)"):
             return ""
         return validators.validate_scheme(stripped)
+
+    if norm_key == "DEVICE_FAMILY":
+        val = (stripped or "auto").lower()
+        if val not in ALLOWED_DEVICE_FAMILIES:
+            raise ValueError(f"DEVICE_FAMILY must be one of: {', '.join(ALLOWED_DEVICE_FAMILIES)}.")
+        return val
 
     if norm_key == "SIMULATOR_NAME":
         if not stripped or stripped.lower() in ("auto", "(none)"):
@@ -257,6 +296,20 @@ def get_snapshot(
         notify.AGY_CONFIG_PATH = orig_agy
 
     state_entries = list_tracked_prs(resolved_state_dir)
+    manual_run_queued, queued_prs = watch_prs._read_manual_triggers(resolved_state_dir / "meta.json")
+    schedule_status = watch_prs.evaluate_schedule(
+        paused=settings["REVIEWER_PAUSED"].lower() in ("true", "1", "yes"),
+        days_raw=settings["SCHEDULE_DAYS"],
+        start_raw=settings["SCHEDULE_START"],
+        end_raw=settings["SCHEDULE_END"],
+        tz_name=settings["SCHEDULE_TIMEZONE"],
+    )
+    if shutil.which("agentapi"):
+        run_now_available = "sidecar"
+    elif _can_run_headless():
+        run_now_available = "headless"
+    else:
+        run_now_available = "queued"
     return {
         "settings": settings,
         "sources": sources,
@@ -264,6 +317,10 @@ def get_snapshot(
         "config_env_path": str(env_path),
         "state_dir": str(resolved_state_dir),
         "tracked_prs": state_entries,
+        "schedule_status": schedule_status,
+        "manual_run_queued": manual_run_queued,
+        "queued_prs": queued_prs,
+        "run_now_available": run_now_available,
     }
 
 
@@ -368,6 +425,22 @@ def apply_updates(
     for key, val in raw_updates.items():
         norm_key = str(key).strip().upper()
         validated[norm_key] = validate_setting(norm_key, val) or CLEARED_VALUES.get(norm_key, "")
+    if "SCHEDULE_START" in validated or "SCHEDULE_END" in validated:
+        env_path = config_env_path if config_env_path is not None else notify.CONFIG_ENV_PATH
+        orig_env = notify.CONFIG_ENV_PATH
+        notify.CONFIG_ENV_PATH = env_path
+        try:
+            eff_start = validated.get("SCHEDULE_START") or notify.load_setting("SCHEDULE_START", DEFAULTS["SCHEDULE_START"])
+            eff_end = validated.get("SCHEDULE_END") or notify.load_setting("SCHEDULE_END", DEFAULTS["SCHEDULE_END"])
+        finally:
+            notify.CONFIG_ENV_PATH = orig_env
+        try:
+            s_min, _ = watch_prs.parse_schedule_time(eff_start, allow_2400=False)
+            e_min, _ = watch_prs.parse_schedule_time(eff_end, allow_2400=True)
+        except ValueError:
+            s_min, e_min = -1, -2
+        if s_min == e_min:
+            raise ValueError("SCHEDULE_START and SCHEDULE_END must be different times (use 00:00 and 24:00 for all day).")
     _write_env_updates(validated, config_env_path=config_env_path)
     return validated
 
@@ -466,8 +539,157 @@ def send_test_notification(
         notify.AGY_CONFIG_PATH = orig_agy
 
 
+def trigger_run_now(
+    pr_key: str = "",
+    *,
+    config_env_path: Path | None = None,
+    agy_config_path: Path | None = None,
+    state_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Trigger an immediate check or single-PR re-review, bypassing pause/schedule once.
+
+    Launches watch_prs.py in the background when agentapi or agy is on PATH; otherwise
+    queues a one-time request in STATE_DIR/meta.json for the next sidecar poll.
+    """
+    _require_interactive()
+    env_path = config_env_path if config_env_path is not None else notify.CONFIG_ENV_PATH
+    agy_path = agy_config_path if agy_config_path is not None else notify.AGY_CONFIG_PATH
+    orig_env, orig_agy = notify.CONFIG_ENV_PATH, notify.AGY_CONFIG_PATH
+    notify.CONFIG_ENV_PATH = env_path
+    notify.AGY_CONFIG_PATH = agy_path
+    try:
+        watched_raw = notify.load_watched_repos()
+        watched = [r.strip() for r in watched_raw.split(",") if r.strip()]
+        if not watched:
+            raise ValueError("WATCHED_REPOS is not configured yet.")
+        resolved_dir = state_dir if state_dir is not None else notify.resolve_state_dir()
+    finally:
+        notify.CONFIG_ENV_PATH = orig_env
+        notify.AGY_CONFIG_PATH = orig_agy
+
+    clean_key = ""
+    if pr_key.strip():
+        raw_repo, _, clean_key = watch_prs._validate_pr_key(pr_key)
+        watched_map = {r.lower(): r for r in watched}
+        if raw_repo.lower() not in watched_map:
+            raise ValueError(f"Repository '{raw_repo}' is not listed in WATCHED_REPOS.")
+        clean_key = f"{watched_map[raw_repo.lower()]}#{clean_key.split('#', 1)[1]}"
+        # Reset before launching/queuing so a currently active review refuses cleanly.
+        reset_pr_state(clean_key, state_dir=resolved_dir)
+
+    resolved_dir.mkdir(parents=True, exist_ok=True)
+    meta_path = resolved_dir / "meta.json"
+    if _is_review_lock_active(resolved_dir):
+        watch_prs._enqueue_manual_trigger(meta_path, clean_key)
+        target_label = clean_key or "a one-time run"
+        msg = f"Another review is running right now — queued {target_label} for the next cycle."
+        return {
+            "started": False,
+            "queued": True,
+            "mode": "queued",
+            "pr_key": clean_key,
+            "log_path": "",
+            "message": msg,
+        }
+
+    if shutil.which("agentapi"):
+        mode = "sidecar"
+    elif _can_run_headless():
+        mode = "headless"
+    else:
+        mode = ""
+
+    if mode:
+        cmd = [
+            sys.executable,
+            str(WATCHER_DIR / "watch_prs.py"),
+            "--mode",
+            mode,
+            "--ignore-schedule",
+            "--data-dir",
+            str(resolved_dir),
+        ]
+        if clean_key:
+            cmd.extend(["--only-pr", clean_key])
+        log_path = resolved_dir / "manual-run.log"
+        child_env = os.environ.copy()
+        child_env.setdefault("STATE_DIR", str(resolved_dir))
+        with log_path.open("a", encoding="utf-8") as log_handle:
+            log_handle.write(f"\n--- Manual trigger ({mode}) {clean_key or 'all'} @ {int(time.time())} ---\n")
+            log_handle.flush()
+            subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=log_handle,
+                stderr=log_handle,
+                env=child_env,
+                start_new_session=True,
+                close_fds=True,
+            )
+        target_label = clean_key or "watched repos"
+        return {
+            "started": True,
+            "queued": False,
+            "mode": mode,
+            "pr_key": clean_key,
+            "log_path": str(log_path),
+            "message": f"Started {mode} review check for {target_label}. Log: {log_path}",
+        }
+
+    watch_prs._enqueue_manual_trigger(meta_path, clean_key)
+
+    if clean_key:
+        msg = (
+            f"Reset {clean_key} and queued it for the next poll (even if paused or outside schedule). "
+            "No runnable sidecar or installed headless job was found in the settings server."
+        )
+    else:
+        msg = (
+            "Queued a one-time run for the next poll (even if paused or outside schedule). "
+            "No runnable sidecar or installed headless job was found in the settings server."
+        )
+    return {
+        "started": False,
+        "queued": True,
+        "mode": "queued",
+        "pr_key": clean_key,
+        "log_path": "",
+        "message": msg,
+    }
+
+
+def _headless_plist_path() -> Path:
+    return Path.home() / "Library" / "LaunchAgents" / "com.sahinraj.swift-pr-reviewer.plist"
+
+
+def _can_run_headless() -> bool:
+    return bool(shutil.which("agy")) and _headless_plist_path().is_file()
+
+
+def _is_review_lock_active(state_dir: Path) -> bool:
+    lock_path = state_dir / "review.lock"
+    if not lock_path.is_file():
+        return False
+    info = watch_prs._read_lock_info(lock_path)
+    if not info:
+        return False
+    acquired_at = watch_prs._safe_float(info.get("acquired_at"), 0.0)
+    ttl = max(_pending_ttl(), watch_prs._safe_int(info.get("ttl"), 0))
+    return acquired_at > 0 and (time.time() - acquired_at) < ttl
+
+
 def format_snapshot_text(snap: dict[str, Any]) -> str:
     lines = ["Swift PR Auto-Reviewer settings (effective):"]
+    sched = snap.get("schedule_status")
+    if isinstance(sched, dict) and sched.get("message"):
+        lines.append(f"Status: {sched['message']}")
+        for warning in sched.get("warnings") or []:
+            lines.append(f"Warning: {warning}")
+    if snap.get("manual_run_queued"):
+        lines.append("Pending manual run: queued for next poll")
+    queued_prs = snap.get("queued_prs") or []
+    if queued_prs:
+        lines.append(f"Queued PR re-reviews: {', '.join(queued_prs)}")
     settings = snap["settings"]
     sources = snap["sources"]
     for key in ALLOWED_KEYS:
@@ -503,6 +725,11 @@ def main(argv: list[str] | None = None) -> int:
 
     p_reset = sub.add_parser("reset-pr", help="Forget the last review of a tracked PR so the next poll reviews it again")
     p_reset.add_argument("pr_key", help="PR identifier in owner/repo#number format")
+
+    sub.add_parser("run-now", help="Start (or queue) an immediate poll bypassing pause/schedule once")
+
+    p_review = sub.add_parser("review-pr", help="Reset and immediately start (or queue) a re-review for one PR")
+    p_review.add_argument("pr_key", help="PR identifier in owner/repo#number format")
 
     p_notify = sub.add_parser("test-notify", help="Send a test notification using current settings")
     p_notify.add_argument("--repo", default="", help="Optional repo from WATCHED_REPOS")
@@ -558,6 +785,14 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(f"{'Reset' if was_reset else 'Not found:'} {args.pr_key}")
             return 0 if was_reset else 1
+        if args.command == "run-now":
+            res = trigger_run_now()
+            print(json.dumps(res, indent=2) if args.json else res["message"])
+            return 0
+        if args.command == "review-pr":
+            res = trigger_run_now(args.pr_key)
+            print(json.dumps(res, indent=2) if args.json else res["message"])
+            return 0
         if args.command == "test-notify":
             res = send_test_notification(args.repo)
             print(json.dumps(res, indent=2) if args.json else f"Test notification ({res['repo']}): {res['channels']}")

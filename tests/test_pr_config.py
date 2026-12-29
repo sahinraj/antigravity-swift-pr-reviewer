@@ -287,6 +287,207 @@ class PrConfigTests(unittest.TestCase):
         self.assertEqual(replies[6]["result"]["structuredContent"]["settings"]["REVIEW_MODE"], "draft")
         self.assertEqual(replies[7]["error"]["code"], -32601)
 
+    def test_schedule_validation_and_round_trip(self) -> None:
+        invalid_cases = [
+            ("REVIEWER_PAUSED", "maybe"),
+            ("SCHEDULE_DAYS", ""),
+            ("SCHEDULE_DAYS", "mon,funday"),
+            ("SCHEDULE_START", "24:00"),
+            ("SCHEDULE_START", "8:00"),
+            ("SCHEDULE_END", "25:00"),
+            ("SCHEDULE_END", "12:60"),
+            ("SCHEDULE_TIMEZONE", "Not/A_Zone"),
+            ("DEVICE_FAMILY", "tvos"),
+        ]
+        for key, val in invalid_cases:
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for {key}={val!r}"):
+                pr_config.validate_setting(key, val)
+
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(ValueError, "different times"):
+                pr_config.apply_updates(
+                    {"SCHEDULE_START": "09:00", "SCHEDULE_END": "09:00"},
+                    config_env_path=self.config_env,
+                )
+            pr_config.apply_updates(
+                {
+                    "REVIEWER_PAUSED": True,
+                    "SCHEDULE_DAYS": "fri, mon, wed, tue, thu",
+                    "SCHEDULE_START": "08:00",
+                    "SCHEDULE_END": "17:00",
+                    "SCHEDULE_TIMEZONE": "America/Los_Angeles",
+                    "DEVICE_FAMILY": "iPad",
+                },
+                config_env_path=self.config_env,
+            )
+            snap = self._snapshot()
+            self.assertEqual(snap["settings"]["REVIEWER_PAUSED"], "true")
+            self.assertEqual(snap["settings"]["SCHEDULE_DAYS"], "mon,tue,wed,thu,fri")
+            self.assertEqual(snap["settings"]["SCHEDULE_START"], "08:00")
+            self.assertEqual(snap["settings"]["SCHEDULE_END"], "17:00")
+            self.assertEqual(snap["settings"]["SCHEDULE_TIMEZONE"], "America/Los_Angeles")
+            self.assertEqual(snap["settings"]["DEVICE_FAMILY"], "ipad")
+            self.assertEqual(snap["schedule_status"]["reason"], "paused")
+            self.assertEqual(snap["schedule_status"]["preset"], "weekdays_8_5")
+
+            # Clearing timezone writes sentinel 'local' and resolves back to empty.
+            pr_config.apply_updates({"SCHEDULE_TIMEZONE": ""}, config_env_path=self.config_env)
+            snap2 = self._snapshot()
+            self.assertEqual(snap2["settings"]["SCHEDULE_TIMEZONE"], "")
+
+    def test_trigger_run_now_launches_or_queues_and_enforces_guards(self) -> None:
+        self._write_state(head_sha="abcdef1", status="clean", attempts=1, updated_at=100)
+        with mock.patch.dict(os.environ, {pr_config.watch_prs.UNATTENDED_ENV: "1"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "read-only"):
+                pr_config.trigger_run_now(
+                    config_env_path=self.config_env,
+                    agy_config_path=self.agy_config,
+                    state_dir=self.state_dir,
+                )
+
+        # Reject repo not in WATCHED_REPOS.
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(ValueError, "WATCHED_REPOS"):
+                pr_config.trigger_run_now(
+                    "other/repo#5",
+                    config_env_path=self.config_env,
+                    agy_config_path=self.agy_config,
+                    state_dir=self.state_dir,
+                )
+
+        # Fallback queue mode when neither agentapi nor agy is on PATH.
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+            pr_config.shutil, "which", return_value=None
+        ):
+            res_all = pr_config.trigger_run_now(
+                config_env_path=self.config_env,
+                agy_config_path=self.agy_config,
+                state_dir=self.state_dir,
+            )
+            self.assertTrue(res_all["queued"])
+            self.assertFalse(res_all["started"])
+            res_pr = pr_config.trigger_run_now(
+                "acme/ios-app#327",
+                config_env_path=self.config_env,
+                agy_config_path=self.agy_config,
+                state_dir=self.state_dir,
+            )
+            self.assertTrue(res_pr["queued"])
+            meta = pr_config.watch_prs.load_meta(self.state_dir / "meta.json")
+            self.assertGreater(meta.get("manual_run_requested_at", 0), 0)
+            self.assertEqual(meta.get("force_review_prs"), ["acme/ios-app#327"])
+            state = pr_config.watch_prs.load_state(self.state_dir / "state.json")
+            self.assertEqual(state["acme/ios-app#327"]["head_sha"], "")
+
+        # Immediate detached launch when agentapi is on PATH.
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+            pr_config.shutil, "which", side_effect=lambda name: "/usr/local/bin/agentapi" if name == "agentapi" else None
+        ), mock.patch.object(pr_config.subprocess, "Popen") as mocked_popen:
+            res_live = pr_config.trigger_run_now(
+                "acme/ios-app#327",
+                config_env_path=self.config_env,
+                agy_config_path=self.agy_config,
+                state_dir=self.state_dir,
+            )
+            self.assertTrue(res_live["started"])
+            self.assertEqual(res_live["mode"], "sidecar")
+            cmd = mocked_popen.call_args.args[0]
+            self.assertIn("--ignore-schedule", cmd)
+            self.assertIn("--only-pr", cmd)
+            self.assertIn("acme/ios-app#327", cmd)
+
+        # Refuse review_pr_now while review is actively pending.
+        now = int(pr_config.time.time())
+        self._write_state(head_sha="abcdef1", status="pending", attempts=1, updated_at=now)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(ValueError, "being reviewed"):
+                pr_config.trigger_run_now(
+                    "acme/ios-app#327",
+                    config_env_path=self.config_env,
+                    agy_config_path=self.agy_config,
+                    state_dir=self.state_dir,
+                )
+
+        # When agy exists WITHOUT an installed launchd plist, queue instead of starting headless mode.
+        missing_plist = self.base / "missing.plist"
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+            pr_config.shutil, "which", side_effect=lambda name: "/usr/local/bin/agy" if name == "agy" else None
+        ), mock.patch.object(pr_config, "_headless_plist_path", return_value=missing_plist), mock.patch.object(
+            pr_config.subprocess, "Popen"
+        ) as mocked_popen:
+            res_no_plist = pr_config.trigger_run_now(
+                config_env_path=self.config_env,
+                agy_config_path=self.agy_config,
+                state_dir=self.state_dir,
+            )
+            self.assertTrue(res_no_plist["queued"])
+            self.assertFalse(res_no_plist["started"])
+            mocked_popen.assert_not_called()
+
+        # When agy AND the installed launchd plist exist, launch headless mode.
+        installed_plist = self.base / "installed.plist"
+        installed_plist.write_text("<plist/>", encoding="utf-8")
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+            pr_config.shutil, "which", side_effect=lambda name: "/usr/local/bin/agy" if name == "agy" else None
+        ), mock.patch.object(pr_config, "_headless_plist_path", return_value=installed_plist), mock.patch.object(
+            pr_config.subprocess, "Popen"
+        ) as mocked_popen:
+            res_headless = pr_config.trigger_run_now(
+                config_env_path=self.config_env,
+                agy_config_path=self.agy_config,
+                state_dir=self.state_dir,
+            )
+            self.assertTrue(res_headless["started"])
+            self.assertEqual(res_headless["mode"], "headless")
+            self.assertIn("headless", mocked_popen.call_args.args[0])
+
+        # When review.lock is active, queue instead of claiming 'Started'.
+        lock_owner = pr_config.watch_prs.acquire_lock(self.state_dir / "review.lock", stale_seconds=3600)
+        assert lock_owner
+        try:
+            with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+                pr_config.shutil, "which", side_effect=lambda name: "/usr/local/bin/agentapi" if name == "agentapi" else None
+            ), mock.patch.object(pr_config.subprocess, "Popen") as mocked_popen:
+                res_busy = pr_config.trigger_run_now(
+                    config_env_path=self.config_env,
+                    agy_config_path=self.agy_config,
+                    state_dir=self.state_dir,
+                )
+                self.assertTrue(res_busy["queued"])
+                self.assertFalse(res_busy["started"])
+                self.assertIn("running right now", res_busy["message"])
+                mocked_popen.assert_not_called()
+        finally:
+            pr_config.watch_prs.release_lock(self.state_dir / "review.lock", owner=lock_owner)
+
+        # format_snapshot_text surfaces schedule warnings.
+        snap = self._snapshot()
+        snap["schedule_status"]["warnings"] = ["Invalid SCHEDULE_DAYS 'mon-fri'; using every day."]
+        self.assertIn("Warning: Invalid SCHEDULE_DAYS", pr_config.format_snapshot_text(snap))
+
+    def test_mcp_ui_includes_schedule_controls_and_review_now_button(self) -> None:
+        html = pr_mcp.UI_HTML_PATH.read_text(encoding="utf-8")
+        for token in (
+            "Schedule &amp; Controls",
+            'id="pauseBtn"',
+            'id="runNowBtn"',
+            'data-preset="24x7"',
+            'data-preset="weekdays_8_5"',
+            'data-preset="custom"',
+            'id="saveScheduleBtn"',
+            '"Review now"',
+            'callTool("review_pr_now"',
+            'callTool("run_now"',
+            'data-family="auto"',
+            'data-family="iphone"',
+            'data-family="ipad"',
+            "st.warnings",
+            '["true", "1", "yes"]',
+        ):
+            self.assertIn(token, html)
+        toggle_fn = html.split("async function togglePause()", 1)[1].split("async function saveSchedule()", 1)[0]
+        self.assertNotIn("renderSnapshot(", toggle_fn)
+
 
 if __name__ == "__main__":
     unittest.main()

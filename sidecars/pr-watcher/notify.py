@@ -96,6 +96,7 @@ OPTIONAL_SENTINELS: dict[str, frozenset[str]] = {
     "TRUSTED_AUTHORS": frozenset({"(none)"}),
     "XCODE_SCHEME": frozenset({"auto", "(none)"}),
     "SIMULATOR_NAME": frozenset({"auto", "(none)"}),
+    "SCHEDULE_TIMEZONE": frozenset({"local", "(none)"}),
 }
 LEGACY_V1_DEFAULTS: dict[str, str] = {
     "GITHUB_HOST": "github.com",

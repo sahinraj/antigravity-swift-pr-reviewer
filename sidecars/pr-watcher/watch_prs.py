@@ -26,11 +26,17 @@ import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import Any, Callable, Iterator
 import fcntl
 import tempfile
 import threading
+try:
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+except ImportError:  # pragma: no cover - Python 3.9+ ships zoneinfo
+    ZoneInfo = None  # type: ignore[assignment]
+    ZoneInfoNotFoundError = Exception  # type: ignore[assignment,misc]
 
 from notify import (
     dispatch,
@@ -56,6 +62,14 @@ REVIEW_REQUEST_LIMIT = 100  # gh defaults to 30
 SIGNAL_POLL_SECONDS = 0.2
 UNATTENDED_ENV = "SWIFT_PR_REVIEWER_UNATTENDED"
 
+WEEKDAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+WEEKDAY_LABELS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+DEFAULT_SCHEDULE_DAYS = "mon,tue,wed,thu,fri,sat,sun"
+DEFAULT_SCHEDULE_START = "00:00"
+DEFAULT_SCHEDULE_END = "24:00"
+_SCHEDULE_TIME_RE = re.compile(r"^([0-9]{2}):([0-9]{2})$")
+_PR_KEY_RE = re.compile(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)$")
+
 
 @dataclass(frozen=True)
 class Config:
@@ -77,6 +91,11 @@ class Config:
     max_retry_attempts: int = DEFAULT_MAX_RETRY_ATTEMPTS
     poll_error_cooldown_seconds: int = DEFAULT_POLL_ERROR_COOLDOWN_SECONDS
     trusted_authors: set[str] = field(default_factory=set)
+    reviewer_paused: bool = False
+    schedule_days: str = DEFAULT_SCHEDULE_DAYS
+    schedule_start: str = DEFAULT_SCHEDULE_START
+    schedule_end: str = DEFAULT_SCHEDULE_END
+    schedule_timezone: str = ""
 
     @property
     def lock_ttl_seconds(self) -> int:
@@ -184,6 +203,220 @@ def _safe_int(value: Any, default: int = 0) -> int:
         return default
 
 
+def parse_schedule_days(raw: str) -> tuple[str, ...]:
+    """Parse and normalize comma-separated weekday abbreviations (mon..sun) in canonical order."""
+    tokens = [part.strip().lower() for part in str(raw or "").split(",") if part.strip()]
+    if not tokens:
+        raise ValueError("SCHEDULE_DAYS must include at least one day (mon..sun).")
+    aliases = {name: name for name in WEEKDAY_NAMES}
+    aliases.update(
+        {
+            "monday": "mon",
+            "tuesday": "tue",
+            "wednesday": "wed",
+            "thursday": "thu",
+            "friday": "fri",
+            "saturday": "sat",
+            "sunday": "sun",
+        }
+    )
+    selected: set[str] = set()
+    for token in tokens:
+        canon = aliases.get(token)
+        if not canon:
+            raise ValueError(f"SCHEDULE_DAYS contains unsupported day: {token!r}. Use mon..sun.")
+        selected.add(canon)
+    return tuple(day for day in WEEKDAY_NAMES if day in selected)
+
+
+def parse_schedule_time(raw: str, *, allow_2400: bool = False) -> tuple[int, str]:
+    """Parse HH:MM (24-hour clock) into (minutes_since_midnight, normalized_hhmm)."""
+    text = str(raw or "").strip()
+    match = _SCHEDULE_TIME_RE.match(text)
+    if not match:
+        suffix = " (or 24:00)" if allow_2400 else ""
+        raise ValueError(f"Time must use HH:MM 24-hour format{suffix}, got {raw!r}.")
+    hour = int(match.group(1))
+    minute = int(match.group(2))
+    if allow_2400 and hour == 24 and minute == 0:
+        return 24 * 60, "24:00"
+    if hour > 23 or minute > 59:
+        suffix = " (or 24:00)" if allow_2400 else ""
+        raise ValueError(f"Time must be between 00:00 and 23:59{suffix}, got {raw!r}.")
+    return hour * 60 + minute, f"{hour:02d}:{minute:02d}"
+
+
+def resolve_schedule_tz(tz_name: str, *, fallback_to_local: bool = True) -> tuple[tzinfo | None, str]:
+    """Resolve an IANA timezone name, or None for system local time."""
+    clean = str(tz_name or "").strip()
+    if not clean or clean.lower() in ("local", "(none)"):
+        return None, "local time"
+    if ZoneInfo is None:
+        if fallback_to_local:
+            return None, "local time"
+        raise ValueError("Timezone support (zoneinfo) is unavailable on this Python runtime.")
+    try:
+        tz = ZoneInfo(clean)
+        return tz, clean
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        if fallback_to_local:
+            return None, "local time"
+        raise ValueError(f"Unknown IANA timezone: {clean!r} (example: America/Los_Angeles).")
+
+
+def format_schedule_days(days: tuple[str, ...]) -> str:
+    if days == WEEKDAY_NAMES:
+        return "Every day"
+    if days == WEEKDAY_NAMES[:5]:
+        return "Mon–Fri"
+    if days == WEEKDAY_NAMES[5:]:
+        return "Sat–Sun"
+    idxs = [WEEKDAY_NAMES.index(d) for d in days]
+    # Compact contiguous ranges (e.g. Mon–Thu, Sat).
+    parts: list[str] = []
+    start = end = idxs[0]
+    for idx in idxs[1:]:
+        if idx == end + 1:
+            end = idx
+        else:
+            parts.append(WEEKDAY_LABELS[start] if start == end else f"{WEEKDAY_LABELS[start]}–{WEEKDAY_LABELS[end]}")
+            start = end = idx
+    parts.append(WEEKDAY_LABELS[start] if start == end else f"{WEEKDAY_LABELS[start]}–{WEEKDAY_LABELS[end]}")
+    return ", ".join(parts)
+
+
+def _find_next_window_label(
+    now_local: datetime,
+    active_days: set[str],
+    start_min: int,
+) -> str:
+    for offset in range(0, 8):
+        day_dt = now_local + timedelta(days=offset)
+        day_key = WEEKDAY_NAMES[day_dt.weekday()]
+        if day_key not in active_days:
+            continue
+        candidate = day_dt.replace(hour=start_min // 60, minute=start_min % 60, second=0, microsecond=0)
+        if candidate > now_local:
+            return f"{WEEKDAY_LABELS[day_dt.weekday()]} {start_min // 60:02d}:{start_min % 60:02d}"
+    return ""
+
+
+def evaluate_schedule(
+    *,
+    paused: bool,
+    days_raw: str = DEFAULT_SCHEDULE_DAYS,
+    start_raw: str = DEFAULT_SCHEDULE_START,
+    end_raw: str = DEFAULT_SCHEDULE_END,
+    tz_name: str = "",
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Evaluate whether automatic polling is currently allowed and build a status summary."""
+    warnings: list[str] = []
+    try:
+        days = parse_schedule_days(days_raw)
+    except ValueError:
+        warnings.append(f"Invalid SCHEDULE_DAYS {days_raw!r}; using every day.")
+        days = WEEKDAY_NAMES
+    try:
+        start_min, start_norm = parse_schedule_time(start_raw, allow_2400=False)
+    except ValueError:
+        warnings.append(f"Invalid SCHEDULE_START {start_raw!r}; using {DEFAULT_SCHEDULE_START}.")
+        start_min, start_norm = 0, DEFAULT_SCHEDULE_START
+    try:
+        end_min, end_norm = parse_schedule_time(end_raw, allow_2400=True)
+    except ValueError:
+        warnings.append(f"Invalid SCHEDULE_END {end_raw!r}; using {DEFAULT_SCHEDULE_END}.")
+        end_min, end_norm = 24 * 60, DEFAULT_SCHEDULE_END
+    if start_min == end_min:
+        warnings.append(f"SCHEDULE_START equals SCHEDULE_END ({start_norm}); using 00:00–24:00.")
+        start_min, start_norm = 0, DEFAULT_SCHEDULE_START
+        end_min, end_norm = 24 * 60, DEFAULT_SCHEDULE_END
+
+    clean_tz = str(tz_name or "").strip()
+    tz, tz_label = resolve_schedule_tz(clean_tz, fallback_to_local=True)
+    if clean_tz and clean_tz.lower() not in ("local", "(none)") and tz is None:
+        warnings.append(f"Unknown SCHEDULE_TIMEZONE {clean_tz!r}; using local time.")
+
+    if days == WEEKDAY_NAMES and start_min == 0 and end_min == 24 * 60:
+        preset = "24x7"
+        label = "24×7"
+    elif days == WEEKDAY_NAMES[:5] and start_min == 8 * 60 and end_min == 17 * 60:
+        preset = "weekdays_8_5"
+        label = f"Weekdays 08:00–17:00 ({tz_label})"
+    else:
+        preset = "custom"
+        label = f"{format_schedule_days(days)} {start_norm}–{end_norm} ({tz_label})"
+
+    if paused:
+        return {
+            "allowed": False,
+            "reason": "paused",
+            "preset": preset,
+            "label": label,
+            "timezone": tz_label,
+            "message": "Paused (REVIEWER_PAUSED=true)",
+            "next_window": "",
+            "warnings": warnings,
+        }
+
+    if preset == "24x7":
+        return {
+            "allowed": True,
+            "reason": "active",
+            "preset": preset,
+            "label": label,
+            "timezone": tz_label,
+            "message": "Active (24×7)",
+            "next_window": "",
+            "warnings": warnings,
+        }
+
+    if now is None:
+        now_local = datetime.now(tz) if tz is not None else datetime.now().astimezone()
+    elif now.tzinfo is None:
+        now_local = now.replace(tzinfo=tz) if tz is not None else now.astimezone()
+    else:
+        now_local = now.astimezone(tz) if tz is not None else now.astimezone()
+
+    active_days = set(days)
+    now_min = now_local.hour * 60 + now_local.minute
+    today_key = WEEKDAY_NAMES[now_local.weekday()]
+    yesterday_key = WEEKDAY_NAMES[(now_local.weekday() - 1) % 7]
+
+    if start_min < end_min:
+        in_window = today_key in active_days and start_min <= now_min < end_min
+    else:
+        # Overnight window (e.g. 22:00–06:00).
+        in_window = (today_key in active_days and now_min >= start_min) or (
+            yesterday_key in active_days and now_min < end_min
+        )
+
+    if in_window:
+        return {
+            "allowed": True,
+            "reason": "active",
+            "preset": preset,
+            "label": label,
+            "timezone": tz_label,
+            "message": f"Active ({label})",
+            "next_window": "",
+            "warnings": warnings,
+        }
+
+    next_win = _find_next_window_label(now_local, active_days, start_min)
+    next_suffix = f" Next window: {next_win}." if next_win else ""
+    return {
+        "allowed": False,
+        "reason": "outside_schedule",
+        "preset": preset,
+        "label": label,
+        "timezone": tz_label,
+        "message": f"Outside schedule ({label}).{next_suffix}",
+        "next_window": next_win,
+        "warnings": warnings,
+    }
+
+
 def load_config(
     *,
     repos_override: str = "",
@@ -200,6 +433,11 @@ def load_config(
     data_dir = Path(data_dir_override).expanduser() if data_dir_override else default_data_dir()
     plugin_dir = Path(__file__).resolve().parents[2]
     include_drafts = load_setting("INCLUDE_DRAFTS", "false").lower() in ("1", "true", "yes")
+    reviewer_paused = load_setting("REVIEWER_PAUSED", "false").lower() in ("1", "true", "yes")
+    schedule_days = load_setting("SCHEDULE_DAYS", DEFAULT_SCHEDULE_DAYS).strip() or DEFAULT_SCHEDULE_DAYS
+    schedule_start = load_setting("SCHEDULE_START", DEFAULT_SCHEDULE_START).strip() or DEFAULT_SCHEDULE_START
+    schedule_end = load_setting("SCHEDULE_END", DEFAULT_SCHEDULE_END).strip() or DEFAULT_SCHEDULE_END
+    schedule_timezone = load_setting("SCHEDULE_TIMEZONE", "").strip()
     max_prs = _parse_positive_int(load_setting("MAX_PRS_PER_RUN", "1"), 1)
     gh_timeout = _parse_positive_int(
         load_setting("GH_TIMEOUT_SECONDS", str(DEFAULT_GH_TIMEOUT_SECONDS)),
@@ -242,6 +480,11 @@ def load_config(
         max_retry_attempts=max_retry_attempts,
         poll_error_cooldown_seconds=poll_error_cooldown,
         trusted_authors=load_trusted_authors(),
+        reviewer_paused=reviewer_paused,
+        schedule_days=schedule_days,
+        schedule_start=schedule_start,
+        schedule_end=schedule_end,
+        schedule_timezone=schedule_timezone,
     )
 
 
@@ -1068,10 +1311,190 @@ def warn_if_cache_root_not_permitted(cfg: Config) -> None:
         )
 
 
-def poll_once(cfg: Config, *, mode: str, dry_run: bool) -> int:
+def _validate_pr_key(pr_key: str) -> tuple[str, int, str]:
+    match = _PR_KEY_RE.match(str(pr_key or "").strip())
+    if not match:
+        raise ValueError(f"PR key must be in owner/repo#number format, got {pr_key!r}.")
+    repo = match.group(1)
+    num = int(match.group(2))
+    return repo, num, f"{repo}#{num}"
+
+
+def _read_manual_triggers(meta_path: Path) -> tuple[bool, list[str]]:
+    meta = load_meta(meta_path)
+    manual_run = _safe_float(meta.get("manual_run_requested_at"), 0.0) > 0
+    raw_prs = meta.get("force_review_prs")
+    queued: list[str] = []
+    if isinstance(raw_prs, list):
+        for item in raw_prs:
+            try:
+                _, _, clean = _validate_pr_key(str(item))
+            except ValueError:
+                continue
+            if clean not in queued:
+                queued.append(clean)
+    return manual_run, queued
+
+
+def _consume_manual_triggers(
+    meta_path: Path,
+    *,
+    clear_run: bool,
+    clear_prs: list[str],
+) -> None:
+    if not clear_run and not clear_prs:
+        return
+    with _lock_guard(meta_path):
+        meta = load_meta(meta_path)
+        changed = False
+        if clear_run and "manual_run_requested_at" in meta:
+            meta.pop("manual_run_requested_at", None)
+            changed = True
+        if clear_prs and isinstance(meta.get("force_review_prs"), list):
+            drop = {p.lower() for p in clear_prs}
+            remaining = [p for p in meta["force_review_prs"] if str(p).strip().lower() not in drop]
+            if len(remaining) != len(meta["force_review_prs"]):
+                if remaining:
+                    meta["force_review_prs"] = remaining
+                else:
+                    meta.pop("force_review_prs", None)
+                changed = True
+        if changed:
+            save_meta(meta_path, meta)
+
+
+def _enqueue_manual_trigger(meta_path: Path, pr_key: str = "") -> None:
+    """Persist a one-time manual run or per-PR re-review request in meta.json."""
+    with _lock_guard(meta_path):
+        meta = load_meta(meta_path)
+        if pr_key:
+            existing = meta.get("force_review_prs")
+            items = [str(x) for x in existing] if isinstance(existing, list) else []
+            if pr_key.lower() not in {x.lower() for x in items}:
+                items.append(pr_key)
+            meta["force_review_prs"] = items
+        else:
+            meta["manual_run_requested_at"] = int(time.time())
+        save_meta(meta_path, meta)
+
+
+def _poll_target_prs(
+    cfg: Config,
+    target_prs: list[str],
+    state_path: Path,
+    state: dict[str, dict[str, Any]],
+    *,
+    dry_run: bool,
+    repo_errors: list[tuple[str, str]],
+) -> tuple[list[tuple[int, int, str, str, str, dict[str, Any]]], list[str]]:
+    watched_map = {r.lower(): r for r in cfg.watched_repos}
+    candidates: list[tuple[int, int, str, str, str, dict[str, Any]]] = []
+    terminal_keys: list[str] = []
+    seen_keys: set[str] = set()
+    ttl_seconds = cfg.lock_ttl_seconds
+
+    for raw_key in target_prs:
+        try:
+            raw_repo, number, _ = _validate_pr_key(raw_key)
+        except ValueError as exc:
+            print(f"[watch_prs] {exc}", file=sys.stderr)
+            repo_errors.append((raw_key, str(exc)))
+            terminal_keys.append(raw_key)
+            continue
+        repo = watched_map.get(raw_repo.lower())
+        if not repo:
+            msg = f"Repository '{raw_repo}' is not in WATCHED_REPOS."
+            print(f"[watch_prs] {msg}", file=sys.stderr)
+            repo_errors.append((raw_repo, msg))
+            terminal_keys.append(raw_key)
+            continue
+        pr_key = f"{repo}#{number}"
+        if pr_key.lower() in seen_keys:
+            continue
+        seen_keys.add(pr_key.lower())
+        try:
+            pr = fetch_pr_status(repo, number, cfg.github_host, timeout_seconds=cfg.gh_timeout_seconds)
+        except PrNotFoundError as exc:
+            print(f"[watch_prs] {exc}; no longer tracking {pr_key}.", file=sys.stderr)
+            if not dry_run:
+                _set_pr_lifecycle(state_path, pr_key, "NOT_FOUND")
+            terminal_keys.append(pr_key)
+            continue
+        except RuntimeError as exc:
+            msg = str(exc)
+            print(f"[watch_prs] {msg}", file=sys.stderr)
+            repo_errors.append((repo, msg))
+            # Keep queued on transient GitHub/network errors so the next poll retries.
+            continue
+        if not pr:
+            continue
+        pr_state = str(pr.get("state") or "OPEN").upper()
+        if pr_state in ("OPEN", "CLOSED", "MERGED") and not dry_run:
+            _set_pr_lifecycle(state_path, pr_key, pr_state)
+        if pr_state in ("CLOSED", "MERGED"):
+            print(f"[watch_prs] Skipping {pr_key}: PR is {pr_state}.")
+            terminal_keys.append(pr_key)
+            continue
+        head_sha = str(pr.get("headRefOid") or "")
+        if not head_sha:
+            continue
+        entry = state.get(pr_key) if isinstance(state.get(pr_key), dict) else {}
+        if entry.get("status") == "pending" and not is_pending_expired(entry, pending_ttl=ttl_seconds):
+            print(f"[watch_prs] Skipping {pr_key}: review already in progress.")
+            continue
+        attempts = _safe_int(entry.get("attempts"), 0) if entry.get("head_sha") == head_sha else 0
+        candidates.append((attempts, number, repo, pr_key, head_sha, pr))
+    return candidates, terminal_keys
+
+
+def poll_once(
+    cfg: Config,
+    *,
+    mode: str,
+    dry_run: bool,
+    ignore_schedule: bool = False,
+    only_pr: str = "",
+) -> int:
     if not cfg.watched_repos:
         print("[watch_prs] No WATCHED_REPOS configured. Set WATCHED_REPOS to comma-separated owner/repo values.")
         return 0
+
+    meta_path = cfg.data_dir / "meta.json"
+    explicit_targets: list[str] | None = None
+    queued_targets: list[str] = []
+    clear_manual_run_after = False
+    clean_only_pr = ""
+
+    if only_pr:
+        try:
+            raw_repo, _, clean_only_pr = _validate_pr_key(only_pr)
+        except ValueError as exc:
+            print(f"[watch_prs] {exc}", file=sys.stderr)
+            return 2
+        if raw_repo.lower() not in {r.lower() for r in cfg.watched_repos}:
+            print(f"[watch_prs] Repository '{raw_repo}' is not in WATCHED_REPOS.", file=sys.stderr)
+            return 2
+        explicit_targets = [clean_only_pr]
+        queued_targets = [clean_only_pr]
+    else:
+        manual_run_requested, queued_prs = _read_manual_triggers(meta_path)
+        sched = evaluate_schedule(
+            paused=cfg.reviewer_paused,
+            days_raw=cfg.schedule_days,
+            start_raw=cfg.schedule_start,
+            end_raw=cfg.schedule_end,
+            tz_name=cfg.schedule_timezone,
+        )
+        for warning in sched.get("warnings") or []:
+            print(f"[watch_prs] Warning: {warning}", file=sys.stderr)
+        queued_targets = list(queued_prs)
+        if ignore_schedule or manual_run_requested or sched["allowed"]:
+            clear_manual_run_after = manual_run_requested
+        elif queued_prs:
+            explicit_targets = list(queued_prs)
+        else:
+            print(f"[watch_prs] {sched['message']}; skipping this cycle.")
+            return 0
 
     if mode == "sidecar":
         warn_if_cache_root_not_permitted(cfg)
@@ -1087,123 +1510,164 @@ def poll_once(cfg: Config, *, mode: str, dry_run: bool) -> int:
         migrate_legacy_data_dir(cfg.data_dir)
         lock_owner = acquire_lock(lock_path, stale_seconds=ttl_seconds)
         if not lock_owner:
-            print("[watch_prs] Another review run holds the lock; skipping this cycle.")
+            if clean_only_pr:
+                _enqueue_manual_trigger(meta_path, clean_only_pr)
+                print(f"[watch_prs] Another review run holds the lock; queued {clean_only_pr} for the next cycle.")
+            elif ignore_schedule:
+                _enqueue_manual_trigger(meta_path)
+                print("[watch_prs] Another review run holds the lock; queued manual run for the next cycle.")
+            else:
+                print("[watch_prs] Another review run holds the lock; skipping this cycle.")
             return 0
 
     launched = 0
     keep_lock = False
     repo_errors: list[tuple[str, str]] = []
+    listed_repos = 0
+    consumed_prs: list[str] = []
+    queued_lookup = {q.lower(): q for q in queued_targets}
     try:
         state = load_state(state_path, backup_corrupt=not dry_run)
         candidates: list[tuple[int, int, str, str, str, dict[str, Any]]] = []
         candidate_keys: set[str] = set()
 
-        for repo in cfg.watched_repos:
-            seen_numbers: set[int] = set()
-            repo_prs: list[dict[str, Any]] = []
-            try:
-                prs = fetch_review_requests(
-                    repo,
-                    cfg.github_host,
-                    include_drafts=cfg.include_drafts,
-                    timeout_seconds=cfg.gh_timeout_seconds,
+        if explicit_targets is not None:
+            candidates, terminal = _poll_target_prs(
+                cfg,
+                explicit_targets,
+                state_path,
+                state,
+                dry_run=dry_run,
+                repo_errors=repo_errors,
+            )
+            consumed_prs.extend(terminal)
+            if only_pr and repo_errors and not candidates:
+                return 2
+        else:
+            # Always prioritize queued PRs ahead of the normal scan so MAX_PRS_PER_RUN cannot drop them.
+            priority_candidates: list[tuple[int, int, str, str, str, dict[str, Any]]] = []
+            if queued_targets:
+                priority_candidates, terminal = _poll_target_prs(
+                    cfg,
+                    queued_targets,
+                    state_path,
+                    state,
+                    dry_run=dry_run,
+                    repo_errors=repo_errors,
                 )
-                for pr in prs:
-                    num = _safe_int(pr.get("number"), -1)
-                    if num > 0:
-                        seen_numbers.add(num)
-                        repo_prs.append(pr)
-                        # Resume tracking a PR that became visible again.
-                        pr_key = f"{repo}#{num}"
-                        entry = state.get(pr_key)
-                        if not dry_run and isinstance(entry, dict) and entry.get("pr_state") == "NOT_FOUND":
-                            _set_pr_lifecycle(state_path, pr_key, "OPEN")
-            except RuntimeError as exc:
-                msg = str(exc)
-                print(f"[watch_prs] {msg}", file=sys.stderr)
-                repo_errors.append((repo, msg))
-                continue
+                consumed_prs.extend(terminal)
+                for _att, _num, _repo, pr_key, _sha, _pr in priority_candidates:
+                    candidate_keys.add(pr_key.lower())
 
-            # Also check open PRs already tracked in state.json (GitHub removes review-requested:@me
-            # after a COMMENT review is submitted, so follow-up commits would otherwise be missed).
-            for num in _collect_tracked_pr_numbers(repo, state, seen_numbers):
-                pr_key = f"{repo}#{num}"
+            scan_candidates: list[tuple[int, int, str, str, str, dict[str, Any]]] = []
+            for repo in cfg.watched_repos:
+                seen_numbers: set[int] = set()
+                repo_prs: list[dict[str, Any]] = []
                 try:
-                    pr = fetch_pr_status(
+                    prs = fetch_review_requests(
                         repo,
-                        num,
                         cfg.github_host,
+                        include_drafts=cfg.include_drafts,
                         timeout_seconds=cfg.gh_timeout_seconds,
                     )
-                except PrNotFoundError as exc:
-                    print(f"[watch_prs] {exc}; no longer tracking {pr_key}.", file=sys.stderr)
-                    if not dry_run:
-                        _set_pr_lifecycle(state_path, pr_key, "NOT_FOUND")
-                    continue
+                    listed_repos += 1
+                    for pr in prs:
+                        num = _safe_int(pr.get("number"), -1)
+                        if num > 0:
+                            seen_numbers.add(num)
+                            repo_prs.append(pr)
+                            # Resume tracking a PR that became visible again.
+                            pr_key = f"{repo}#{num}"
+                            entry = state.get(pr_key)
+                            if not dry_run and isinstance(entry, dict) and entry.get("pr_state") == "NOT_FOUND":
+                                _set_pr_lifecycle(state_path, pr_key, "OPEN")
                 except RuntimeError as exc:
                     msg = str(exc)
                     print(f"[watch_prs] {msg}", file=sys.stderr)
                     repo_errors.append((repo, msg))
                     continue
-                if not pr:
-                    continue
-                pr_state = str(pr.get("state") or "OPEN").upper()
-                if pr_state in ("OPEN", "CLOSED", "MERGED") and not dry_run:
-                    _set_pr_lifecycle(state_path, pr_key, pr_state)
-                if pr_state in ("CLOSED", "MERGED"):
-                    continue
-                if not cfg.include_drafts and pr.get("isDraft"):
-                    continue
-                repo_prs.append(pr)
 
-            state = load_state(state_path, backup_corrupt=not dry_run)
-            for pr in repo_prs:
-                number = _safe_int(pr.get("number"), -1)
-                head_sha = str(pr.get("headRefOid") or "")
-                pr_key = f"{repo}#{number}"
-                if number <= 0 or not head_sha:
-                    continue
-
-                if cfg.github_username:
-                    author = str((pr.get("author") or {}).get("login") or "")
-                    if author.lower() == cfg.github_username.lower():
-                        continue
-
-                entry = state.get(pr_key) if isinstance(state.get(pr_key), dict) else {}
-                same_sha = entry.get("head_sha") == head_sha
-                attempts = _safe_int(entry.get("attempts"), 0) if same_sha else 0
-
-                # Notify once if a PR has exhausted retries (either failed or expired pending).
-                if same_sha and attempts >= cfg.max_retry_attempts and not entry.get("gave_up"):
-                    expired_pending = is_pending_expired(entry, pending_ttl=ttl_seconds)
-                    if entry.get("status") == "failed" or expired_pending:
-                        reason = (
-                            f"Giving up on {pr_key} @ {head_sha[:7]} after "
-                            f"{attempts} attempts. Manual review needed."
+                # Also check open PRs already tracked in state.json (GitHub removes review-requested:@me
+                # after a COMMENT review is submitted, so follow-up commits would otherwise be missed).
+                for num in _collect_tracked_pr_numbers(repo, state, seen_numbers):
+                    pr_key = f"{repo}#{num}"
+                    try:
+                        pr = fetch_pr_status(
+                            repo,
+                            num,
+                            cfg.github_host,
+                            timeout_seconds=cfg.gh_timeout_seconds,
                         )
-                        print(f"[watch_prs] {reason}", file=sys.stderr)
+                    except PrNotFoundError as exc:
+                        print(f"[watch_prs] {exc}; no longer tracking {pr_key}.", file=sys.stderr)
                         if not dry_run:
-                            _record_failure(state_path, pr_key, head_sha, attempts, reason, gave_up=True)
-                            _notify_failure(cfg, repo, pr, reason)
-                            state = load_state(state_path)
+                            _set_pr_lifecycle(state_path, pr_key, "NOT_FOUND")
+                        continue
+                    except RuntimeError as exc:
+                        msg = str(exc)
+                        print(f"[watch_prs] {msg}", file=sys.stderr)
+                        repo_errors.append((repo, msg))
+                        continue
+                    if not pr:
+                        continue
+                    pr_state = str(pr.get("state") or "OPEN").upper()
+                    if pr_state in ("OPEN", "CLOSED", "MERGED") and not dry_run:
+                        _set_pr_lifecycle(state_path, pr_key, pr_state)
+                    if pr_state in ("CLOSED", "MERGED"):
+                        continue
+                    if not cfg.include_drafts and pr.get("isDraft"):
+                        continue
+                    repo_prs.append(pr)
+
+                state = load_state(state_path, backup_corrupt=not dry_run)
+                for pr in repo_prs:
+                    number = _safe_int(pr.get("number"), -1)
+                    head_sha = str(pr.get("headRefOid") or "")
+                    pr_key = f"{repo}#{number}"
+                    if number <= 0 or not head_sha:
                         continue
 
-                if not should_review_pr(
-                    pr_key,
-                    head_sha,
-                    state,
-                    pending_ttl=ttl_seconds,
-                    max_attempts=cfg.max_retry_attempts,
-                ):
-                    continue
+                    if cfg.github_username:
+                        author = str((pr.get("author") or {}).get("login") or "")
+                        if author.lower() == cfg.github_username.lower():
+                            continue
 
-                if pr_key.lower() in candidate_keys:
-                    continue
-                candidate_keys.add(pr_key.lower())
-                candidates.append((attempts, number, repo, pr_key, head_sha, pr))
+                    entry = state.get(pr_key) if isinstance(state.get(pr_key), dict) else {}
+                    same_sha = entry.get("head_sha") == head_sha
+                    attempts = _safe_int(entry.get("attempts"), 0) if same_sha else 0
 
-        # Prefer PRs with the fewest attempts so one stuck PR never starves the queue.
-        candidates.sort(key=lambda item: (item[0], item[1]))
+                    # Notify once if a PR has exhausted retries (either failed or expired pending).
+                    if same_sha and attempts >= cfg.max_retry_attempts and not entry.get("gave_up"):
+                        expired_pending = is_pending_expired(entry, pending_ttl=ttl_seconds)
+                        if entry.get("status") == "failed" or expired_pending:
+                            reason = (
+                                f"Giving up on {pr_key} @ {head_sha[:7]} after "
+                                f"{attempts} attempts. Manual review needed."
+                            )
+                            print(f"[watch_prs] {reason}", file=sys.stderr)
+                            if not dry_run:
+                                _record_failure(state_path, pr_key, head_sha, attempts, reason, gave_up=True)
+                                _notify_failure(cfg, repo, pr, reason)
+                                state = load_state(state_path)
+                            continue
+
+                    if not should_review_pr(
+                        pr_key,
+                        head_sha,
+                        state,
+                        pending_ttl=ttl_seconds,
+                        max_attempts=cfg.max_retry_attempts,
+                    ):
+                        continue
+
+                    if pr_key.lower() in candidate_keys:
+                        continue
+                    candidate_keys.add(pr_key.lower())
+                    scan_candidates.append((attempts, number, repo, pr_key, head_sha, pr))
+
+            # Prefer PRs with the fewest attempts so one stuck PR never starves the queue.
+            scan_candidates.sort(key=lambda item: (item[0], item[1]))
+            candidates = priority_candidates + scan_candidates
 
         # Hold a dispatch-phase reservation so an early callback cannot delete review.lock
         # while subsequent PRs in the same sidecar batch are still launching.
@@ -1213,9 +1677,10 @@ def poll_once(cfg: Config, *, mode: str, dry_run: bool) -> int:
             register_active_pr(lock_path, lock_owner, dispatch_sentinel)
             holding_dispatch = True
 
+        max_to_launch = max(cfg.max_prs_per_run, len(explicit_targets)) if explicit_targets else cfg.max_prs_per_run
         try:
             for prev_attempts, _number, repo, pr_key, head_sha, pr in candidates:
-                if launched >= cfg.max_prs_per_run:
+                if launched >= max_to_launch:
                     break
 
                 # Pass lock_owner to the agent ONLY in sidecar mode (fire-and-forget);
@@ -1248,6 +1713,8 @@ def poll_once(cfg: Config, *, mode: str, dry_run: bool) -> int:
                     rc = invoke_sidecar_agent(prompt)
                     if rc == 0:
                         keep_lock = True
+                        if pr_key.lower() in queued_lookup:
+                            consumed_prs.append(queued_lookup[pr_key.lower()])
                         print(f"[watch_prs] Dispatched sidecar review for {pr_key} @ {head_sha[:7]}")
                     else:
                         if lock_owner:
@@ -1273,6 +1740,8 @@ def poll_once(cfg: Config, *, mode: str, dry_run: bool) -> int:
                         )
                     except WatcherStopped as exc:
                         stopped = exc
+                    if not stopped and pr_key.lower() in queued_lookup:
+                        consumed_prs.append(queued_lookup[pr_key.lower()])
                     # Reload state to preserve whatever status (clean/issues/blocked) the agent wrote.
                     latest_state = load_state(state_path)
                     latest_entry = latest_state.get(pr_key)
@@ -1313,6 +1782,12 @@ def poll_once(cfg: Config, *, mode: str, dry_run: bool) -> int:
         finally:
             if holding_dispatch and lock_owner:
                 release_lock(lock_path, owner=lock_owner, pr_key=dispatch_sentinel)
+            if not dry_run:
+                _consume_manual_triggers(
+                    meta_path,
+                    clear_run=clear_manual_run_after and listed_repos > 0,
+                    clear_prs=consumed_prs,
+                )
 
         if repo_errors:
             if not dry_run:
@@ -1333,6 +1808,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repos", default="", help="Override WATCHED_REPOS (comma-separated owner/repo)")
     parser.add_argument("--data-dir", default="", help="Override state/lock directory")
     parser.add_argument("--dry-run", action="store_true", help="List PRs that would be reviewed without launching")
+    parser.add_argument("--ignore-schedule", action="store_true", help="Run once even if paused or outside schedule")
+    parser.add_argument("--only-pr", default="", help="Check and review a single owner/repo#PR immediately")
     parser.add_argument("--mark-reviewed", default="", help="Mark owner/repo#PR as reviewed")
     parser.add_argument("--heartbeat", default="", help="Refresh pending state and lock for owner/repo#PR")
     parser.add_argument("--sha", default="", help="HEAD SHA for --mark-reviewed or --heartbeat")
@@ -1370,7 +1847,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.mode == "headless":
         # Unwind normally on SIGTERM while polling so review.lock is released.
         signal.signal(signal.SIGTERM, _exit_on_signal)
-    return poll_once(cfg, mode=args.mode, dry_run=args.dry_run)
+    return poll_once(
+        cfg,
+        mode=args.mode,
+        dry_run=args.dry_run,
+        ignore_schedule=args.ignore_schedule,
+        only_pr=args.only_pr,
+    )
 
 
 if __name__ == "__main__":

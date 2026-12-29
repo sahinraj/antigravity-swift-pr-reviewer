@@ -1617,6 +1617,270 @@ wait
         with mock.patch.dict(os.environ, {"TRUSTED_AUTHORS": "(none), @Alice"}, clear=True):
             self.assertEqual(notify.load_trusted_authors(), {"alice"})
 
+    def test_evaluate_schedule_presets_boundaries_and_overnight(self) -> None:
+        from datetime import datetime, timezone
+
+        # 24x7 default is always active unless paused.
+        s_all = watch_prs.evaluate_schedule(paused=False)
+        self.assertTrue(s_all["allowed"])
+        self.assertEqual(s_all["preset"], "24x7")
+
+        s_paused = watch_prs.evaluate_schedule(paused=True)
+        self.assertFalse(s_paused["allowed"])
+        self.assertEqual(s_paused["reason"], "paused")
+
+        # Weekdays 08:00–17:00 UTC:
+        # 2026-12-28 is Monday; 2027-01-01 is Friday; 2027-01-02 is Saturday.
+        mon_800 = datetime(2026, 12, 28, 8, 0, tzinfo=timezone.utc)
+        fri_1659 = datetime(2027, 1, 1, 16, 59, tzinfo=timezone.utc)
+        fri_1700 = datetime(2027, 1, 1, 17, 0, tzinfo=timezone.utc)
+        sat_1000 = datetime(2027, 1, 2, 10, 0, tzinfo=timezone.utc)
+
+        for dt in (mon_800, fri_1659):
+            res = watch_prs.evaluate_schedule(
+                paused=False,
+                days_raw="mon,tue,wed,thu,fri",
+                start_raw="08:00",
+                end_raw="17:00",
+                tz_name="UTC",
+                now=dt,
+            )
+            self.assertTrue(res["allowed"], f"Expected allowed at {dt}")
+            self.assertEqual(res["preset"], "weekdays_8_5")
+
+        res_fri_end = watch_prs.evaluate_schedule(
+            paused=False,
+            days_raw="mon,tue,wed,thu,fri",
+            start_raw="08:00",
+            end_raw="17:00",
+            tz_name="UTC",
+            now=fri_1700,
+        )
+        self.assertFalse(res_fri_end["allowed"])
+        self.assertEqual(res_fri_end["reason"], "outside_schedule")
+        self.assertEqual(res_fri_end["next_window"], "Mon 08:00")
+
+        res_sat = watch_prs.evaluate_schedule(
+            paused=False,
+            days_raw="mon,tue,wed,thu,fri",
+            start_raw="08:00",
+            end_raw="17:00",
+            tz_name="UTC",
+            now=sat_1000,
+        )
+        self.assertFalse(res_sat["allowed"])
+        self.assertEqual(res_sat["next_window"], "Mon 08:00")
+
+        # Overnight window: Fri 22:00 – Sat 06:00 is allowed when only Fri is selected.
+        sat_0300 = datetime(2027, 1, 2, 3, 0, tzinfo=timezone.utc)
+        res_night = watch_prs.evaluate_schedule(
+            paused=False,
+            days_raw="fri",
+            start_raw="22:00",
+            end_raw="06:00",
+            tz_name="UTC",
+            now=sat_0300,
+        )
+        self.assertTrue(res_night["allowed"])
+
+    def test_poll_once_respects_pause_manual_queue_and_only_pr(self) -> None:
+        paused_cfg = watch_prs.Config(**{**self.cfg.__dict__, "reviewer_paused": True})
+        with mock.patch.object(watch_prs, "fetch_review_requests") as mocked_fetch:
+            rc = watch_prs.poll_once(paused_cfg, mode="sidecar", dry_run=False)
+            self.assertEqual(rc, 0)
+            mocked_fetch.assert_not_called()
+
+        # ignore_schedule bypasses pause for one run.
+        with mock.patch.object(watch_prs, "fetch_review_requests", return_value=[]) as mocked_fetch:
+            rc = watch_prs.poll_once(paused_cfg, mode="sidecar", dry_run=False, ignore_schedule=True)
+            self.assertEqual(rc, 0)
+            mocked_fetch.assert_called()
+
+        # Queued manual_run_requested_at bypasses pause once and is cleared.
+        meta_path = self.cfg.data_dir / "meta.json"
+        watch_prs.save_meta(meta_path, {"manual_run_requested_at": 1700000000})
+        with mock.patch.object(watch_prs, "fetch_review_requests", return_value=[]) as mocked_fetch:
+            rc = watch_prs.poll_once(paused_cfg, mode="sidecar", dry_run=False)
+            self.assertEqual(rc, 0)
+            mocked_fetch.assert_called()
+        self.assertNotIn("manual_run_requested_at", watch_prs.load_meta(meta_path))
+
+        # Queued force_review_prs runs ONLY that PR while paused and clears it.
+        pr = {
+            "number": 42,
+            "state": "OPEN",
+            "isDraft": True,
+            "headRefOid": "abcdef1234567890abcdef1234567890abcdef12",
+            "title": "Re-review target",
+            "author": {"login": "bob"},
+            "baseRefName": "main",
+            "headRefName": "fix/x",
+            "url": "https://github.com/acme/ios-app/pull/42",
+            "isCrossRepository": False,
+        }
+        watch_prs.save_meta(meta_path, {"force_review_prs": ["acme/ios-app#42"]})
+        with mock.patch.object(watch_prs, "fetch_review_requests") as mocked_all, mock.patch.object(
+            watch_prs, "fetch_pr_status", return_value=pr
+        ) as mocked_one, mock.patch.object(watch_prs, "invoke_sidecar_agent", return_value=0) as mocked_agent:
+            rc = watch_prs.poll_once(paused_cfg, mode="sidecar", dry_run=False)
+            self.assertEqual(rc, 0)
+            mocked_all.assert_not_called()
+            mocked_one.assert_called_once()
+            mocked_agent.assert_called_once()
+        self.assertNotIn("force_review_prs", watch_prs.load_meta(meta_path))
+
+        # Invalid or unwatched --only-pr returns 2 cleanly.
+        self.assertEqual(watch_prs.poll_once(paused_cfg, mode="sidecar", dry_run=True, only_pr="bad-key"), 2)
+        self.assertEqual(watch_prs.poll_once(paused_cfg, mode="sidecar", dry_run=True, only_pr="other/repo#9"), 2)
+
+    def test_manual_trigger_reliability_and_schedule_warnings(self) -> None:
+        # 1. Invalid schedule values emit warnings instead of failing silently.
+        bad = watch_prs.evaluate_schedule(
+            paused=False,
+            days_raw="mon-fri",
+            start_raw="8:00",
+            end_raw="25:00",
+            tz_name="Not/A_Zone",
+        )
+        self.assertTrue(any("SCHEDULE_DAYS" in w for w in bad["warnings"]))
+        self.assertTrue(any("SCHEDULE_START" in w for w in bad["warnings"]))
+        self.assertTrue(any("SCHEDULE_END" in w for w in bad["warnings"]))
+        self.assertTrue(any("SCHEDULE_TIMEZONE" in w for w in bad["warnings"]))
+
+        same = watch_prs.evaluate_schedule(paused=False, start_raw="09:00", end_raw="09:00")
+        self.assertTrue(any("equals" in w for w in same["warnings"]))
+
+        # 2. When review.lock is held, --only-pr and --ignore-schedule queue into meta.json.
+        meta_path = self.cfg.data_dir / "meta.json"
+        lock_path = self.cfg.data_dir / "review.lock"
+        owner = watch_prs.acquire_lock(lock_path, stale_seconds=3600)
+        assert owner
+        try:
+            self.assertEqual(
+                watch_prs.poll_once(self.cfg, mode="sidecar", dry_run=False, only_pr="acme/ios-app#7"),
+                0,
+            )
+            self.assertEqual(
+                watch_prs.poll_once(self.cfg, mode="sidecar", dry_run=False, ignore_schedule=True),
+                0,
+            )
+        finally:
+            watch_prs.release_lock(lock_path, owner=owner)
+        meta_after_lock = watch_prs.load_meta(meta_path)
+        self.assertIn("acme/ios-app#7", meta_after_lock.get("force_review_prs", []))
+        self.assertGreater(meta_after_lock.get("manual_run_requested_at", 0), 0)
+
+        # 3. Transient gh error keeps queued PR and manual_run_requested_at intact.
+        paused_cfg = watch_prs.Config(**{**self.cfg.__dict__, "reviewer_paused": True})
+        with mock.patch.object(watch_prs, "fetch_pr_status", side_effect=RuntimeError("offline")), mock.patch.object(
+            watch_prs, "fetch_review_requests", side_effect=RuntimeError("offline")
+        ), mock.patch.object(watch_prs, "dispatch", return_value={"macos": True}):
+            rc = watch_prs.poll_once(paused_cfg, mode="sidecar", dry_run=False)
+            self.assertEqual(rc, 1)
+        meta_after_err = watch_prs.load_meta(meta_path)
+        self.assertIn("acme/ios-app#7", meta_after_err.get("force_review_prs", []))
+        self.assertGreater(meta_after_err.get("manual_run_requested_at", 0), 0)
+
+        # 4. Queued PR #7 is prioritized ahead of PR #3 when MAX_PRS_PER_RUN=1.
+        pr3 = {
+            "number": 3,
+            "state": "OPEN",
+            "isDraft": False,
+            "headRefOid": "3333333333333333333333333333333333333333",
+            "title": "Earlier PR",
+            "author": {"login": "bob"},
+            "baseRefName": "main",
+            "headRefName": "feat/3",
+            "url": "https://github.com/acme/ios-app/pull/3",
+            "isCrossRepository": False,
+        }
+        pr7 = {
+            **pr3,
+            "number": 7,
+            "headRefOid": "7777777777777777777777777777777777777777",
+            "title": "Queued PR",
+            "headRefName": "feat/7",
+            "url": "https://github.com/acme/ios-app/pull/7",
+        }
+        one_cfg = watch_prs.Config(**{**self.cfg.__dict__, "max_prs_per_run": 1})
+        watch_prs.save_meta(meta_path, {"force_review_prs": ["acme/ios-app#7"], "manual_run_requested_at": 1700000000})
+        dispatched: list[str] = []
+
+        def fake_dispatch(prompt: str) -> int:
+            dispatched.append(prompt)
+            return 0
+
+        with mock.patch.object(watch_prs, "fetch_pr_status", return_value=pr7), mock.patch.object(
+            watch_prs, "fetch_review_requests", return_value=[pr3, pr7]
+        ), mock.patch.object(watch_prs, "invoke_sidecar_agent", side_effect=fake_dispatch):
+            rc = watch_prs.poll_once(one_cfg, mode="sidecar", dry_run=False)
+            self.assertEqual(rc, 0)
+        self.assertEqual(len(dispatched), 1)
+        self.assertIn("acme/ios-app#7", dispatched[0])
+        self.assertNotIn("force_review_prs", watch_prs.load_meta(meta_path))
+        self.assertNotIn("manual_run_requested_at", watch_prs.load_meta(meta_path))
+        watch_prs.release_lock(lock_path, force=True)
+
+        # 5. CLOSED queued PR is consumed; a second open queued PR stays queued when MAX_PRS_PER_RUN=1;
+        #    agentapi non-zero exit keeps the PR queued for retry.
+        pr_closed = {**pr3, "number": 8, "state": "CLOSED", "headRefOid": "8888888888888888888888888888888888888888"}
+        pr9 = {**pr3, "number": 9, "headRefOid": "9999999999999999999999999999999999999999"}
+        pr10 = {**pr3, "number": 10, "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+        watch_prs.save_meta(
+            meta_path,
+            {"force_review_prs": ["acme/ios-app#8", "acme/ios-app#9", "acme/ios-app#10"]},
+        )
+        by_num = {7: pr7, 8: pr_closed, 9: pr9, 10: pr10}
+        with mock.patch.object(
+            watch_prs, "fetch_pr_status", side_effect=lambda _r, n, _h, timeout_seconds=60: by_num[n]
+        ), mock.patch.object(watch_prs, "fetch_review_requests", return_value=[]), mock.patch.object(
+            watch_prs, "invoke_sidecar_agent", return_value=0
+        ):
+            rc = watch_prs.poll_once(one_cfg, mode="sidecar", dry_run=False)
+            self.assertEqual(rc, 0)
+        remaining = watch_prs.load_meta(meta_path).get("force_review_prs", [])
+        self.assertEqual(remaining, ["acme/ios-app#10"])
+        watch_prs.release_lock(lock_path, force=True)
+
+        with mock.patch.object(
+            watch_prs, "fetch_pr_status", side_effect=lambda _r, n, _h, timeout_seconds=60: by_num[n]
+        ), mock.patch.object(watch_prs, "fetch_review_requests", return_value=[]), mock.patch.object(
+            watch_prs, "invoke_sidecar_agent", return_value=1
+        ), mock.patch.object(watch_prs, "dispatch", return_value={"macos": True}):
+            rc = watch_prs.poll_once(one_cfg, mode="sidecar", dry_run=False)
+            self.assertEqual(rc, 0)
+        self.assertEqual(watch_prs.load_meta(meta_path).get("force_review_prs", []), ["acme/ios-app#10"])
+
+    def test_manual_run_cleared_when_one_repo_lists_and_next_poll_skipped(self) -> None:
+        meta_path = self.cfg.data_dir / "meta.json"
+        partial_cfg = watch_prs.Config(
+            **{
+                **self.cfg.__dict__,
+                "watched_repos": ["acme/ios-app", "acme/gone"],
+                "reviewer_paused": True,
+            }
+        )
+        watch_prs.save_meta(meta_path, {"manual_run_requested_at": 1700000000})
+
+        def partial_fetch(repo: str, *_args: object, **_kwargs: object) -> list[dict[str, object]]:
+            if repo == "acme/gone":
+                raise RuntimeError("not found")
+            return []
+
+        with mock.patch.object(watch_prs, "fetch_review_requests", side_effect=partial_fetch) as first_fetch, mock.patch.object(
+            watch_prs, "dispatch", return_value={"macos": True}
+        ):
+            rc = watch_prs.poll_once(partial_cfg, mode="sidecar", dry_run=False)
+            self.assertEqual(rc, 1)
+            self.assertEqual(first_fetch.call_count, 2)
+        self.assertNotIn("manual_run_requested_at", watch_prs.load_meta(meta_path))
+
+        # Subsequent poll must respect REVIEWER_PAUSED and skip GitHub calls entirely.
+        with mock.patch.object(watch_prs, "fetch_review_requests", side_effect=partial_fetch) as second_fetch:
+            rc = watch_prs.poll_once(partial_cfg, mode="sidecar", dry_run=False)
+            self.assertEqual(rc, 0)
+            second_fetch.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
