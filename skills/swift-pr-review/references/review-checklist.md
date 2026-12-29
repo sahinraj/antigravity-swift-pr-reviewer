@@ -45,3 +45,13 @@ Focus your attention on high-impact areas relevant to the changed files. Skip se
 - Is new branching logic and bug-fix behavior covered by focused unit tests (Swift Testing `@Test` or `XCTest`)?
 - Do tests assert meaningful outcomes (not just "didn't crash")?
 - Are async tests deterministic (avoid `Task.sleep` timing flakiness where possible)?
+
+## 9. Docs, Plans, Specs & ADRs
+- Do changed `.md` files, design docs, PRDs, plans, ADRs, and comments match the actual code in the PR (symbol names, file paths, flags, API behavior, error states)?
+- Are there contradictory claims, missing migration/rollout steps, broken relative links, or acceptance criteria marked done when the implementation omits them?
+- For planning/spec-only PRs, are edge cases, risks, dependencies, testing strategy, and rollback/open questions clear and actionable?
+
+## 10. Build Config, CI, Scripts & Submodules
+- Do `Package.swift`, `*.xcodeproj`, `*.xcworkspace`, entitlements, and plists include the right targets, dependency constraints, and safe defaults?
+- Are CI workflow and script changes safe, deterministic, and properly error-checked?
+- For `.gitmodules` or submodule pointer updates (`mode 160000`), does the bumped ref align with the PR description, avoid unsafe/local URLs, and pass build/tests against the updated submodule commit?

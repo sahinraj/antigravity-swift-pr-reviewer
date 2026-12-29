@@ -73,14 +73,68 @@ def _clear_index_flags(git_bin: str, worktree_dir: Path) -> tuple[bool, str]:
     return True, ""
 
 
-def _reset_worktree(git_bin: str, worktree_dir: Path, commit_sha: str) -> tuple[bool, str]:
-    """Reset worktree to the expected PR commit and remove untracked/ignored files and nested repos."""
-    flags_ok, flags_err = _clear_index_flags(git_bin, worktree_dir)
+def _read_submodule_paths(repo_dir: Path, git_bin: str | None = None) -> set[Path]:
+    """Return resolved paths declared in .gitmodules that stay inside repo_dir."""
+    gitmodules = repo_dir / ".gitmodules"
+    if not gitmodules.is_file():
+        return set()
+    resolved_git = git_bin or shutil.which("git")
+    if not resolved_git:
+        return set()
+    proc = subprocess.run(
+        _safe_git_cmd(resolved_git, repo_dir, "config", "-f", str(gitmodules), "--get-regexp", r"^submodule\..*\.path$"),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=30,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        return set()
+    root = repo_dir.resolve()
+    paths: set[Path] = set()
+    for raw_line in proc.stdout.splitlines():
+        parts = raw_line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        rel = parts[1].strip()
+        if not rel:
+            continue
+        candidate = (root / rel).resolve()
+        try:
+            candidate.relative_to(root)
+        except ValueError:
+            continue
+        if candidate != root:
+            paths.add(candidate)
+    return paths
+
+
+def _collect_submodule_dirs(git_bin: str, worktree_dir: Path) -> list[Path]:
+    """Collect initialized submodule directories recursively (depth-first, cycle-safe)."""
+    collected: list[Path] = []
+    visited: set[Path] = {worktree_dir.resolve()}
+    stack = sorted(_read_submodule_paths(worktree_dir, git_bin))
+    while stack:
+        sub_dir = stack.pop(0)
+        if sub_dir in visited:
+            continue
+        visited.add(sub_dir)
+        if not sub_dir.is_dir() or not (sub_dir / ".git").exists():
+            continue
+        collected.append(sub_dir)
+        stack.extend(sorted(_read_submodule_paths(sub_dir, git_bin)))
+    return collected
+
+
+def _reset_one_repo(git_bin: str, repo_dir: Path, commit_sha: str, label: str) -> tuple[bool, str]:
+    flags_ok, flags_err = _clear_index_flags(git_bin, repo_dir)
     if not flags_ok:
         return False, flags_err
 
     reset_proc = subprocess.run(
-        _safe_git_cmd(git_bin, worktree_dir, "reset", "--hard", commit_sha),
+        _safe_git_cmd(git_bin, repo_dir, "reset", "--hard", commit_sha),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -89,10 +143,10 @@ def _reset_worktree(git_bin: str, worktree_dir: Path, commit_sha: str) -> tuple[
         timeout=30,
     )
     if reset_proc.returncode != 0:
-        return False, f"Could not reset worktree to PR HEAD: {reset_proc.stderr.strip()}"
+        return False, f"Could not reset {label}: {reset_proc.stderr.strip()}"
 
     clean_proc = subprocess.run(
-        _safe_git_cmd(git_bin, worktree_dir, "clean", "-ffdx"),
+        _safe_git_cmd(git_bin, repo_dir, "clean", "-ffdx"),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -101,7 +155,21 @@ def _reset_worktree(git_bin: str, worktree_dir: Path, commit_sha: str) -> tuple[
         timeout=30,
     )
     if clean_proc.returncode != 0:
-        return False, f"Could not clean worktree: {clean_proc.stderr.strip()}"
+        return False, f"Could not clean {label}: {clean_proc.stderr.strip()}"
+    return True, ""
+
+
+def _reset_worktree(git_bin: str, worktree_dir: Path, commit_sha: str) -> tuple[bool, str]:
+    """Reset worktree and initialized submodules to clean commits, removing untracked/ignored files."""
+    ok, err = _reset_one_repo(git_bin, worktree_dir, commit_sha, "worktree to PR HEAD")
+    if not ok:
+        return False, err
+
+    # Clean initialized submodules too so leftover build output inside them does not fail the clean check.
+    for sub_dir in _collect_submodule_dirs(git_bin, worktree_dir):
+        sub_ok, sub_err = _reset_one_repo(git_bin, sub_dir, "HEAD", f"submodule {sub_dir.name}")
+        if not sub_ok:
+            return False, sub_err
     return True, ""
 
 
@@ -114,6 +182,7 @@ def _format_timeout(seconds: float) -> str:
 def _run_with_heartbeat(
     cmd: list[str],
     *,
+    env: dict[str, str] | None = None,
     heartbeat_fn: Callable[[], None] | None = None,
     interval_seconds: float = DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
     timeout_seconds: float | None = None,
@@ -140,7 +209,7 @@ def _run_with_heartbeat(
             thread = None
 
     with watch_prs.trap_termination_signals() as received:
-        proc = subprocess.Popen(cmd, start_new_session=True)
+        proc = subprocess.Popen(cmd, env=env, start_new_session=True)
         timed_out = False
         try:
             if heartbeat_fn is not None:
@@ -323,6 +392,7 @@ def _detect_project(
     projects: list[tuple[int, str, Path]] = []
     packages: list[tuple[int, str, Path]] = []
     root = worktree_dir.resolve()
+    submodule_dirs = _read_submodule_paths(root)
     for dirpath, dirnames, filenames in os.walk(root):
         current = Path(dirpath)
         rel_parts = current.relative_to(root).parts
@@ -332,6 +402,8 @@ def _detect_project(
             if name in _SKIP_DIRS:
                 continue
             full = current / name
+            if submodule_dirs and full.resolve() in submodule_dirs:
+                continue
             if name.endswith(".xcworkspace"):
                 # Skip internal workspace embedded inside an .xcodeproj bundle.
                 if current.suffix != ".xcodeproj":
@@ -397,7 +469,8 @@ def _detect_device_family(xcodebuild: str, kind: str, target: Path, scheme: str)
         key, val = line.split("=", 1)
         if key.strip() != "TARGETED_DEVICE_FAMILY":
             continue
-        tokens = {tok.strip() for tok in val.split(",") if tok.strip()}
+        tokens = {tok.strip().strip('"').strip("'").strip() for tok in val.split(",") if tok.strip()}
+        tokens.discard("")
         if tokens:
             families.append(tokens)
     if families and any(f == {"2"} for f in families) and not any(f == {"1"} for f in families):
@@ -439,10 +512,10 @@ def _pick_ios_simulator(
     if not isinstance(devices_map, dict):
         return fallback
 
+    ios_runtimes = [r for r in sorted(devices_map.keys(), key=_runtime_version, reverse=True) if "iOS" in r]
     preferred_token = "iPad" if preferred_family.lower() == "ipad" else "iPhone"
-    for runtime in sorted(devices_map.keys(), key=_runtime_version, reverse=True):
-        if "iOS" not in runtime:
-            continue
+    # Search all iOS runtimes for the preferred device family before falling back to any simulator.
+    for runtime in ios_runtimes:
         entries = devices_map.get(runtime)
         if not isinstance(entries, list):
             continue
@@ -451,7 +524,11 @@ def _pick_ios_simulator(
                 name = str(entry["name"])
                 if name == wanted_name if wanted_name else preferred_token in name:
                     return name, _simulator_specifier(entry)
-        if wanted_name:
+    if wanted_name:
+        return fallback
+    for runtime in ios_runtimes:
+        entries = devices_map.get(runtime)
+        if not isinstance(entries, list):
             continue
         for entry in entries:
             if isinstance(entry, dict) and entry.get("isAvailable") and entry.get("name"):
@@ -527,6 +604,7 @@ def _run_test(
     head_sha: str,
     scheme_override: str,
     simulator_override: str = "",
+    device_family_override: str = "",
     data_dir: Path | None = None,
     lock_owner: str = "",
     heartbeat_interval_seconds: float = DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
@@ -581,7 +659,13 @@ def _run_test(
         scheme = str(schemes[0])
 
     sim_setting = simulator_override or notify.load_setting("SIMULATOR_NAME", "").strip()
-    preferred_family = "iphone" if sim_setting else _detect_device_family(xcodebuild, kind, target, scheme)
+    family_setting = (device_family_override or notify.load_setting("DEVICE_FAMILY", "auto")).strip().lower()
+    if sim_setting:
+        preferred_family = "iphone"
+    elif family_setting in ("iphone", "ipad"):
+        preferred_family = family_setting
+    else:
+        preferred_family = _detect_device_family(xcodebuild, kind, target, scheme)
     sim_name, sim_specifier = _pick_ios_simulator(simctl, preferred_family=preferred_family, simulator_override=sim_setting)
     if not sim_name:
         print("No available iOS Simulator found.", file=sys.stderr)
@@ -621,6 +705,73 @@ def _run_test(
     )
 
 
+DEFAULT_SUBMODULE_TIMEOUT_SECONDS = 600.0
+
+
+def _ensure_submodules(
+    worktree_dir: Path,
+    *,
+    host: str,
+    heartbeat_fn: Callable[[], None] | None = None,
+    timeout_seconds: float = DEFAULT_SUBMODULE_TIMEOUT_SECONDS,
+) -> tuple[bool, str]:
+    """Initialize and update git submodules recursively for trusted PRs when .gitmodules is present."""
+    if not (worktree_dir / ".gitmodules").is_file():
+        return True, ""
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return False, "git not found on PATH (required for submodule update)."
+
+    sub_env = os.environ.copy()
+    if host:
+        sub_env["GH_HOST"] = host
+    sub_env["GIT_TERMINAL_PROMPT"] = "0"
+
+    sync_cmd = _safe_git_cmd(git_bin, worktree_dir, "submodule", "sync", "--recursive")
+    sync_proc = subprocess.run(
+        sync_cmd,
+        env=sub_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=30,
+    )
+    if sync_proc.returncode != 0:
+        detail = sync_proc.stderr.strip() or "git submodule sync failed."
+        return False, f"Could not sync submodules: {detail}"
+
+    update_cmd = [
+        git_bin,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "protocol.file.allow=never",
+        "-C",
+        str(worktree_dir),
+        "submodule",
+        "update",
+        "--init",
+        "--recursive",
+        "--force",
+    ]
+    print("[pr-build] Initializing and updating git submodules...", file=sys.stderr)
+    rc = _run_with_heartbeat(
+        update_cmd,
+        env=sub_env,
+        heartbeat_fn=heartbeat_fn,
+        timeout_seconds=timeout_seconds,
+    )
+    if rc == 124:
+        return False, f"Submodule update timed out after {_format_timeout(timeout_seconds)}."
+    if rc != 0:
+        return False, f"Could not initialize/update submodules (git exited {rc}). Check submodule access/credentials."
+    return True, ""
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Trust-gated build and test helper for Swift PR Auto-Reviewer.")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -635,6 +786,12 @@ def main(argv: list[str] | None = None) -> int:
         if name == "test":
             sp.add_argument("--scheme", default="", help="Optional Xcode scheme override")
             sp.add_argument("--simulator", default="", help="Optional iOS Simulator name override")
+            sp.add_argument(
+                "--device-family",
+                choices=["auto", "iphone", "ipad"],
+                default="",
+                help="Optional simulator device family override (auto, iphone, or ipad)",
+            )
             sp.add_argument("--data-dir", default="", help="Optional watcher state directory for periodic heartbeats")
             sp.add_argument("--lock-owner", default="", help="Optional lock owner ID for periodic heartbeats")
 
@@ -653,11 +810,28 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[pr-build] {reason}", file=sys.stderr)
             return 4
 
+        head_sha = str(pr_data.get("headRefOid") or args.sha)
+        data_dir = (
+            Path(args.data_dir).expanduser()
+            if getattr(args, "data_dir", "")
+            else notify.resolve_state_dir()
+        )
+        lock_owner = getattr(args, "lock_owner", "")
+        heartbeat_fn = _make_heartbeat_fn(data_dir, args.repo, args.pr_number, head_sha, lock_owner)
+        sub_ok, sub_err = _ensure_submodules(
+            worktree_dir,
+            host=args.host,
+            heartbeat_fn=heartbeat_fn if args.command == "test" else None,
+            timeout_seconds=min(_load_build_timeout_seconds(), DEFAULT_SUBMODULE_TIMEOUT_SECONDS),
+        )
+        if not sub_ok:
+            print(f"[pr-build] {sub_err}", file=sys.stderr)
+            return 1
+
         scheme = getattr(args, "scheme", "") or notify.load_setting("XCODE_SCHEME", "").strip()
         kind, target = _detect_project(worktree_dir, args.project_path, prefer_xcode=bool(scheme))
         if args.command == "list":
             return _run_list(kind, target)
-        data_dir = Path(args.data_dir).expanduser() if args.data_dir else notify.resolve_state_dir()
         return _run_test(
             kind,
             target,
@@ -665,11 +839,12 @@ def main(argv: list[str] | None = None) -> int:
             cache_root=cache_root,
             repo=args.repo,
             pr_number=args.pr_number,
-            head_sha=str(pr_data.get("headRefOid") or args.sha),
+            head_sha=head_sha,
             scheme_override=args.scheme,
             simulator_override=args.simulator,
+            device_family_override=args.device_family,
             data_dir=data_dir,
-            lock_owner=args.lock_owner,
+            lock_owner=lock_owner,
         )
     except (RuntimeError, json.JSONDecodeError, subprocess.TimeoutExpired, OSError) as exc:
         print(f"[pr-build] Error: {exc}", file=sys.stderr)
