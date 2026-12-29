@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 - **Schedule & Controls** in the settings panel (`REVIEWER_PAUSED`, `SCHEDULE_DAYS`, `SCHEDULE_START`, `SCHEDULE_END`, `SCHEDULE_TIMEZONE`) with **24×7**, **Weekdays 8–5**, and **Custom** presets, instant **Pause / Resume**, and **Run Now** (launches immediately when `agentapi` or `agy` is on `PATH`, or queues a one-time run for the next poll).
 - **Review now** button next to **Reset** on each tracked PR (plus `run_now` and `review_pr_now` app-only MCP tools, `pr-config.py run-now` / `review-pr`, and `watch_prs.py --ignore-schedule` / `--only-pr`).
+- **DEVICE_FAMILY** selector (`auto` | `iPhone` | `iPad`) in the settings panel (`scripts/pr-config.py` and `scripts/pr-config-ui.html`).
 
 ## [1.2.1] - 2026-12-28
 

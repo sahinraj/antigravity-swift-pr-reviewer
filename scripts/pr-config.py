@@ -29,6 +29,7 @@ import validators  # noqa: E402
 import watch_prs  # noqa: E402
 
 ALLOWED_REVIEW_MODES = ("dry-run", "draft", "comment")
+ALLOWED_DEVICE_FAMILIES = ("auto", "iphone", "ipad")
 ALLOWED_CHANNELS = ("macos", "slack", "teams")
 _GH_LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
 _PR_KEY_RE = re.compile(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)$")
@@ -49,6 +50,7 @@ ALLOWED_KEYS = (
     "GITHUB_USERNAME",
     "TRUSTED_AUTHORS",
     "XCODE_SCHEME",
+    "DEVICE_FAMILY",
     "SIMULATOR_NAME",
     "MAX_PRS_PER_RUN",
     "BUILD_TIMEOUT_MINUTES",
@@ -82,6 +84,7 @@ DEFAULTS: dict[str, str] = {
     "GITHUB_USERNAME": "",
     "TRUSTED_AUTHORS": "",
     "XCODE_SCHEME": "",
+    "DEVICE_FAMILY": "auto",
     "SIMULATOR_NAME": "",
     "MAX_PRS_PER_RUN": "1",
     "BUILD_TIMEOUT_MINUTES": "180",
@@ -211,6 +214,12 @@ def validate_setting(key: str, raw_value: Any) -> str:
         if not stripped or stripped.lower() in ("auto", "(none)"):
             return ""
         return validators.validate_scheme(stripped)
+
+    if norm_key == "DEVICE_FAMILY":
+        val = (stripped or "auto").lower()
+        if val not in ALLOWED_DEVICE_FAMILIES:
+            raise ValueError(f"DEVICE_FAMILY must be one of: {', '.join(ALLOWED_DEVICE_FAMILIES)}.")
+        return val
 
     if norm_key == "SIMULATOR_NAME":
         if not stripped or stripped.lower() in ("auto", "(none)"):

@@ -329,9 +329,17 @@
         <span class="field-label">XCODE_SCHEME <span class="source" id="src-XCODE_SCHEME"></span></span>
         <input type="text" id="XCODE_SCHEME" placeholder="auto">
       </label>
+      <div class="field">
+        <span class="field-label">DEVICE_FAMILY <span class="source" id="src-DEVICE_FAMILY"></span></span>
+        <div class="seg" role="group" aria-label="Simulator device family">
+          <button type="button" data-family="auto">auto</button>
+          <button type="button" data-family="iphone">iPhone</button>
+          <button type="button" data-family="ipad">iPad</button>
+        </div>
+      </div>
       <label class="field">
         <span class="field-label">SIMULATOR_NAME <span class="source" id="src-SIMULATOR_NAME"></span></span>
-        <input type="text" id="SIMULATOR_NAME" placeholder="auto (iPad for iPad-only)">
+        <input type="text" id="SIMULATOR_NAME" placeholder="auto (uses DEVICE_FAMILY)">
       </label>
       <label class="field">
         <span class="field-label">MAX_PRS_PER_RUN <span class="source" id="src-MAX_PRS_PER_RUN"></span></span>
@@ -367,6 +375,7 @@
       let nextId = 1;
       const pending = new Map();
       let selectedMode = "draft";
+      let selectedFamily = "auto";
       let webhookConfigured = false;
       let initialized = false;
       let gotToolResult = false;
@@ -432,6 +441,13 @@
         selectedMode = mode || "draft";
         document.querySelectorAll(".seg button[data-mode]").forEach((btn) => {
           btn.classList.toggle("active", btn.getAttribute("data-mode") === selectedMode);
+        });
+      }
+
+      function setFamilyUI(family) {
+        selectedFamily = (family || "auto").toLowerCase();
+        document.querySelectorAll(".seg button[data-family]").forEach((btn) => {
+          btn.classList.toggle("active", btn.getAttribute("data-family") === selectedFamily);
         });
       }
 
@@ -562,6 +578,7 @@
       function readForm() {
         const form = {
           REVIEW_MODE: selectedMode,
+          DEVICE_FAMILY: selectedFamily,
           NOTIFY_CHANNEL: ["macos", "slack", "teams"].filter(
             (ch) => document.getElementById("ch-" + ch).checked
           ).join(","),
@@ -594,6 +611,7 @@
         const s = snap.settings;
         const src = snap.sources || {};
         setModeUI(s.REVIEW_MODE || "draft");
+        setFamilyUI(s.DEVICE_FAMILY || "auto");
         const channels = (s.NOTIFY_CHANNEL || "macos").split(",").map((c) => c.trim().toLowerCase());
         ["macos", "slack", "teams"].forEach((ch) => {
           document.getElementById("ch-" + ch).checked = channels.includes(ch);
@@ -895,6 +913,9 @@
 
       document.querySelectorAll(".seg button[data-mode]").forEach((btn) => {
         btn.addEventListener("click", () => setModeUI(btn.getAttribute("data-mode")));
+      });
+      document.querySelectorAll(".seg button[data-family]").forEach((btn) => {
+        btn.addEventListener("click", () => setFamilyUI(btn.getAttribute("data-family")));
       });
       document.querySelectorAll(".seg button[data-preset]").forEach((btn) => {
         btn.addEventListener("click", () => applyPreset(btn.getAttribute("data-preset")));

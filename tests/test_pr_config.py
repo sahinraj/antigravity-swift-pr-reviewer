@@ -297,6 +297,7 @@ class PrConfigTests(unittest.TestCase):
             ("SCHEDULE_END", "25:00"),
             ("SCHEDULE_END", "12:60"),
             ("SCHEDULE_TIMEZONE", "Not/A_Zone"),
+            ("DEVICE_FAMILY", "tvos"),
         ]
         for key, val in invalid_cases:
             with self.assertRaises(ValueError, msg=f"Expected ValueError for {key}={val!r}"):
@@ -315,6 +316,7 @@ class PrConfigTests(unittest.TestCase):
                     "SCHEDULE_START": "08:00",
                     "SCHEDULE_END": "17:00",
                     "SCHEDULE_TIMEZONE": "America/Los_Angeles",
+                    "DEVICE_FAMILY": "iPad",
                 },
                 config_env_path=self.config_env,
             )
@@ -324,6 +326,7 @@ class PrConfigTests(unittest.TestCase):
             self.assertEqual(snap["settings"]["SCHEDULE_START"], "08:00")
             self.assertEqual(snap["settings"]["SCHEDULE_END"], "17:00")
             self.assertEqual(snap["settings"]["SCHEDULE_TIMEZONE"], "America/Los_Angeles")
+            self.assertEqual(snap["settings"]["DEVICE_FAMILY"], "ipad")
             self.assertEqual(snap["schedule_status"]["reason"], "paused")
             self.assertEqual(snap["schedule_status"]["preset"], "weekdays_8_5")
 
@@ -418,6 +421,9 @@ class PrConfigTests(unittest.TestCase):
             '"Review now"',
             'callTool("review_pr_now"',
             'callTool("run_now"',
+            'data-family="auto"',
+            'data-family="iphone"',
+            'data-family="ipad"',
         ):
             self.assertIn(token, html)
 

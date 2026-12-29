@@ -32,7 +32,7 @@ python3 ~/.gemini/config/plugins/swift-pr-reviewer/scripts/pr-config.py show
 ```bash
 python3 ~/.gemini/config/plugins/swift-pr-reviewer/scripts/pr-config.py set REVIEW_MODE=draft NOTIFY_CHANNEL=macos,teams
 ```
-Supported keys: `REVIEW_MODE` (`dry-run` | `draft` | `comment`), `NOTIFY_CHANNEL` (`macos`, `slack`, `teams`), `WEBHOOK_URL` (write-only), `INCLUDE_DRAFTS` (`true` | `false`), `REVIEWER_PAUSED` (`true` | `false`), `SCHEDULE_DAYS` (e.g. `mon,tue,wed,thu,fri`), `SCHEDULE_START` (`HH:MM`, default `00:00`), `SCHEDULE_END` (`HH:MM` or `24:00`, default `24:00`), `SCHEDULE_TIMEZONE` (IANA timezone or empty/`local`), `WATCHED_REPOS`, `GITHUB_HOST`, `GITHUB_USERNAME`, `TRUSTED_AUTHORS`, `XCODE_SCHEME`, `SIMULATOR_NAME`, `MAX_PRS_PER_RUN`, `BUILD_TIMEOUT_MINUTES`, `REVIEW_TIMEOUT_MINUTES`, `GH_TIMEOUT_SECONDS`.
+Supported keys: `REVIEW_MODE` (`dry-run` | `draft` | `comment`), `NOTIFY_CHANNEL` (`macos`, `slack`, `teams`), `WEBHOOK_URL` (write-only), `INCLUDE_DRAFTS` (`true` | `false`), `REVIEWER_PAUSED` (`true` | `false`), `SCHEDULE_DAYS` (e.g. `mon,tue,wed,thu,fri`), `SCHEDULE_START` (`HH:MM`, default `00:00`), `SCHEDULE_END` (`HH:MM` or `24:00`, default `24:00`), `SCHEDULE_TIMEZONE` (IANA timezone or empty/`local`), `WATCHED_REPOS`, `GITHUB_HOST`, `GITHUB_USERNAME`, `TRUSTED_AUTHORS`, `XCODE_SCHEME`, `DEVICE_FAMILY` (`auto` | `iphone` | `ipad`), `SIMULATOR_NAME`, `MAX_PRS_PER_RUN`, `BUILD_TIMEOUT_MINUTES`, `REVIEW_TIMEOUT_MINUTES`, `GH_TIMEOUT_SECONDS`.
 
 To clear a setting, set it to an empty value, such as `TRUSTED_AUTHORS=` or `SCHEDULE_TIMEZONE=`. This also overrides the App's setup dialog.
 
