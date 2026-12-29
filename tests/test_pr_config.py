@@ -481,12 +481,78 @@ class PrConfigTests(unittest.TestCase):
             'data-family="auto"',
             'data-family="iphone"',
             'data-family="ipad"',
+            'id="autoRefreshToggle"',
+            'id="refreshIntervalSelect"',
+            'id="kpiGrid"',
+            'id="filterPills"',
+            'id="repoFilter"',
+            'id="prSearch"',
             "st.warnings",
             '["true", "1", "yes"]',
+            "ui/open-link",
+            "hostCapabilities.openLinks",
+            "overflow-wrap: anywhere",
+            'class="kpi" data-filter="open"',
+            "lastTrackedSignature",
+            "data-focus-key",
+            "data-ts",
+            "applySnapshotKeys(",
         ):
             self.assertIn(token, html)
         toggle_fn = html.split("async function togglePause()", 1)[1].split("async function saveSchedule()", 1)[0]
         self.assertNotIn("renderSnapshot(", toggle_fn)
+        silent_fn = html.split("async function silentRefresh()", 1)[1].split("function syncLiveControlsUI()", 1)[0]
+        self.assertNotIn("setStatus(", silent_fn)
+        for fn_name in ("clearWebhook", "removeOverride", "saveSchedule"):
+            body = html.split(f"async function {fn_name}(", 1)[1].split("async function ", 1)[0]
+            self.assertIn("applySnapshotKeys(", body, f"{fn_name} must preserve unsaved edits to other fields")
+            self.assertNotIn("renderSnapshot(", body, f"{fn_name} must not reset the whole form")
+        for fn_name in ("runNow", "reviewPrNow", "resetPr"):
+            body = html.split(f"async function {fn_name}(", 1)[1].split("document.querySelectorAll", 1)[0]
+            if "async function " in body:
+                body = body.split("async function ", 1)[0]
+            self.assertIn("preserveForm: true", body, f"{fn_name} must preserve unsaved form edits")
+
+    def test_dashboard_summary_and_enriched_pr_entries(self) -> None:
+        state_path = self.state_dir / "state.json"
+        state_path.write_text(
+            json.dumps(
+                {
+                    "acme/ios-app#1": {"head_sha": "aaa1111", "status": "pending", "pr_state": "OPEN", "attempts": 1, "updated_at": 300},
+                    "acme/ios-app#2": {"head_sha": "bbb2222", "status": "clean", "pr_state": "OPEN", "attempts": 1, "updated_at": 200},
+                    "acme/core-kit#3": {
+                        "head_sha": "ccc3333",
+                        "status": "failed",
+                        "pr_state": "OPEN",
+                        "attempts": 3,
+                        "error": "Timed out",
+                        "gave_up": True,
+                        "updated_at": 100,
+                    },
+                    "acme/ios-app#4": {"head_sha": "ddd4444", "status": "clean", "pr_state": "MERGED", "attempts": 1, "updated_at": 50},
+                }
+            ),
+            encoding="utf-8",
+        )
+        pr_config.watch_prs.save_meta(self.state_dir / "meta.json", {"force_review_prs": ["acme/ios-app#2"]})
+        snap = self._snapshot()
+        summary = snap["dashboard_summary"]
+        self.assertEqual(summary["total"], 4)
+        self.assertEqual(summary["open"], 3)
+        self.assertEqual(summary["pending"], 1)
+        self.assertEqual(summary["clean"], 1)
+        self.assertEqual(summary["attention"], 1)
+        self.assertEqual(summary["queued"], 1)
+        self.assertEqual(summary["closed_merged"], 1)
+        self.assertEqual(summary["repos"], ["acme/core-kit", "acme/ios-app"])
+        self.assertGreater(snap["generated_at"], 0)
+
+        by_key = {item["pr_key"]: item for item in snap["tracked_prs"]}
+        self.assertEqual(by_key["acme/ios-app#2"]["url"], "https://github.com/acme/ios-app/pull/2")
+        self.assertTrue(by_key["acme/ios-app#2"]["queued"])
+        self.assertEqual(by_key["acme/core-kit#3"]["error"], "Timed out")
+        self.assertTrue(by_key["acme/core-kit#3"]["gave_up"])
+        self.assertEqual(by_key["acme/core-kit#3"]["attempts"], 3)
 
 
 if __name__ == "__main__":

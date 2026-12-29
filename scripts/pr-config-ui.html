@@ -156,7 +156,10 @@
       color: var(--muted);
     }
     .badge.clean { color: var(--good); }
+    .badge.pending { color: var(--accent); }
     .badge.issues, .badge.blocked, .badge.failed, .badge.outside_schedule, .badge.paused, .badge.queued { color: var(--warn); }
+    .badge.failed { color: var(--bad); }
+    .badge.MERGED { color: #a78bfa; }
     .badge.active { color: var(--good); }
     .status-pill {
       display: inline-flex;
@@ -171,6 +174,144 @@
     }
     .status-pill.active { color: var(--good); border-color: rgba(52, 211, 153, 0.35); }
     .status-pill.paused, .status-pill.outside_schedule { color: var(--warn); border-color: rgba(245, 158, 11, 0.35); }
+    .live-bar {
+      display: inline-flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      font-size: 11px;
+    }
+    .live-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 8px;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      background: var(--surface-2);
+      cursor: pointer;
+      user-select: none;
+      font-weight: 600;
+    }
+    .live-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--muted);
+      display: inline-block;
+    }
+    .live-dot.on {
+      background: var(--good);
+      box-shadow: 0 0 0 0 rgba(52, 211, 153, 0.6);
+      animation: live-pulse 2s infinite;
+    }
+    @keyframes live-pulse {
+      0% { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0.55); }
+      70% { box-shadow: 0 0 0 6px rgba(52, 211, 153, 0); }
+      100% { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0); }
+    }
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(92px, 1fr));
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .kpi {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 9px 10px;
+      cursor: pointer;
+      text-align: left;
+      color: var(--text);
+      font: inherit;
+      transition: border-color 0.15s ease, transform 0.1s ease;
+    }
+    .kpi:hover { border-color: var(--accent); }
+    .kpi.selected { border-color: var(--accent); background: var(--accent-bg); }
+    .kpi-num { font-size: 19px; font-weight: 700; line-height: 1.15; }
+    .kpi-num.good { color: var(--good); }
+    .kpi-num.accent { color: var(--accent); }
+    .kpi-num.warn { color: var(--warn); }
+    .kpi-label { font-size: 11px; color: var(--muted); margin-top: 2px; }
+    .filter-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      margin-bottom: 10px;
+    }
+    .filter-pills { display: flex; flex-wrap: wrap; gap: 5px; }
+    .pill-btn {
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--muted);
+      padding: 4px 9px;
+      border-radius: 999px;
+      font: inherit;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .pill-btn.active {
+      border-color: var(--accent);
+      background: var(--accent-bg);
+      color: var(--accent);
+    }
+    .pr-list { display: flex; flex-direction: column; gap: 8px; }
+    .pr-card {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .pr-card.pending { border-left: 3px solid var(--accent); }
+    .pr-card.clean { border-left: 3px solid var(--good); }
+    .pr-card.issues, .pr-card.blocked { border-left: 3px solid var(--warn); }
+    .pr-card.failed { border-left: 3px solid var(--bad); }
+    .pr-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .pr-id-wrap { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .pr-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--muted);
+      flex-shrink: 0;
+    }
+    .pr-dot.clean { background: var(--good); }
+    .pr-dot.pending { background: var(--accent); animation: live-pulse 2s infinite; }
+    .pr-dot.issues, .pr-dot.blocked { background: var(--warn); }
+    .pr-dot.failed { background: var(--bad); }
+    .pr-dot.MERGED { background: #a78bfa; }
+    .pr-link { color: var(--text); font-weight: 650; text-decoration: none; }
+    .pr-link:hover { color: var(--accent); text-decoration: underline; }
+    .pr-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      font-size: 11px;
+      color: var(--muted);
+      align-items: center;
+    }
+    .pr-error {
+      font-size: 11px;
+      color: var(--bad);
+      background: rgba(248, 113, 113, 0.1);
+      border: 1px solid rgba(248, 113, 113, 0.25);
+      border-radius: 6px;
+      padding: 5px 8px;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
     .days { display: flex; flex-wrap: wrap; gap: 6px; }
     .day-check {
       display: inline-flex;
@@ -192,26 +333,21 @@
 <body>
   <div class="header">
     <div>
-      <h1>Swift PR Auto-Reviewer Settings</h1>
-      <p class="sub">Saves validated overrides to <code>config.env</code> (mode 600). Changes apply on the next run.</p>
+      <h1>Swift PR Auto-Reviewer</h1>
+      <p class="sub">Live review dashboard &amp; settings (saved to <code>config.env</code>, mode 600).</p>
     </div>
-    <div class="row">
+    <div class="live-bar">
+      <label class="live-toggle" title="Automatically refresh PR dashboard without overwriting unsaved edits">
+        <span class="live-dot on" id="liveDot"></span>
+        <input type="checkbox" id="autoRefreshToggle" checked> Live
+      </label>
+      <select id="refreshIntervalSelect" aria-label="Auto-refresh interval" style="width:auto; padding:4px 6px; font-size:11px;">
+        <option value="15000">15s</option>
+        <option value="30000">30s</option>
+        <option value="60000">60s</option>
+      </select>
+      <span class="muted" id="lastUpdated"></span>
       <button type="button" class="btn small" id="refreshBtn">Refresh</button>
-    </div>
-  </div>
-
-  <div class="card">
-    <div class="section-title">Version</div>
-    <div id="versionLine">Checking for updates…</div>
-    <div class="row" style="margin-top:10px;">
-      <button type="button" class="btn primary" id="updateBtn" disabled>Update</button>
-      <select id="releaseSelect" aria-label="Release" style="width:auto;" disabled></select>
-      <button type="button" class="btn" id="installBtn" disabled>Install this release</button>
-    </div>
-    <div class="status info" id="versionMsg" role="status"></div>
-    <div class="row" id="confirmRow" hidden>
-      <button type="button" class="btn" id="confirmBtn">Install anyway</button>
-      <button type="button" class="btn" id="cancelBtn">Cancel</button>
     </div>
   </div>
 
@@ -265,6 +401,50 @@
       <button type="button" class="btn primary" id="saveScheduleBtn">Save Schedule</button>
     </div>
     <div class="status info" id="scheduleMsg" role="status"></div>
+  </div>
+
+  <div class="card">
+    <div class="row" style="justify-content:space-between; align-items:center; margin-bottom:10px;">
+      <div class="section-title" style="margin:0;">PR Dashboard</div>
+      <span class="muted" id="dashboardCountLabel" style="font-size:11px;"></span>
+    </div>
+    <div class="kpi-grid" id="kpiGrid">
+      <button type="button" class="kpi" data-filter="open">
+        <div class="kpi-num" id="kpi-open">0</div>
+        <div class="kpi-label">Open Tracked</div>
+      </button>
+      <button type="button" class="kpi" data-filter="pending">
+        <div class="kpi-num accent" id="kpi-pending">0</div>
+        <div class="kpi-label">In Progress</div>
+      </button>
+      <button type="button" class="kpi" data-filter="clean">
+        <div class="kpi-num good" id="kpi-clean">0</div>
+        <div class="kpi-label">Clean</div>
+      </button>
+      <button type="button" class="kpi" data-filter="attention">
+        <div class="kpi-num warn" id="kpi-attention">0</div>
+        <div class="kpi-label">Attention</div>
+      </button>
+      <button type="button" class="kpi" data-filter="queued">
+        <div class="kpi-num accent" id="kpi-queued">0</div>
+        <div class="kpi-label">Queued</div>
+      </button>
+    </div>
+    <div class="filter-bar">
+      <div class="filter-pills" id="filterPills">
+        <button type="button" class="pill-btn active" data-filter="all">All</button>
+        <button type="button" class="pill-btn" data-filter="open">Open</button>
+        <button type="button" class="pill-btn" data-filter="pending">In Progress</button>
+        <button type="button" class="pill-btn" data-filter="clean">Clean</button>
+        <button type="button" class="pill-btn" data-filter="attention">Attention</button>
+        <button type="button" class="pill-btn" data-filter="closed_merged">Closed/Merged</button>
+      </div>
+      <select id="repoFilter" aria-label="Filter by repository" style="width:auto; min-width:130px; padding:4px 8px; font-size:11px;">
+        <option value="">All repos</option>
+      </select>
+      <input type="text" id="prSearch" placeholder="Search PR # or repo…" style="flex:1; min-width:140px; padding:5px 8px; font-size:11px;">
+    </div>
+    <div id="stateWrap" class="muted">No tracked PRs yet.</div>
   </div>
 
   <div class="card">
@@ -366,8 +546,18 @@
   </div>
 
   <div class="card">
-    <div class="section-title">Tracked PRs (state.json)</div>
-    <div id="stateWrap" class="muted">No tracked PRs yet.</div>
+    <div class="section-title">Version</div>
+    <div id="versionLine">Checking for updates…</div>
+    <div class="row" style="margin-top:10px;">
+      <button type="button" class="btn primary" id="updateBtn" disabled>Update</button>
+      <select id="releaseSelect" aria-label="Release" style="width:auto;" disabled></select>
+      <button type="button" class="btn" id="installBtn" disabled>Install this release</button>
+    </div>
+    <div class="status info" id="versionMsg" role="status"></div>
+    <div class="row" id="confirmRow" hidden>
+      <button type="button" class="btn" id="confirmBtn">Install anyway</button>
+      <button type="button" class="btn" id="cancelBtn">Cancel</button>
+    </div>
   </div>
 
   <script>
@@ -384,6 +574,43 @@
       let confirmVersion = "";
       let installing = false;
       let shownInstalled = "";
+      let allTrackedPrs = [];
+      let activeFilter = "all";
+      let activeRepo = "";
+      let searchQuery = "";
+      let lastRefreshedAt = 0;
+      let autoRefreshEnabled = true;
+      let refreshIntervalMs = 15000;
+      let refreshTimer = null;
+      let isRefreshing = false;
+      let isSaving = false;
+      let hasLoadedSnapshot = false;
+      let supportsOpenLinks = false;
+      let lastTrackedSignature = "";
+      let lastRefreshDirtyNote = false;
+
+      const STORAGE_AUTO_KEY = "swiftPrReviewer.autoRefresh";
+      const STORAGE_INTERVAL_KEY = "swiftPrReviewer.refreshIntervalMs";
+      function loadPref(key, fallback) {
+        try {
+          const val = window.localStorage.getItem(key);
+          return val === null ? fallback : val;
+        } catch (_err) {
+          return fallback;
+        }
+      }
+      function savePref(key, val) {
+        try {
+          window.localStorage.setItem(key, String(val));
+        } catch (_err) {
+          // Ignore storage errors inside restricted iframe sandboxes.
+        }
+      }
+      autoRefreshEnabled = loadPref(STORAGE_AUTO_KEY, "true") !== "false";
+      const storedInterval = Number(loadPref(STORAGE_INTERVAL_KEY, "15000"));
+      if ([15000, 30000, 60000].includes(storedInterval)) {
+        refreshIntervalMs = storedInterval;
+      }
 
       const WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
       const TEXT_KEYS = [
@@ -507,56 +734,256 @@
         document.getElementById("scheduleSummary").textContent = parts.join(" ");
 
         currentPaused = ["true", "1", "yes"].includes(String((snap.settings || {}).REVIEWER_PAUSED || "false").trim().toLowerCase());
-        loadedForm.REVIEWER_PAUSED = currentPaused ? "true" : "false";
+        if (hasLoadedSnapshot) loadedForm.REVIEWER_PAUSED = currentPaused ? "true" : "false";
         document.getElementById("pauseBtn").textContent = currentPaused ? "Resume" : "Pause";
         if (Array.isArray(st.warnings) && st.warnings.length > 0) {
           setStatus(st.warnings.join(" "), "err", "scheduleMsg");
         }
       }
 
+      function formatRelativeTime(epochSec) {
+        if (!epochSec) return "";
+        const diff = Math.max(0, Math.floor(Date.now() / 1000) - Number(epochSec));
+        if (diff < 60) return diff <= 5 ? "just now" : diff + "s ago";
+        if (diff < 3600) return Math.floor(diff / 60) + "m ago";
+        if (diff < 86400) return Math.floor(diff / 3600) + "h ago";
+        return Math.floor(diff / 86400) + "d ago";
+      }
+
+      function updateLastUpdatedLabel() {
+        const el = document.getElementById("lastUpdated");
+        if (el && lastRefreshedAt) {
+          const diff = Math.max(0, Math.floor((Date.now() - lastRefreshedAt) / 1000));
+          const base = diff <= 4 ? "Updated just now" : "Updated " + formatRelativeTime(Math.floor(lastRefreshedAt / 1000));
+          el.textContent = lastRefreshDirtyNote ? base + " · edits kept" : base;
+        }
+        document.querySelectorAll("#stateWrap [data-ts]").forEach((node) => {
+          const ts = Number(node.getAttribute("data-ts"));
+          if (ts > 0) node.textContent = "updated " + formatRelativeTime(ts);
+        });
+      }
+
+      function isEditingForm() {
+        const el = document.activeElement;
+        if (!el) return false;
+        const tag = el.tagName;
+        if (tag !== "INPUT" && tag !== "SELECT" && tag !== "TEXTAREA") return false;
+        return !["prSearch", "repoFilter", "autoRefreshToggle", "refreshIntervalSelect"].includes(el.id);
+      }
+
+      function isFormDirty() {
+        if (!hasLoadedSnapshot) return false;
+        if (document.getElementById("WEBHOOK_URL").value.trim() !== "") return true;
+        return JSON.stringify(readForm()) !== JSON.stringify(loadedForm);
+      }
+
+      function setActiveFilter(filterName) {
+        activeFilter = filterName || "all";
+        document.querySelectorAll("#filterPills .pill-btn").forEach((btn) => {
+          btn.classList.toggle("active", btn.getAttribute("data-filter") === activeFilter);
+        });
+        document.querySelectorAll("#kpiGrid .kpi").forEach((card) => {
+          card.classList.toggle("selected", card.getAttribute("data-filter") === activeFilter);
+        });
+        renderTracked(allTrackedPrs);
+      }
+
+      function updateDashboardSummary(summary, items) {
+        const fallback = { total: items.length, open: 0, pending: 0, clean: 0, attention: 0, queued: 0, repos: [] };
+        if (!summary) {
+          const repos = new Set();
+          items.forEach((item) => {
+            if (item.repo) repos.add(item.repo);
+            const prState = String(item.pr_state || "OPEN").toUpperCase();
+            const st = String(item.status || "").toLowerCase();
+            if (item.queued || (item.pr_key && queuedPrKeys.has(item.pr_key.toLowerCase()))) fallback.queued += 1;
+            if (prState === "OPEN") {
+              fallback.open += 1;
+              if (st === "pending") fallback.pending += 1;
+              else if (st === "clean") fallback.clean += 1;
+              else if (["issues", "blocked", "failed"].includes(st)) fallback.attention += 1;
+            }
+          });
+          fallback.repos = Array.from(repos).sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+        }
+        const s = summary || fallback;
+        document.getElementById("kpi-open").textContent = String(s.open || 0);
+        document.getElementById("kpi-pending").textContent = String(s.pending || 0);
+        document.getElementById("kpi-clean").textContent = String(s.clean || 0);
+        document.getElementById("kpi-attention").textContent = String(s.attention || 0);
+        document.getElementById("kpi-queued").textContent = String(s.queued || 0);
+
+        const repoSel = document.getElementById("repoFilter");
+        const prevRepo = activeRepo || repoSel.value;
+        const repoList = Array.isArray(s.repos) ? s.repos : [];
+        const existingValues = Array.from(repoSel.options).map((o) => o.value).slice(1);
+        if (JSON.stringify(existingValues) !== JSON.stringify(repoList)) {
+          repoSel.textContent = "";
+          const allOpt = document.createElement("option");
+          allOpt.value = "";
+          allOpt.textContent = "All repos";
+          repoSel.appendChild(allOpt);
+          repoList.forEach((repo) => {
+            const opt = document.createElement("option");
+            opt.value = repo;
+            opt.textContent = repo;
+            repoSel.appendChild(opt);
+          });
+          repoSel.value = repoList.includes(prevRepo) ? prevRepo : "";
+          activeRepo = repoSel.value;
+        }
+      }
+
+      function matchesDashboardFilter(item) {
+        const prState = String(item.pr_state || "OPEN").toUpperCase();
+        const st = String(item.status || "").toLowerCase();
+        const isQueued = Boolean(item.queued || (item.pr_key && queuedPrKeys.has(item.pr_key.toLowerCase())));
+
+        if (activeRepo && String(item.repo || "").toLowerCase() !== activeRepo.toLowerCase()) {
+          return false;
+        }
+        if (activeFilter === "open" && prState !== "OPEN") return false;
+        if (activeFilter === "pending" && !(prState === "OPEN" && st === "pending")) return false;
+        if (activeFilter === "clean" && !(prState === "OPEN" && st === "clean")) return false;
+        if (activeFilter === "attention" && !(prState === "OPEN" && ["issues", "blocked", "failed"].includes(st))) return false;
+        if (activeFilter === "queued" && !isQueued) return false;
+        if (activeFilter === "closed_merged" && !["CLOSED", "MERGED"].includes(prState)) return false;
+
+        if (searchQuery) {
+          const haystack = [item.pr_key, item.repo, item.head_sha, item.status, item.pr_state, item.error]
+            .filter(Boolean)
+            .join(" ")
+            .toLowerCase();
+          if (!haystack.includes(searchQuery)) return false;
+        }
+        return true;
+      }
+
+      function openExternalLink(url) {
+        if (!url) return Promise.resolve();
+        return request("ui/open-link", { url }).catch((err) => {
+          setStatus("Could not open link: " + (err.message || String(err)), "err");
+        });
+      }
+
       function renderTracked(items) {
         const wrap = document.getElementById("stateWrap");
-        wrap.textContent = "";
-        if (!Array.isArray(items) || items.length === 0) {
-          wrap.className = "muted";
-          wrap.textContent = "No tracked PRs yet.";
+        const source = Array.isArray(items) ? items : [];
+        const filtered = source.filter(matchesDashboardFilter);
+        const countLabel = document.getElementById("dashboardCountLabel");
+        if (countLabel) {
+          countLabel.textContent = source.length === 0
+            ? "0 tracked"
+            : (filtered.length === source.length ? source.length + " tracked" : filtered.length + " of " + source.length + " shown");
+        }
+
+        const sigPayload = {
+          activeFilter,
+          activeRepo,
+          searchQuery,
+          total: source.length,
+          openLinks: supportsOpenLinks,
+          items: filtered.map((item) => ({
+            k: item.pr_key || "",
+            u: item.url || "",
+            s: item.head_sha || "",
+            st: item.status || "",
+            ps: item.pr_state || "OPEN",
+            a: Number(item.attempts || 0),
+            t: Number(item.updated_at || 0),
+            e: item.error || "",
+            g: Boolean(item.gave_up),
+            q: Boolean(item.queued || (item.pr_key && queuedPrKeys.has(item.pr_key.toLowerCase())))
+          }))
+        };
+        const nextSignature = JSON.stringify(sigPayload);
+        if (nextSignature === lastTrackedSignature) {
           return;
         }
-        wrap.className = "";
-        const table = document.createElement("table");
-        const thead = document.createElement("thead");
-        const hr = document.createElement("tr");
-        ["PR", "Commit", "Status", ""].forEach((label) => {
-          const th = document.createElement("th");
-          th.textContent = label;
-          hr.appendChild(th);
-        });
-        thead.appendChild(hr);
-        table.appendChild(thead);
 
-        const tbody = document.createElement("tbody");
-        items.forEach((item) => {
-          const tr = document.createElement("tr");
-          const tdKey = document.createElement("td");
-          tdKey.className = "mono";
-          tdKey.textContent = item.pr_key || "";
-          const tdSha = document.createElement("td");
-          tdSha.className = "mono muted";
-          tdSha.textContent = (item.head_sha || "").slice(0, 7) || "-";
-          const tdStatus = document.createElement("td");
+        const prevFocused = document.activeElement && wrap.contains(document.activeElement)
+          ? document.activeElement.getAttribute("data-focus-key")
+          : "";
+
+        lastTrackedSignature = nextSignature;
+        wrap.textContent = "";
+        if (source.length === 0) {
+          wrap.className = "muted";
+          wrap.textContent = "All quiet — no tracked PRs yet.";
+          return;
+        }
+        if (filtered.length === 0) {
+          wrap.className = "muted";
+          wrap.textContent = "No PRs match the current filter.";
+          return;
+        }
+        wrap.className = "pr-list";
+        filtered.forEach((item) => {
+          const prKey = item.pr_key || "";
+          const prState = String(item.pr_state || "OPEN").toUpperCase();
+          const statusVal = String(item.status || prState || "unknown");
+          const visualKey = item.status ? statusVal.toLowerCase() : prState;
+          const isQueued = Boolean(item.queued || (prKey && queuedPrKeys.has(prKey.toLowerCase())));
+
+          const card = document.createElement("div");
+          card.className = "pr-card " + visualKey;
+
+          const top = document.createElement("div");
+          top.className = "pr-top";
+
+          const idWrap = document.createElement("div");
+          idWrap.className = "pr-id-wrap";
+
+          const dot = document.createElement("span");
+          dot.className = "pr-dot " + visualKey;
+          idWrap.appendChild(dot);
+
+          if (item.url && String(item.url).startsWith("https://")) {
+            const link = document.createElement("a");
+            link.className = "pr-link mono";
+            link.href = item.url;
+            link.target = "_blank";
+            link.rel = "noopener noreferrer";
+            link.textContent = prKey;
+            link.setAttribute("data-focus-key", prKey + ":link");
+            link.addEventListener("click", (event) => {
+              if (supportsOpenLinks) {
+                event.preventDefault();
+                openExternalLink(item.url);
+              }
+            });
+            idWrap.appendChild(link);
+          } else {
+            const keySpan = document.createElement("span");
+            keySpan.className = "pr-link mono";
+            keySpan.textContent = prKey;
+            idWrap.appendChild(keySpan);
+          }
+
           const badge = document.createElement("span");
-          const statusVal = item.status || item.pr_state || "unknown";
-          badge.className = "badge " + statusVal;
-          badge.textContent = statusVal;
-          tdStatus.appendChild(badge);
-          if (item.pr_key && queuedPrKeys.has(item.pr_key.toLowerCase())) {
+          badge.className = "badge " + visualKey;
+          badge.textContent = item.status ? item.status : prState;
+          idWrap.appendChild(badge);
+
+          if (item.status && prState !== "OPEN") {
+            const lifeBadge = document.createElement("span");
+            lifeBadge.className = "badge " + prState;
+            lifeBadge.textContent = prState;
+            idWrap.appendChild(lifeBadge);
+          }
+          if (isQueued) {
             const qBadge = document.createElement("span");
             qBadge.className = "badge queued";
-            qBadge.style.marginLeft = "4px";
             qBadge.textContent = "queued";
-            tdStatus.appendChild(qBadge);
+            idWrap.appendChild(qBadge);
           }
-          const tdAct = document.createElement("td");
+          if (item.gave_up) {
+            const gBadge = document.createElement("span");
+            gBadge.className = "badge failed";
+            gBadge.textContent = "gave up";
+            idWrap.appendChild(gBadge);
+          }
+
           const actions = document.createElement("div");
           actions.className = "row";
           actions.style.gap = "6px";
@@ -564,19 +991,58 @@
           reviewBtn.type = "button";
           reviewBtn.className = "btn small primary";
           reviewBtn.textContent = "Review now";
-          reviewBtn.addEventListener("click", () => reviewPrNow(item.pr_key));
+          reviewBtn.setAttribute("data-focus-key", prKey + ":review");
+          reviewBtn.addEventListener("click", () => reviewPrNow(prKey));
           const btn = document.createElement("button");
           btn.type = "button";
           btn.className = "btn small";
           btn.textContent = "Reset";
-          btn.addEventListener("click", () => resetPr(item.pr_key));
+          btn.setAttribute("data-focus-key", prKey + ":reset");
+          btn.addEventListener("click", () => resetPr(prKey));
           actions.append(reviewBtn, btn);
-          tdAct.appendChild(actions);
-          tr.append(tdKey, tdSha, tdStatus, tdAct);
-          tbody.appendChild(tr);
+
+          top.append(idWrap, actions);
+          card.appendChild(top);
+
+          const meta = document.createElement("div");
+          meta.className = "pr-meta";
+          const shaEl = document.createElement("span");
+          shaEl.className = "mono";
+          shaEl.textContent = "commit " + ((item.head_sha || "").slice(0, 7) || "—");
+          meta.appendChild(shaEl);
+
+          if (item.updated_at) {
+            const tsEl = document.createElement("span");
+            tsEl.setAttribute("data-ts", String(item.updated_at));
+            tsEl.textContent = "updated " + formatRelativeTime(item.updated_at);
+            tsEl.title = new Date(Number(item.updated_at) * 1000).toLocaleString();
+            meta.appendChild(tsEl);
+          }
+          if (Number(item.attempts || 0) > 1 || visualKey === "failed") {
+            const attEl = document.createElement("span");
+            attEl.textContent = "attempts: " + String(item.attempts || 0);
+            meta.appendChild(attEl);
+          }
+          card.appendChild(meta);
+
+          if (item.error) {
+            const errEl = document.createElement("div");
+            errEl.className = "pr-error";
+            errEl.textContent = item.error;
+            card.appendChild(errEl);
+          }
+
+          wrap.appendChild(card);
         });
-        table.appendChild(tbody);
-        wrap.appendChild(table);
+
+        if (prevFocused) {
+          const match = Array.from(wrap.querySelectorAll("[data-focus-key]")).find(
+            (el) => el.getAttribute("data-focus-key") === prevFocused
+          );
+          if (match && typeof match.focus === "function") {
+            match.focus();
+          }
+        }
       }
 
       function readForm() {
@@ -610,40 +1076,50 @@
         badge.append(" · ", btn);
       }
 
-      function renderSnapshot(snap) {
+      function renderSnapshot(snap, opts) {
         if (!snap || !snap.settings) return;
+        const preserveForm = Boolean(opts && opts.preserveForm && hasLoadedSnapshot);
         const s = snap.settings;
         const src = snap.sources || {};
-        setModeUI(s.REVIEW_MODE || "draft");
-        setFamilyUI(s.DEVICE_FAMILY || "auto");
-        const channels = (s.NOTIFY_CHANNEL || "macos").split(",").map((c) => c.trim().toLowerCase());
-        ["macos", "slack", "teams"].forEach((ch) => {
-          document.getElementById("ch-" + ch).checked = channels.includes(ch);
-        });
-        document.getElementById("INCLUDE_DRAFTS").checked = String(s.INCLUDE_DRAFTS).toLowerCase() === "true";
-
-        const activeDays = new Set((s.SCHEDULE_DAYS || WEEKDAYS.join(",")).split(",").map((d) => d.trim().toLowerCase()));
-        WEEKDAYS.forEach((d) => {
-          const el = document.querySelector('#scheduleDaysWrap input[data-day="' + d + '"]');
-          if (el) el.checked = activeDays.has(d);
-        });
-
-        webhookConfigured = Boolean(snap.webhook_configured);
-        const whInput = document.getElementById("WEBHOOK_URL");
-        whInput.value = "";
-        whInput.placeholder = webhookConfigured ? "Configured (leave blank to keep)" : "Not configured";
-        document.getElementById("clearWebhookBtn").disabled = !webhookConfigured;
-
-        TEXT_KEYS.forEach((key) => {
-          const el = document.getElementById(key);
-          if (el) el.value = s[key] || "";
-        });
         queuedPrKeys = new Set((snap.queued_prs || []).map((k) => String(k).toLowerCase()));
-        syncPresetUI();
+        allTrackedPrs = Array.isArray(snap.tracked_prs) ? snap.tracked_prs : [];
+
+        if (!preserveForm) {
+          setModeUI(s.REVIEW_MODE || "draft");
+          setFamilyUI(s.DEVICE_FAMILY || "auto");
+          const channels = (s.NOTIFY_CHANNEL || "macos").split(",").map((c) => c.trim().toLowerCase());
+          ["macos", "slack", "teams"].forEach((ch) => {
+            document.getElementById("ch-" + ch).checked = channels.includes(ch);
+          });
+          document.getElementById("INCLUDE_DRAFTS").checked = String(s.INCLUDE_DRAFTS).toLowerCase() === "true";
+
+          const activeDays = new Set((s.SCHEDULE_DAYS || WEEKDAYS.join(",")).split(",").map((d) => d.trim().toLowerCase()));
+          WEEKDAYS.forEach((d) => {
+            const el = document.querySelector('#scheduleDaysWrap input[data-day="' + d + '"]');
+            if (el) el.checked = activeDays.has(d);
+          });
+
+          webhookConfigured = Boolean(snap.webhook_configured);
+          const whInput = document.getElementById("WEBHOOK_URL");
+          whInput.value = "";
+          whInput.placeholder = webhookConfigured ? "Configured (leave blank to keep)" : "Not configured";
+          document.getElementById("clearWebhookBtn").disabled = !webhookConfigured;
+
+          TEXT_KEYS.forEach((key) => {
+            const el = document.getElementById(key);
+            if (el) el.value = s[key] || "";
+          });
+          syncPresetUI();
+          loadedForm = readForm();
+          Object.keys(src).forEach((key) => renderSource(key, src[key]));
+          hasLoadedSnapshot = true;
+        }
+
         renderScheduleStatus(snap);
-        loadedForm = readForm();
-        Object.keys(src).forEach((key) => renderSource(key, src[key]));
-        renderTracked(snap.tracked_prs || []);
+        updateDashboardSummary(snap.dashboard_summary, allTrackedPrs);
+        renderTracked(allTrackedPrs);
+        lastRefreshedAt = Date.now();
+        updateLastUpdatedLabel();
         notifySize();
       }
 
@@ -657,13 +1133,50 @@
       }
 
       async function refresh() {
+        if (isRefreshing) return;
+        isRefreshing = true;
         setStatus("Loading settings…", "info");
         try {
           const out = await callTool("get_settings", {});
-          renderSnapshot(out.structured);
+          lastRefreshDirtyNote = false;
+          renderSnapshot(out.structured, { preserveForm: false });
           setStatus("Ready.", "ok");
         } catch (err) {
           setStatus(err.message || String(err), "err");
+        } finally {
+          isRefreshing = false;
+        }
+      }
+
+      async function silentRefresh() {
+        if (!initialized || isRefreshing || installing || isSaving || document.hidden) return;
+        isRefreshing = true;
+        try {
+          const out = await callTool("get_settings", {});
+          const keepForm = isFormDirty() || isEditingForm();
+          lastRefreshDirtyNote = Boolean(keepForm && isFormDirty());
+          renderSnapshot(out.structured, { preserveForm: keepForm });
+        } catch (_err) {
+          // Keep current dashboard visible on transient background poll failures.
+        } finally {
+          isRefreshing = false;
+        }
+      }
+
+      function syncLiveControlsUI() {
+        document.getElementById("autoRefreshToggle").checked = autoRefreshEnabled;
+        document.getElementById("refreshIntervalSelect").value = String(refreshIntervalMs);
+        document.getElementById("refreshIntervalSelect").disabled = !autoRefreshEnabled;
+        document.getElementById("liveDot").classList.toggle("on", autoRefreshEnabled);
+      }
+
+      function restartAutoRefreshTimer() {
+        if (refreshTimer) {
+          clearInterval(refreshTimer);
+          refreshTimer = null;
+        }
+        if (autoRefreshEnabled) {
+          refreshTimer = setInterval(silentRefresh, refreshIntervalMs);
         }
       }
 
@@ -785,6 +1298,58 @@
         await loadReleases();
       }
 
+      function applySnapshotKeys(snap, keys) {
+        if (!snap || !snap.settings) return;
+        const s = snap.settings;
+        const src = snap.sources || {};
+        const keyList = Array.isArray(keys) ? keys : [];
+        keyList.forEach((rawKey) => {
+          const key = String(rawKey).toUpperCase();
+          if (key === "REVIEW_MODE") {
+            setModeUI(s.REVIEW_MODE || "draft");
+            loadedForm.REVIEW_MODE = selectedMode;
+          } else if (key === "DEVICE_FAMILY") {
+            setFamilyUI(s.DEVICE_FAMILY || "auto");
+            loadedForm.DEVICE_FAMILY = selectedFamily;
+          } else if (key === "NOTIFY_CHANNEL") {
+            const channels = (s.NOTIFY_CHANNEL || "macos").split(",").map((c) => c.trim().toLowerCase());
+            ["macos", "slack", "teams"].forEach((ch) => {
+              document.getElementById("ch-" + ch).checked = channels.includes(ch);
+            });
+            loadedForm.NOTIFY_CHANNEL = ["macos", "slack", "teams"].filter((ch) => document.getElementById("ch-" + ch).checked).join(",");
+          } else if (key === "INCLUDE_DRAFTS") {
+            const on = ["true", "1", "yes"].includes(String(s.INCLUDE_DRAFTS || "false").trim().toLowerCase());
+            document.getElementById("INCLUDE_DRAFTS").checked = on;
+            loadedForm.INCLUDE_DRAFTS = on ? "true" : "false";
+          } else if (key === "REVIEWER_PAUSED") {
+            currentPaused = ["true", "1", "yes"].includes(String(s.REVIEWER_PAUSED || "false").trim().toLowerCase());
+            loadedForm.REVIEWER_PAUSED = currentPaused ? "true" : "false";
+          } else if (key === "SCHEDULE_DAYS") {
+            const activeDays = new Set((s.SCHEDULE_DAYS || WEEKDAYS.join(",")).split(",").map((d) => d.trim().toLowerCase()));
+            WEEKDAYS.forEach((d) => {
+              const el = document.querySelector('#scheduleDaysWrap input[data-day="' + d + '"]');
+              if (el) el.checked = activeDays.has(d);
+            });
+            loadedForm.SCHEDULE_DAYS = readSelectedDays().join(",");
+          } else if (key === "WEBHOOK_URL") {
+            webhookConfigured = Boolean(snap.webhook_configured);
+            const whInput = document.getElementById("WEBHOOK_URL");
+            whInput.value = "";
+            whInput.placeholder = webhookConfigured ? "Configured (leave blank to keep)" : "Not configured";
+            document.getElementById("clearWebhookBtn").disabled = !webhookConfigured;
+          } else if (TEXT_KEYS.includes(key)) {
+            const el = document.getElementById(key);
+            if (el) el.value = s[key] || "";
+            loadedForm[key] = el ? el.value.trim() : "";
+          }
+          if (src[key]) renderSource(key, src[key]);
+        });
+        if (keyList.some((k) => String(k).toUpperCase().startsWith("SCHEDULE_"))) {
+          syncPresetUI();
+        }
+        renderSnapshot(snap, { preserveForm: true });
+      }
+
       async function save() {
         // Send only what changed, so untouched settings keep following the App setup dialog.
         const form = readForm();
@@ -796,41 +1361,52 @@
         if (newWebhook) {
           updates.WEBHOOK_URL = newWebhook;
         }
-        if (Object.keys(updates).length === 0) {
+        const savedKeys = Object.keys(updates);
+        if (savedKeys.length === 0) {
           setStatus("Nothing to save.", "info");
           return;
         }
         setStatus("Saving…", "info");
+        isSaving = true;
         try {
           const out = await callTool("update_settings", { updates });
-          renderSnapshot(out.structured);
+          lastRefreshDirtyNote = false;
+          applySnapshotKeys(out.structured, savedKeys);
           const warning = out.structured && out.structured.warning;
           setStatus(warning || "Saved to config.env (mode 600).", warning ? "err" : "ok");
         } catch (err) {
           setStatus(err.message || String(err), "err");
+        } finally {
+          isSaving = false;
         }
       }
 
       async function clearWebhook() {
         setStatus("Clearing WEBHOOK_URL…", "info");
+        isSaving = true;
         try {
           const out = await callTool("update_settings", { updates: { WEBHOOK_URL: "" } });
-          renderSnapshot(out.structured);
+          applySnapshotKeys(out.structured, ["WEBHOOK_URL"]);
           const warning = out.structured && out.structured.warning;
           setStatus(warning || "Cleared WEBHOOK_URL.", warning ? "err" : "ok");
         } catch (err) {
           setStatus(err.message || String(err), "err");
+        } finally {
+          isSaving = false;
         }
       }
 
       async function removeOverride(key) {
         setStatus("Removing the " + key + " override…", "info");
+        isSaving = true;
         try {
           const out = await callTool("unset_settings", { keys: [key] });
-          renderSnapshot(out.structured);
+          applySnapshotKeys(out.structured, [key]);
           setStatus("Removed the " + key + " override.", "ok");
         } catch (err) {
           setStatus(err.message || String(err), "err");
+        } finally {
+          isSaving = false;
         }
       }
 
@@ -848,7 +1424,7 @@
         setStatus("Resetting " + prKey + "…", "info");
         try {
           const out = await callTool("reset_pr_state", { pr_key: prKey });
-          renderSnapshot(out.structured);
+          renderSnapshot(out.structured, { preserveForm: true });
           setStatus("Reset " + prKey + " — ready to re-review.", "ok");
         } catch (err) {
           setStatus(err.message || String(err), "err");
@@ -859,7 +1435,7 @@
         setStatus("Starting re-review for " + prKey + "…", "info");
         try {
           const out = await callTool("review_pr_now", { pr_key: prKey });
-          renderSnapshot(out.structured);
+          renderSnapshot(out.structured, { preserveForm: true });
           const info = out.structured && out.structured.review_pr_now;
           setStatus((info && info.message) || ("Re-review triggered for " + prKey + "."), "ok");
         } catch (err) {
@@ -870,17 +1446,11 @@
       async function togglePause() {
         const nextPaused = !currentPaused;
         setStatus(nextPaused ? "Pausing…" : "Resuming…", "info", "scheduleMsg");
+        isSaving = true;
         try {
           const out = await callTool("update_settings", { updates: { REVIEWER_PAUSED: nextPaused ? "true" : "false" } });
           const snap = out.structured;
-          if (snap) {
-            queuedPrKeys = new Set((snap.queued_prs || []).map((k) => String(k).toLowerCase()));
-            renderScheduleStatus(snap);
-            if (snap.sources && snap.sources.REVIEWER_PAUSED) {
-              renderSource("REVIEWER_PAUSED", snap.sources.REVIEWER_PAUSED);
-            }
-            renderTracked(snap.tracked_prs || []);
-          }
+          applySnapshotKeys(snap, ["REVIEWER_PAUSED"]);
           const warning = snap && snap.warning;
           const schedWarn = snap && snap.schedule_status && Array.isArray(snap.schedule_status.warnings)
             ? snap.schedule_status.warnings.join(" ")
@@ -889,6 +1459,8 @@
           setStatus(combined || (nextPaused ? "Paused. Automatic checks are skipped until you resume." : "Resumed automatic checks."), combined ? "err" : "ok", "scheduleMsg");
         } catch (err) {
           setStatus(err.message || String(err), "err", "scheduleMsg");
+        } finally {
+          isSaving = false;
         }
       }
 
@@ -905,13 +1477,16 @@
           SCHEDULE_TIMEZONE: document.getElementById("SCHEDULE_TIMEZONE").value.trim()
         };
         setStatus("Saving schedule…", "info", "scheduleMsg");
+        isSaving = true;
         try {
           const out = await callTool("update_settings", { updates });
-          renderSnapshot(out.structured);
+          applySnapshotKeys(out.structured, Object.keys(updates));
           const warning = out.structured && out.structured.warning;
           setStatus(warning || "Schedule saved to config.env (mode 600).", warning ? "err" : "ok", "scheduleMsg");
         } catch (err) {
           setStatus(err.message || String(err), "err", "scheduleMsg");
+        } finally {
+          isSaving = false;
         }
       }
 
@@ -919,7 +1494,7 @@
         setStatus("Starting immediate check…", "info", "scheduleMsg");
         try {
           const out = await callTool("run_now", {});
-          renderSnapshot(out.structured);
+          renderSnapshot(out.structured, { preserveForm: true });
           const info = out.structured && out.structured.run_now;
           setStatus((info && info.message) || "Check triggered.", "ok", "scheduleMsg");
         } catch (err) {
@@ -963,6 +1538,39 @@
       document.getElementById("notifyBtn").addEventListener("click", testNotify);
       document.getElementById("clearWebhookBtn").addEventListener("click", clearWebhook);
 
+      document.querySelectorAll("#kpiGrid .kpi").forEach((card) => {
+        card.addEventListener("click", () => setActiveFilter(card.getAttribute("data-filter")));
+      });
+      document.querySelectorAll("#filterPills .pill-btn").forEach((btn) => {
+        btn.addEventListener("click", () => setActiveFilter(btn.getAttribute("data-filter")));
+      });
+      document.getElementById("repoFilter").addEventListener("change", (event) => {
+        activeRepo = event.target.value || "";
+        renderTracked(allTrackedPrs);
+      });
+      document.getElementById("prSearch").addEventListener("input", (event) => {
+        searchQuery = String(event.target.value || "").trim().toLowerCase();
+        renderTracked(allTrackedPrs);
+      });
+      document.getElementById("autoRefreshToggle").addEventListener("change", (event) => {
+        autoRefreshEnabled = Boolean(event.target.checked);
+        savePref(STORAGE_AUTO_KEY, autoRefreshEnabled);
+        syncLiveControlsUI();
+        restartAutoRefreshTimer();
+        if (autoRefreshEnabled) silentRefresh();
+      });
+      document.getElementById("refreshIntervalSelect").addEventListener("change", (event) => {
+        const nextMs = Number(event.target.value);
+        if ([15000, 30000, 60000].includes(nextMs)) {
+          refreshIntervalMs = nextMs;
+          savePref(STORAGE_INTERVAL_KEY, refreshIntervalMs);
+          restartAutoRefreshTimer();
+        }
+      });
+      document.addEventListener("visibilitychange", () => {
+        if (!document.hidden && autoRefreshEnabled) silentRefresh();
+      });
+
       window.addEventListener("message", (event) => {
         const msg = event.data;
         if (!msg || typeof msg !== "object") return;
@@ -982,7 +1590,7 @@
           gotToolResult = true;
           const sc = msg.params && msg.params.structuredContent;
           if (sc && sc.settings) {
-            renderSnapshot(sc);
+            renderSnapshot(sc, { preserveForm: isFormDirty() || isEditingForm() });
             setStatus("Ready.", "ok");
           }
         }
@@ -992,17 +1600,25 @@
         new ResizeObserver(notifySize).observe(document.body);
       }
 
+      syncLiveControlsUI();
+      setInterval(updateLastUpdatedLabel, 5000);
+
       request("ui/initialize", {
         protocolVersion: "2026-01-26",
         appInfo: { name: "swift-pr-reviewer-settings", version: "__PLUGIN_VERSION__" },
         appCapabilities: {}
       }).then((result) => {
         initialized = true;
+        supportsOpenLinks = Boolean(result && result.hostCapabilities && result.hostCapabilities.openLinks);
         applyTheme(result && result.hostContext);
         post({ jsonrpc: "2.0", method: "ui/notifications/initialized", params: {} });
+        if (allTrackedPrs.length > 0) {
+          renderTracked(allTrackedPrs);
+        }
         notifySize();
         setTimeout(async () => {
           if (!gotToolResult && initialized) await refresh();
+          restartAutoRefreshTimer();
           loadReleases();
         }, 120);
       }).catch((err) => {
