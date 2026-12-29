@@ -709,6 +709,236 @@ raise SystemExit(rc)
                 ("iPad Air 11-inch", "name=iPad Air 11-inch"),
             )
 
+    def test_ensure_submodules_skips_when_no_gitmodules(self) -> None:
+        with mock.patch.object(pr_build.subprocess, "run") as mocked_run, mock.patch.object(
+            pr_build, "_run_with_heartbeat"
+        ) as mocked_hb:
+            ok, err = pr_build._ensure_submodules(self.worktree, host="github.com")
+        self.assertTrue(ok)
+        self.assertEqual(err, "")
+        mocked_run.assert_not_called()
+        mocked_hb.assert_not_called()
+
+    def test_ensure_submodules_syncs_and_updates_with_safe_flags_and_env(self) -> None:
+        (self.worktree / ".gitmodules").write_text(
+            '[submodule "deps/kit"]\n\tpath = deps/kit\n\turl = https://github.com/acme/kit.git\n',
+            encoding="utf-8",
+        )
+        hb = mock.Mock()
+        sync_proc = mock.Mock(returncode=0, stderr="")
+        with mock.patch.object(pr_build.shutil, "which", return_value="/usr/bin/git"), mock.patch.object(
+            pr_build.subprocess, "run", return_value=sync_proc
+        ) as mocked_run, mock.patch.object(pr_build, "_run_with_heartbeat", return_value=0) as mocked_hb:
+            ok, err = pr_build._ensure_submodules(
+                self.worktree,
+                host="ghe.corp.com",
+                heartbeat_fn=hb,
+                timeout_seconds=120.0,
+            )
+        self.assertTrue(ok)
+        self.assertEqual(err, "")
+
+        sync_cmd = mocked_run.call_args.args[0]
+        sync_env = mocked_run.call_args.kwargs["env"]
+        self.assertEqual(sync_cmd[-3:], ["submodule", "sync", "--recursive"])
+        self.assertIn("core.hooksPath=/dev/null", sync_cmd)
+        self.assertIn("core.fsmonitor=false", sync_cmd)
+        self.assertEqual(sync_env["GH_HOST"], "ghe.corp.com")
+        self.assertEqual(sync_env["GIT_TERMINAL_PROMPT"], "0")
+
+        update_cmd = mocked_hb.call_args.args[0]
+        update_kwargs = mocked_hb.call_args.kwargs
+        self.assertEqual(update_cmd[-5:], ["submodule", "update", "--init", "--recursive", "--force"])
+        self.assertIn("core.hooksPath=/dev/null", update_cmd)
+        self.assertIn("core.fsmonitor=false", update_cmd)
+        self.assertIn("protocol.file.allow=never", update_cmd)
+        self.assertEqual(update_kwargs["env"]["GH_HOST"], "ghe.corp.com")
+        self.assertEqual(update_kwargs["env"]["GIT_TERMINAL_PROMPT"], "0")
+        self.assertIs(update_kwargs["heartbeat_fn"], hb)
+        self.assertEqual(update_kwargs["timeout_seconds"], 120.0)
+
+    def test_ensure_submodules_reports_sync_failure_timeout_and_nonzero_exit(self) -> None:
+        (self.worktree / ".gitmodules").write_text(
+            '[submodule "deps/kit"]\n\tpath = deps/kit\n\turl = https://github.com/acme/kit.git\n',
+            encoding="utf-8",
+        )
+        with mock.patch.object(pr_build.shutil, "which", return_value="/usr/bin/git"):
+            with mock.patch.object(
+                pr_build.subprocess,
+                "run",
+                return_value=mock.Mock(returncode=1, stderr="bad submodule config"),
+            ), mock.patch.object(pr_build, "_run_with_heartbeat") as mocked_hb:
+                ok, err = pr_build._ensure_submodules(self.worktree, host="github.com")
+                self.assertFalse(ok)
+                self.assertIn("Could not sync submodules", err)
+                self.assertIn("bad submodule config", err)
+                mocked_hb.assert_not_called()
+
+            with mock.patch.object(
+                pr_build.subprocess,
+                "run",
+                return_value=mock.Mock(returncode=0, stderr=""),
+            ), mock.patch.object(pr_build, "_run_with_heartbeat", return_value=124):
+                ok, err = pr_build._ensure_submodules(self.worktree, host="github.com", timeout_seconds=90.0)
+                self.assertFalse(ok)
+                self.assertIn("timed out", err)
+
+            with mock.patch.object(
+                pr_build.subprocess,
+                "run",
+                return_value=mock.Mock(returncode=0, stderr=""),
+            ), mock.patch.object(pr_build, "_run_with_heartbeat", return_value=128):
+                ok, err = pr_build._ensure_submodules(self.worktree, host="github.com")
+                self.assertFalse(ok)
+                self.assertIn("git exited 128", err)
+
+    def test_main_does_not_initialize_submodules_for_untrusted_pr(self) -> None:
+        with mock.patch.object(pr_build.notify, "resolve_cache_root", return_value=self.cache_root), mock.patch.object(
+            pr_build,
+            "verify_build_allowed",
+            return_value=(False, "Untrusted cross-repo PR", self.worktree, {}),
+        ), mock.patch.object(pr_build, "_ensure_submodules") as mocked_sub:
+            rc = pr_build.main(["test", "github.com", "acme/app", "42", "--sha", self.actual_head])
+        self.assertEqual(rc, 4)
+        mocked_sub.assert_not_called()
+
+    def test_detect_quoted_device_family_and_older_runtime_ipad(self) -> None:
+        proj = self.worktree / "QuotedPad.xcodeproj"
+        proj.mkdir()
+        quoted_settings = mock.Mock(
+            returncode=0,
+            stdout='    TARGETED_DEVICE_FAMILY = "2"\n',
+            stderr="",
+        )
+        with mock.patch.object(pr_build.subprocess, "run", return_value=quoted_settings):
+            self.assertEqual(pr_build._detect_device_family("xcodebuild", "project", proj, "QuotedPad"), "ipad")
+
+        # Newer iOS runtime only has iPhone; older runtime has iPad -> must pick iPad for preferred_family="ipad".
+        sim_json = json.dumps(
+            {
+                "devices": {
+                    "com.apple.CoreSimulator.SimRuntime.iOS-26-2": [
+                        {"name": "iPhone Duo", "udid": "PHONE-NEW", "isAvailable": True},
+                    ],
+                    "com.apple.CoreSimulator.SimRuntime.iOS-26-0": [
+                        {"name": "iPad Pro 13-inch (M5)", "udid": "PAD-OLD", "isAvailable": True},
+                    ],
+                }
+            }
+        )
+        with mock.patch.object(
+            pr_build.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=sim_json, stderr="")
+        ):
+            self.assertEqual(
+                pr_build._pick_ios_simulator("xcrun", preferred_family="ipad"),
+                ("iPad Pro 13-inch (M5)", "id=PAD-OLD"),
+            )
+
+    def test_run_test_respects_device_family_setting_and_override(self) -> None:
+        proj = self.worktree / "App.xcodeproj"
+        proj.mkdir()
+        with mock.patch.object(pr_build.shutil, "which", return_value="/usr/bin/tool"), mock.patch.object(
+            pr_build, "_detect_device_family"
+        ) as mocked_detect, mock.patch.object(
+            pr_build, "_pick_ios_simulator", return_value=("iPad Pro", "id=PAD-1")
+        ) as mocked_pick, mock.patch.object(
+            pr_build, "_run_with_heartbeat", return_value=0
+        ):
+            with mock.patch.dict(os.environ, {"DEVICE_FAMILY": "ipad"}, clear=False):
+                rc = pr_build._run_test(
+                    "project",
+                    proj,
+                    worktree_dir=self.worktree,
+                    cache_root=self.cache_root,
+                    repo="acme/app",
+                    pr_number="42",
+                    head_sha=self.actual_head,
+                    scheme_override="App",
+                )
+            self.assertEqual(rc, 0)
+            mocked_detect.assert_not_called()
+            self.assertEqual(mocked_pick.call_args.kwargs["preferred_family"], "ipad")
+
+            rc2 = pr_build._run_test(
+                "project",
+                proj,
+                worktree_dir=self.worktree,
+                cache_root=self.cache_root,
+                repo="acme/app",
+                pr_number="42",
+                head_sha=self.actual_head,
+                scheme_override="App",
+                device_family_override="iphone",
+            )
+            self.assertEqual(rc2, 0)
+            self.assertEqual(mocked_pick.call_args.kwargs["preferred_family"], "iphone")
+
+    def test_real_submodule_skipped_by_detect_project_and_cleaned_on_second_build(self) -> None:
+        git_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        # Create a real local submodule repo containing an Example.xcworkspace.
+        sub_repo = Path(self.tmp.name) / "kit_sub"
+        (sub_repo / "Example.xcworkspace").mkdir(parents=True)
+        (sub_repo / "Example.xcworkspace" / "contents.xcworkspacedata").write_text("<Workspace/>\n", encoding="utf-8")
+        (sub_repo / "Kit.swift").write_text("public let k = 1\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-b", "main", str(sub_repo)], env=git_env, check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(sub_repo), "add", "."], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(sub_repo), "commit", "-m", "kit init"], env=git_env, check=True, capture_output=True)
+
+        # Build a separate parent worktree with App.xcodeproj at root and Vendor/Kit submodule.
+        wt = self.cache_root / "worktrees" / "acme__subapp-pr-99"
+        (wt / "App.xcodeproj").mkdir(parents=True)
+        (wt / "App.xcodeproj" / "project.pbxproj").write_text("// pbxproj\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-b", "main", str(wt)], env=git_env, check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(wt), "add", "App.xcodeproj"], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(wt), "commit", "-m", "app init"], env=git_env, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-c", "protocol.file.allow=always", "-C", str(wt), "submodule", "add", str(sub_repo), "Vendor/Kit"],
+            env=git_env,
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(["git", "-C", str(wt), "commit", "-m", "add kit submodule"], env=git_env, check=True, capture_output=True)
+        pr_head = subprocess.check_output(["git", "-C", str(wt), "rev-parse", "HEAD"], text=True).strip()
+
+        # 1. _detect_project must ignore Vendor/Kit/Example.xcworkspace and pick root App.xcodeproj.
+        kind, target = pr_build._detect_project(wt)
+        self.assertEqual((kind, target), ("project", wt.resolve() / "App.xcodeproj"))
+        # Explicit --project-path may still target inside the submodule.
+        ex_kind, ex_target = pr_build._detect_project(wt, "Vendor/Kit/Example.xcworkspace")
+        self.assertEqual((ex_kind, ex_target), ("workspace", wt.resolve() / "Vendor" / "Kit" / "Example.xcworkspace"))
+
+        # 2. Leave modified + untracked files inside the submodule (like Package.resolved).
+        sub_wt = wt / "Vendor" / "Kit"
+        (sub_wt / "Kit.swift").write_text("public let k = 999\n", encoding="utf-8")
+        (sub_wt / "Package.resolved").write_text("{}\n", encoding="utf-8")
+        pr_data = {
+            "number": 99,
+            "headRefOid": pr_head,
+            "isCrossRepository": False,
+            "author": {"login": "teammate"},
+            "state": "OPEN",
+        }
+        with mock.patch.object(
+            pr_build.notify, "validate_configured_target", return_value=("github.com", "acme/subapp")
+        ), mock.patch.object(pr_build.validators, "fetch_pr_metadata", return_value=pr_data):
+            ok, reason, _, _ = pr_build.verify_build_allowed(
+                "github.com",
+                "acme/subapp",
+                "99",
+                pr_head,
+                cache_root=self.cache_root,
+                reset_worktree=True,
+            )
+        self.assertTrue(ok, reason)
+        self.assertEqual((sub_wt / "Kit.swift").read_text(encoding="utf-8"), "public let k = 1\n")
+        self.assertFalse((sub_wt / "Package.resolved").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

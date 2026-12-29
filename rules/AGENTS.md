@@ -20,14 +20,17 @@ These rules govern every automated and manual pull request review executed by th
    - `draft`: Create a **pending** GitHub review (unsubmitted) or save locally if pending review creation fails, then notify the user.
    - `comment`: Submit a polite `COMMENT` review (never `APPROVE` or `REQUEST_CHANGES`).
 
-## Noise Control & Attribution
-- Only post comments backed by code evidence (exact file + line + failure mode or concrete improvement).
+## Full Coverage & Noise Control
+- Review **every changed file** in the PR (`gh pr view --json files`) — including code, tests, docs, plans, specs, ADRs, configs, scripts, and submodule pointer updates. Do not silently skip non-Swift files.
+- Before posting any comment, verify it against the **full enclosing file/type context** in the isolated worktree (never guess from an isolated diff hunk alone).
+- Only post comments backed by concrete code or doc evidence (exact `file:line`, failure mode or contradiction, and actionable fix).
+- Do **not** comment on pre-existing untouched code, speculative "might/maybe" issues without a trace, formatter/linter style, duplicates of existing PR comments, or generic "add tests/docs" reminders without citing the exact untested branch or wrong doc statement.
 - Cap inline comments to the **highest-impact findings** (typically ≤ 8 per PR); summarize minor observations briefly in the top-level review body.
-- Re-check whether a PR comment already covers the exact same issue before posting.
 - When `GITHUB_USERNAME` is configured, note the user handle clearly where appropriate (e.g., `cc @<handle>`) **and always send an out-of-band notification via `notify.py`**, because GitHub suppresses self-`@mention` notifications when posting with your own credentials.
 - Follow your organization's AI-disclosure policy: include a brief transparent footer (configurable via `COMMENT_FOOTER`).
 
 ## Verification Discipline
-- Report build and unit test results honestly — include the exact command run and pass/fail summary.
-- If a test cannot run (missing simulator runtime, provisioning profile, private SPM mirror, etc.), state the exact blocker clearly instead of claiming tests passed.
+- Always include a **Coverage** line in the review body (e.g., `Reviewed X/Y changed files: A code, B tests, C docs/plans, D config/scripts, E submodules`) and list any file that could not be inspected.
+- Report build, submodule, and unit test results honestly — include the exact command run and pass/fail summary.
+- If a test or submodule update cannot run (missing simulator runtime, provisioning profile, private submodule/SPM mirror, etc.), state the exact blocker clearly instead of claiming tests passed.
 - Distinguish **pre-existing failures** from **regressions introduced by the PR** whenever possible.

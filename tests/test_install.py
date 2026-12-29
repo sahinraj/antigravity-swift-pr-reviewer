@@ -949,6 +949,118 @@ fi""",
         self.assertIn("Skipped (configure WATCHED_REPOS first", proc.stdout)
         self.assertNotIn('notify.py" --status clean --repo "owner/repo"', proc.stdout)
 
+    def test_pr_worktree_submodule_notice_and_cleanup_removes_populated_submodule(self) -> None:
+        git_env = {
+            **self._env(),
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        sub_repo = Path(self.tmp.name) / "sub_repo"
+        sub_repo.mkdir()
+        (sub_repo / "lib.swift").write_text("public let k = 1\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-b", "main", str(sub_repo)], env=git_env, check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(sub_repo), "add", "lib.swift"], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(sub_repo), "commit", "-m", "sub init"], env=git_env, check=True, capture_output=True)
+
+        upstream = Path(self.tmp.name) / "upstream_sub"
+        upstream.mkdir()
+        (upstream / "Package.swift").write_text("// swift-tools-version: 5.9\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-b", "main", str(upstream)], env=git_env, check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(upstream), "add", "Package.swift"], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(upstream), "commit", "-m", "base"], env=git_env, check=True, capture_output=True)
+
+        subprocess.run(
+            ["git", "-C", str(upstream), "checkout", "-b", "feature"],
+            env=git_env,
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "protocol.file.allow=always",
+                "-C",
+                str(upstream),
+                "submodule",
+                "add",
+                str(sub_repo),
+                "deps/sub",
+            ],
+            env=git_env,
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(upstream), "commit", "-m", "add submodule"],
+            env=git_env,
+            check=True,
+            capture_output=True,
+        )
+        pr_sha = subprocess.check_output(["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True).strip()
+        subprocess.run(["git", "-C", str(upstream), "update-ref", "refs/pull/77/head", pr_sha], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(upstream), "checkout", "main"], env=git_env, check=True, capture_output=True)
+
+        _make_fake_bin(
+            self.bin_dir,
+            "gh",
+            f'echo \'{{"baseRefName":"main","headRefOid":"{pr_sha}"}}\'',
+        )
+
+        cache_root = Path(self.tmp.name) / "cache_sub" / "agy-pr-reviewer"
+        state_dir = Path(self.tmp.name) / "state_sub"
+        bare_dir = state_dir / "bare" / "acme__app.git"
+        bare_dir.parent.mkdir(parents=True)
+        subprocess.run(["git", "clone", "--bare", str(upstream), str(bare_dir)], check=True, capture_output=True)
+
+        wt_env = {
+            **self._env(),
+            "GITHUB_HOST": "github.com",
+            "WATCHED_REPOS": "acme/app",
+            "CACHE_ROOT": str(cache_root),
+            "STATE_DIR": str(state_dir),
+        }
+        prepare_proc = subprocess.run(
+            ["bash", str(REPO_ROOT / "scripts" / "pr-worktree.sh"), "prepare", "github.com", "acme/app", "77"],
+            env=wt_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        wt_path = Path(prepare_proc.stdout.strip())
+        self.assertTrue((wt_path / ".gitmodules").is_file())
+        self.assertIn(".gitmodules detected", prepare_proc.stderr)
+
+        # Populate the submodule inside the worktree to verify cleanup handles --force --force.
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "protocol.file.allow=always",
+                "-C",
+                str(wt_path),
+                "submodule",
+                "update",
+                "--init",
+                "--recursive",
+            ],
+            env=git_env,
+            check=True,
+            capture_output=True,
+        )
+        self.assertTrue((wt_path / "deps" / "sub" / "lib.swift").is_file())
+
+        subprocess.run(
+            ["bash", str(REPO_ROOT / "scripts" / "pr-worktree.sh"), "cleanup", "acme/app", "77"],
+            env=wt_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertFalse(wt_path.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
