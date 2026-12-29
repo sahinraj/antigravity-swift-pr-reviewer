@@ -1774,7 +1774,7 @@ wait
         paused_cfg = watch_prs.Config(**{**self.cfg.__dict__, "reviewer_paused": True})
         with mock.patch.object(watch_prs, "fetch_pr_status", side_effect=RuntimeError("offline")), mock.patch.object(
             watch_prs, "fetch_review_requests", side_effect=RuntimeError("offline")
-        ):
+        ), mock.patch.object(watch_prs, "dispatch", return_value={"macos": True}):
             rc = watch_prs.poll_once(paused_cfg, mode="sidecar", dry_run=False)
             self.assertEqual(rc, 1)
         meta_after_err = watch_prs.load_meta(meta_path)
@@ -1846,7 +1846,7 @@ wait
             watch_prs, "fetch_pr_status", side_effect=lambda _r, n, _h, timeout_seconds=60: by_num[n]
         ), mock.patch.object(watch_prs, "fetch_review_requests", return_value=[]), mock.patch.object(
             watch_prs, "invoke_sidecar_agent", return_value=1
-        ):
+        ), mock.patch.object(watch_prs, "dispatch", return_value={"macos": True}):
             rc = watch_prs.poll_once(one_cfg, mode="sidecar", dry_run=False)
             self.assertEqual(rc, 0)
         self.assertEqual(watch_prs.load_meta(meta_path).get("force_review_prs", []), ["acme/ios-app#10"])
@@ -1867,7 +1867,9 @@ wait
                 raise RuntimeError("not found")
             return []
 
-        with mock.patch.object(watch_prs, "fetch_review_requests", side_effect=partial_fetch) as first_fetch:
+        with mock.patch.object(watch_prs, "fetch_review_requests", side_effect=partial_fetch) as first_fetch, mock.patch.object(
+            watch_prs, "dispatch", return_value={"macos": True}
+        ):
             rc = watch_prs.poll_once(partial_cfg, mode="sidecar", dry_run=False)
             self.assertEqual(rc, 1)
             self.assertEqual(first_fetch.call_count, 2)
