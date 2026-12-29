@@ -1780,6 +1780,37 @@ wait
         self.assertIn("acme/ios-app#7", dispatched[0])
         self.assertNotIn("force_review_prs", watch_prs.load_meta(meta_path))
         self.assertNotIn("manual_run_requested_at", watch_prs.load_meta(meta_path))
+        watch_prs.release_lock(lock_path, force=True)
+
+        # 5. CLOSED queued PR is consumed; a second open queued PR stays queued when MAX_PRS_PER_RUN=1;
+        #    agentapi non-zero exit keeps the PR queued for retry.
+        pr_closed = {**pr3, "number": 8, "state": "CLOSED", "headRefOid": "8888888888888888888888888888888888888888"}
+        pr9 = {**pr3, "number": 9, "headRefOid": "9999999999999999999999999999999999999999"}
+        pr10 = {**pr3, "number": 10, "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+        watch_prs.save_meta(
+            meta_path,
+            {"force_review_prs": ["acme/ios-app#8", "acme/ios-app#9", "acme/ios-app#10"]},
+        )
+        by_num = {7: pr7, 8: pr_closed, 9: pr9, 10: pr10}
+        with mock.patch.object(
+            watch_prs, "fetch_pr_status", side_effect=lambda _r, n, _h, timeout_seconds=60: by_num[n]
+        ), mock.patch.object(watch_prs, "fetch_review_requests", return_value=[]), mock.patch.object(
+            watch_prs, "invoke_sidecar_agent", return_value=0
+        ):
+            rc = watch_prs.poll_once(one_cfg, mode="sidecar", dry_run=False)
+            self.assertEqual(rc, 0)
+        remaining = watch_prs.load_meta(meta_path).get("force_review_prs", [])
+        self.assertEqual(remaining, ["acme/ios-app#10"])
+        watch_prs.release_lock(lock_path, force=True)
+
+        with mock.patch.object(
+            watch_prs, "fetch_pr_status", side_effect=lambda _r, n, _h, timeout_seconds=60: by_num[n]
+        ), mock.patch.object(watch_prs, "fetch_review_requests", return_value=[]), mock.patch.object(
+            watch_prs, "invoke_sidecar_agent", return_value=1
+        ):
+            rc = watch_prs.poll_once(one_cfg, mode="sidecar", dry_run=False)
+            self.assertEqual(rc, 0)
+        self.assertEqual(watch_prs.load_meta(meta_path).get("force_review_prs", []), ["acme/ios-app#10"])
 
 
 if __name__ == "__main__":

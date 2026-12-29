@@ -506,7 +506,7 @@
         if (snap.manual_run_queued) parts.push("Manual run queued.");
         document.getElementById("scheduleSummary").textContent = parts.join(" ");
 
-        currentPaused = String((snap.settings || {}).REVIEWER_PAUSED || "false").toLowerCase() === "true";
+        currentPaused = ["true", "1", "yes"].includes(String((snap.settings || {}).REVIEWER_PAUSED || "false").trim().toLowerCase());
         loadedForm.REVIEWER_PAUSED = currentPaused ? "true" : "false";
         document.getElementById("pauseBtn").textContent = currentPaused ? "Resume" : "Pause";
         if (Array.isArray(st.warnings) && st.warnings.length > 0) {

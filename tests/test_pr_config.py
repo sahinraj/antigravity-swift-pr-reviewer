@@ -424,6 +424,23 @@ class PrConfigTests(unittest.TestCase):
             self.assertFalse(res_no_plist["started"])
             mocked_popen.assert_not_called()
 
+        # When agy AND the installed launchd plist exist, launch headless mode.
+        installed_plist = self.base / "installed.plist"
+        installed_plist.write_text("<plist/>", encoding="utf-8")
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+            pr_config.shutil, "which", side_effect=lambda name: "/usr/local/bin/agy" if name == "agy" else None
+        ), mock.patch.object(pr_config, "_headless_plist_path", return_value=installed_plist), mock.patch.object(
+            pr_config.subprocess, "Popen"
+        ) as mocked_popen:
+            res_headless = pr_config.trigger_run_now(
+                config_env_path=self.config_env,
+                agy_config_path=self.agy_config,
+                state_dir=self.state_dir,
+            )
+            self.assertTrue(res_headless["started"])
+            self.assertEqual(res_headless["mode"], "headless")
+            self.assertIn("headless", mocked_popen.call_args.args[0])
+
         # When review.lock is active, queue instead of claiming 'Started'.
         lock_owner = pr_config.watch_prs.acquire_lock(self.state_dir / "review.lock", stale_seconds=3600)
         assert lock_owner
@@ -465,6 +482,7 @@ class PrConfigTests(unittest.TestCase):
             'data-family="iphone"',
             'data-family="ipad"',
             "st.warnings",
+            '["true", "1", "yes"]',
         ):
             self.assertIn(token, html)
         toggle_fn = html.split("async function togglePause()", 1)[1].split("async function saveSchedule()", 1)[0]
