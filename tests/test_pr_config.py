@@ -408,6 +408,63 @@ class PrConfigTests(unittest.TestCase):
                     state_dir=self.state_dir,
                 )
 
+        # When agy exists WITHOUT an installed launchd plist, queue instead of starting headless mode.
+        missing_plist = self.base / "missing.plist"
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+            pr_config.shutil, "which", side_effect=lambda name: "/usr/local/bin/agy" if name == "agy" else None
+        ), mock.patch.object(pr_config, "_headless_plist_path", return_value=missing_plist), mock.patch.object(
+            pr_config.subprocess, "Popen"
+        ) as mocked_popen:
+            res_no_plist = pr_config.trigger_run_now(
+                config_env_path=self.config_env,
+                agy_config_path=self.agy_config,
+                state_dir=self.state_dir,
+            )
+            self.assertTrue(res_no_plist["queued"])
+            self.assertFalse(res_no_plist["started"])
+            mocked_popen.assert_not_called()
+
+        # When agy AND the installed launchd plist exist, launch headless mode.
+        installed_plist = self.base / "installed.plist"
+        installed_plist.write_text("<plist/>", encoding="utf-8")
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+            pr_config.shutil, "which", side_effect=lambda name: "/usr/local/bin/agy" if name == "agy" else None
+        ), mock.patch.object(pr_config, "_headless_plist_path", return_value=installed_plist), mock.patch.object(
+            pr_config.subprocess, "Popen"
+        ) as mocked_popen:
+            res_headless = pr_config.trigger_run_now(
+                config_env_path=self.config_env,
+                agy_config_path=self.agy_config,
+                state_dir=self.state_dir,
+            )
+            self.assertTrue(res_headless["started"])
+            self.assertEqual(res_headless["mode"], "headless")
+            self.assertIn("headless", mocked_popen.call_args.args[0])
+
+        # When review.lock is active, queue instead of claiming 'Started'.
+        lock_owner = pr_config.watch_prs.acquire_lock(self.state_dir / "review.lock", stale_seconds=3600)
+        assert lock_owner
+        try:
+            with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+                pr_config.shutil, "which", side_effect=lambda name: "/usr/local/bin/agentapi" if name == "agentapi" else None
+            ), mock.patch.object(pr_config.subprocess, "Popen") as mocked_popen:
+                res_busy = pr_config.trigger_run_now(
+                    config_env_path=self.config_env,
+                    agy_config_path=self.agy_config,
+                    state_dir=self.state_dir,
+                )
+                self.assertTrue(res_busy["queued"])
+                self.assertFalse(res_busy["started"])
+                self.assertIn("running right now", res_busy["message"])
+                mocked_popen.assert_not_called()
+        finally:
+            pr_config.watch_prs.release_lock(self.state_dir / "review.lock", owner=lock_owner)
+
+        # format_snapshot_text surfaces schedule warnings.
+        snap = self._snapshot()
+        snap["schedule_status"]["warnings"] = ["Invalid SCHEDULE_DAYS 'mon-fri'; using every day."]
+        self.assertIn("Warning: Invalid SCHEDULE_DAYS", pr_config.format_snapshot_text(snap))
+
     def test_mcp_ui_includes_schedule_controls_and_review_now_button(self) -> None:
         html = pr_mcp.UI_HTML_PATH.read_text(encoding="utf-8")
         for token in (
@@ -430,8 +487,31 @@ class PrConfigTests(unittest.TestCase):
             'id="filterPills"',
             'id="repoFilter"',
             'id="prSearch"',
+            "st.warnings",
+            '["true", "1", "yes"]',
+            "ui/open-link",
+            "hostCapabilities.openLinks",
+            "overflow-wrap: anywhere",
+            'class="kpi" data-filter="open"',
+            "lastTrackedSignature",
+            "data-focus-key",
+            "data-ts",
+            "applySnapshotKeys(",
         ):
             self.assertIn(token, html)
+        toggle_fn = html.split("async function togglePause()", 1)[1].split("async function saveSchedule()", 1)[0]
+        self.assertNotIn("renderSnapshot(", toggle_fn)
+        silent_fn = html.split("async function silentRefresh()", 1)[1].split("function syncLiveControlsUI()", 1)[0]
+        self.assertNotIn("setStatus(", silent_fn)
+        for fn_name in ("clearWebhook", "removeOverride", "saveSchedule"):
+            body = html.split(f"async function {fn_name}(", 1)[1].split("async function ", 1)[0]
+            self.assertIn("applySnapshotKeys(", body, f"{fn_name} must preserve unsaved edits to other fields")
+            self.assertNotIn("renderSnapshot(", body, f"{fn_name} must not reset the whole form")
+        for fn_name in ("runNow", "reviewPrNow", "resetPr"):
+            body = html.split(f"async function {fn_name}(", 1)[1].split("document.querySelectorAll", 1)[0]
+            if "async function " in body:
+                body = body.split("async function ", 1)[0]
+            self.assertIn("preserveForm: true", body, f"{fn_name} must preserve unsaved form edits")
 
     def test_dashboard_summary_and_enriched_pr_entries(self) -> None:
         state_path = self.state_dir / "state.json"
