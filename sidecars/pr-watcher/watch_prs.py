@@ -986,10 +986,27 @@ Required steps (use literal paths, no `$(...)`, and never place PR titles/branch
 """
 
 
+def find_agentapi() -> str | None:
+    """Locate the Antigravity agentapi executable on PATH or via ANTIGRAVITY_AGENTAPI_EXE."""
+    found = shutil.which("agentapi")
+    if found:
+        return found
+    env_exe = os.environ.get("ANTIGRAVITY_AGENTAPI_EXE", "").strip()
+    if env_exe:
+        abs_exe = os.path.abspath(env_exe)
+        exe_path = Path(abs_exe)
+        if exe_path.is_file() and os.access(exe_path, os.X_OK):
+            return abs_exe
+    return None
+
+
 def invoke_sidecar_agent(prompt: str) -> int:
-    agentapi = shutil.which("agentapi")
+    agentapi = find_agentapi()
     if not agentapi:
-        print("[watch_prs] agentapi not found on PATH (required for --mode sidecar).", file=sys.stderr)
+        print(
+            "[watch_prs] agentapi not found on PATH or ANTIGRAVITY_AGENTAPI_EXE (required for --mode sidecar).",
+            file=sys.stderr,
+        )
         return 127
     return subprocess.run([agentapi, "new-conversation", prompt], check=False).returncode
 
@@ -1725,6 +1742,9 @@ def poll_once(
                             reason += f" Giving up after {attempts} attempts."
                         print(f"[watch_prs] Failed to dispatch {pr_key} ({reason})", file=sys.stderr)
                         _record_failure(state_path, pr_key, head_sha, attempts, reason, gave_up=gave_up)
+                        if not gave_up and (clean_only_pr or ignore_schedule):
+                            _enqueue_manual_trigger(meta_path, pr_key)
+                            print(f"[watch_prs] Queued {pr_key} for the next hourly poll.", file=sys.stderr)
                         _notify_failure(cfg, repo, pr, reason)
                 else:
                     if lock_owner:

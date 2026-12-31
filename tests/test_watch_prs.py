@@ -1881,6 +1881,54 @@ wait
             self.assertEqual(rc, 0)
             second_fetch.assert_not_called()
 
+    def test_failed_manual_dispatch_queues_pr_for_next_poll_when_paused(self) -> None:
+        meta_path = self.cfg.data_dir / "meta.json"
+        lock_path = self.cfg.data_dir / "review.lock"
+        paused_cfg = watch_prs.Config(**{**self.cfg.__dict__, "reviewer_paused": True})
+        pr = {
+            "number": 42,
+            "state": "OPEN",
+            "isDraft": False,
+            "headRefOid": "4242424242424242424242424242424242424242",
+            "title": "Manual retry PR",
+            "author": {"login": "bob"},
+            "baseRefName": "main",
+            "headRefName": "feat/42",
+            "url": "https://github.com/acme/ios-app/pull/42",
+            "isCrossRepository": False,
+        }
+
+        for label, kwargs in (
+            ("only_pr", {"only_pr": "acme/ios-app#42"}),
+            ("ignore_schedule", {"ignore_schedule": True}),
+        ):
+            with self.subTest(case=label):
+                meta_path.unlink(missing_ok=True)
+                (self.cfg.data_dir / "state.json").unlink(missing_ok=True)
+                watch_prs.release_lock(lock_path, force=True)
+
+                # First manual run fails to invoke agentapi; PR must be queued for the next poll.
+                with mock.patch.object(watch_prs, "fetch_pr_status", return_value=pr), mock.patch.object(
+                    watch_prs, "fetch_review_requests", return_value=[pr]
+                ), mock.patch.object(watch_prs, "invoke_sidecar_agent", return_value=1), mock.patch.object(
+                    watch_prs, "dispatch", return_value={"macos": True}
+                ):
+                    rc = watch_prs.poll_once(paused_cfg, mode="sidecar", dry_run=False, **kwargs)
+                    self.assertEqual(rc, 0)
+                self.assertIn("acme/ios-app#42", watch_prs.load_meta(meta_path).get("force_review_prs", []))
+
+                # Next scheduled poll (still paused) picks up the queued PR, succeeds, and clears the queue.
+                with mock.patch.object(watch_prs, "fetch_pr_status", return_value=pr), mock.patch.object(
+                    watch_prs, "fetch_review_requests"
+                ) as mocked_all, mock.patch.object(
+                    watch_prs, "invoke_sidecar_agent", return_value=0
+                ) as mocked_agent, mock.patch.object(watch_prs, "dispatch", return_value={"macos": True}):
+                    rc = watch_prs.poll_once(paused_cfg, mode="sidecar", dry_run=False)
+                    self.assertEqual(rc, 0)
+                    mocked_all.assert_not_called()
+                    mocked_agent.assert_called_once()
+                self.assertNotIn("force_review_prs", watch_prs.load_meta(meta_path))
+
 
 if __name__ == "__main__":
     unittest.main()

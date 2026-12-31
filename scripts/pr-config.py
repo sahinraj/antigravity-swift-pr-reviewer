@@ -310,7 +310,7 @@ def get_snapshot(
         end_raw=settings["SCHEDULE_END"],
         tz_name=settings["SCHEDULE_TIMEZONE"],
     )
-    if shutil.which("agentapi"):
+    if watch_prs.find_agentapi():
         run_now_available = "sidecar"
     elif _can_run_headless():
         run_now_available = "headless"
@@ -669,7 +669,7 @@ def trigger_run_now(
             "message": msg,
         }
 
-    if shutil.which("agentapi"):
+    if watch_prs.find_agentapi():
         mode = "sidecar"
     elif _can_run_headless():
         mode = "headless"
@@ -717,13 +717,13 @@ def trigger_run_now(
 
     if clean_key:
         msg = (
-            f"Reset {clean_key} and queued it for the next poll (even if paused or outside schedule). "
-            "No runnable sidecar or installed headless job was found in the settings server."
+            f"Reset {clean_key} and queued it for the next hourly poll (bypasses pause and schedule once). "
+            "The settings panel runs outside the watcher process, so the scheduler picks it up automatically."
         )
     else:
         msg = (
-            "Queued a one-time run for the next poll (even if paused or outside schedule). "
-            "No runnable sidecar or installed headless job was found in the settings server."
+            "Queued a one-time run for the next hourly poll (bypasses pause and schedule once). "
+            "The settings panel runs outside the watcher process, so the scheduler picks it up automatically."
         )
     return {
         "started": False,
@@ -763,7 +763,7 @@ def format_snapshot_text(snap: dict[str, Any]) -> str:
         for warning in sched.get("warnings") or []:
             lines.append(f"Warning: {warning}")
     if snap.get("manual_run_queued"):
-        lines.append("Pending manual run: queued for next poll")
+        lines.append("Pending manual run: queued for next hourly poll")
     queued_prs = snap.get("queued_prs") or []
     if queued_prs:
         lines.append(f"Queued PR re-reviews: {', '.join(queued_prs)}")

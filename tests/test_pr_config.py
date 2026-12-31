@@ -554,6 +554,64 @@ class PrConfigTests(unittest.TestCase):
         self.assertTrue(by_key["acme/core-kit#3"]["gave_up"])
         self.assertEqual(by_key["acme/core-kit#3"]["attempts"], 3)
 
+    def test_find_agentapi_and_queued_status_polish(self) -> None:
+        fake_exe = self.base / "agentapi"
+        fake_exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_exe.chmod(0o644)
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_AGENTAPI_EXE": str(fake_exe)}, clear=True), mock.patch.object(
+            pr_config.watch_prs.shutil, "which", return_value=None
+        ):
+            self.assertIsNone(pr_config.watch_prs.find_agentapi())
+        fake_exe.chmod(0o755)
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_AGENTAPI_EXE": str(fake_exe)}, clear=True), mock.patch.object(
+            pr_config.watch_prs.shutil, "which", return_value=None
+        ):
+            self.assertEqual(pr_config.watch_prs.find_agentapi(), str(fake_exe))
+            snap_live = self._snapshot()
+            self.assertEqual(snap_live["run_now_available"], "sidecar")
+
+        # Relative ANTIGRAVITY_AGENTAPI_EXE must resolve to an absolute runnable path even when '.' is not on PATH.
+        rel_dir = self.base / "rel_bin"
+        rel_dir.mkdir()
+        rel_exe = rel_dir / "agentapi"
+        marker = self.base / "rel_invoked.txt"
+        rel_exe.write_text(f'#!/bin/sh\nprintf "%s" "$1:$2" > "{marker}"\n', encoding="utf-8")
+        rel_exe.chmod(0o755)
+        prev_cwd = os.getcwd()
+        try:
+            os.chdir(rel_dir)
+            with mock.patch.dict(
+                os.environ,
+                {"ANTIGRAVITY_AGENTAPI_EXE": "./agentapi", "PATH": "/usr/bin:/bin"},
+                clear=True,
+            ):
+                self.assertEqual(pr_config.watch_prs.find_agentapi(), os.path.join(os.getcwd(), "agentapi"))
+                self.assertEqual(pr_config.watch_prs.invoke_sidecar_agent("hello"), 0)
+        finally:
+            os.chdir(prev_cwd)
+        self.assertEqual(marker.read_text(encoding="utf-8"), "new-conversation:hello")
+
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+            pr_config.watch_prs.shutil, "which", return_value=None
+        ):
+            res_queued = pr_config.trigger_run_now(
+                config_env_path=self.config_env,
+                agy_config_path=self.agy_config,
+                state_dir=self.state_dir,
+            )
+            self.assertTrue(res_queued["queued"])
+            self.assertIn("next hourly poll", res_queued["message"])
+            self.assertIn("outside the watcher process", res_queued["message"])
+            snap = self._snapshot()
+            self.assertIn("Pending manual run: queued for next hourly poll", pr_config.format_snapshot_text(snap))
+
+        html = pr_mcp.UI_HTML_PATH.read_text(encoding="utf-8")
+        self.assertIn('parts.join(" · ")', html)
+        self.assertIn("Manual run queued (runs on next hourly poll)", html)
+        self.assertIn("PRs queued for next poll", html)
+        self.assertIn("review-requested:@me", html)
+        self.assertIn("runNowBtn.title", html)
+
 
 if __name__ == "__main__":
     unittest.main()
