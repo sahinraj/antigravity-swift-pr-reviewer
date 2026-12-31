@@ -730,8 +730,21 @@
 
         const parts = [];
         if (st.message) parts.push(st.message);
-        if (snap.manual_run_queued) parts.push("Manual run queued.");
-        document.getElementById("scheduleSummary").textContent = parts.join(" ");
+        if (snap.manual_run_queued) {
+          parts.push("Manual run queued (runs on next hourly poll)");
+        }
+        const queuedCount = Array.isArray(snap.queued_prs) ? snap.queued_prs.length : 0;
+        if (queuedCount > 0) {
+          parts.push(queuedCount + (queuedCount === 1 ? " PR queued for next poll" : " PRs queued for next poll"));
+        }
+        document.getElementById("scheduleSummary").textContent = parts.join(" · ");
+
+        const runNowBtn = document.getElementById("runNowBtn");
+        if (runNowBtn) {
+          runNowBtn.title = snap.run_now_available === "queued"
+            ? "Queues a one-time run for the next hourly sidecar poll (bypasses pause and schedule once)"
+            : "Starts a review check immediately (" + snap.run_now_available + " mode)";
+        }
 
         currentPaused = ["true", "1", "yes"].includes(String((snap.settings || {}).REVIEWER_PAUSED || "false").trim().toLowerCase());
         if (hasLoadedSnapshot) loadedForm.REVIEWER_PAUSED = currentPaused ? "true" : "false";
@@ -909,7 +922,7 @@
         wrap.textContent = "";
         if (source.length === 0) {
           wrap.className = "muted";
-          wrap.textContent = "All quiet — no tracked PRs yet.";
+          wrap.textContent = "All quiet — no tracked PRs yet. Automatic polling only tracks open PRs where you are a requested reviewer (review-requested:@me).";
           return;
         }
         if (filtered.length === 0) {

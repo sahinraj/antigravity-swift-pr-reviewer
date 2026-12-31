@@ -554,6 +554,43 @@ class PrConfigTests(unittest.TestCase):
         self.assertTrue(by_key["acme/core-kit#3"]["gave_up"])
         self.assertEqual(by_key["acme/core-kit#3"]["attempts"], 3)
 
+    def test_find_agentapi_and_queued_status_polish(self) -> None:
+        fake_exe = self.base / "agentapi"
+        fake_exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_exe.chmod(0o644)
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_AGENTAPI_EXE": str(fake_exe)}, clear=True), mock.patch.object(
+            pr_config.watch_prs.shutil, "which", return_value=None
+        ):
+            self.assertIsNone(pr_config.watch_prs.find_agentapi())
+        fake_exe.chmod(0o755)
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_AGENTAPI_EXE": str(fake_exe)}, clear=True), mock.patch.object(
+            pr_config.watch_prs.shutil, "which", return_value=None
+        ):
+            self.assertEqual(pr_config.watch_prs.find_agentapi(), str(fake_exe))
+            snap_live = self._snapshot()
+            self.assertEqual(snap_live["run_now_available"], "sidecar")
+
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+            pr_config.watch_prs.shutil, "which", return_value=None
+        ):
+            res_queued = pr_config.trigger_run_now(
+                config_env_path=self.config_env,
+                agy_config_path=self.agy_config,
+                state_dir=self.state_dir,
+            )
+            self.assertTrue(res_queued["queued"])
+            self.assertIn("next hourly sidecar poll", res_queued["message"])
+            self.assertIn("outside the sidecar process", res_queued["message"])
+            snap = self._snapshot()
+            self.assertIn("Pending manual run: queued for next hourly poll", pr_config.format_snapshot_text(snap))
+
+        html = pr_mcp.UI_HTML_PATH.read_text(encoding="utf-8")
+        self.assertIn('parts.join(" · ")', html)
+        self.assertIn("Manual run queued (runs on next hourly poll)", html)
+        self.assertIn("PRs queued for next poll", html)
+        self.assertIn("review-requested:@me", html)
+        self.assertIn("runNowBtn.title", html)
+
 
 if __name__ == "__main__":
     unittest.main()
