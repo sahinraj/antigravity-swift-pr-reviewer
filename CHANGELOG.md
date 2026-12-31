@@ -4,6 +4,17 @@ All notable changes to **Swift PR Auto-Reviewer** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-30
+
+### Added
+- **Live Open PRs dashboard & Scan Open PRs:** Added a parallel read-only GitHub scanner (`scan_open_prs` app-only MCP tool and `pr-config.py scan-open-prs`, up to 100 open PRs per repo with a limit notice) cached to `STATE_DIR/open-prs-cache.json` (`0600`), with an **auto-scan** on panel load when missing or stale (>5 minutes), a **Scan Open PRs** button, a **Requested** KPI card & filter pill (including team review requests), PR titles and authors, `draft` / `review requested` / `your PR` / `reviewer assigned` / `no reviewer` badges, search across title and author, and one-click **Review now** on every open PR.
+- **App-only dashboard snapshot tool:** Added `get_dashboard_snapshot` (`visibility: ["app"]`) for panel refreshes and scoped `get_settings`, `open_settings`, and `format_snapshot_text()` to summary fields.
+
+### Fixed
+- **Stale review & lifecycle accuracy:** Compared cached `head_sha` against `state.json` to display **new commits since review** instead of an outdated review status (without counting it as **Clean**), and preferred newer `CLOSED`/`MERGED` lifecycle states from `state.json` over older scan caches.
+- **Resilient scanning:** Preserved previously cached entries for repositories that fail during a rescan, added Homebrew paths to the `gh` lookup used by `scan_open_prs()`, and surfaced scan errors in the dashboard warning banner.
+- **Queued retry limit:** Removed queued PRs from `force_review_prs` in `watch_prs.py` once they reach `max_retry_attempts` so they stop retrying and notifying every hour.
+
 ## [1.3.1] - 2026-12-30
 
 ### Improved
