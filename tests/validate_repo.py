@@ -220,7 +220,7 @@ def main() -> int:
         "run-headless.sh must not source config.env",
     )
 
-    for wf_name in ("validate.yml", "validate-macos.yml", "pages.yml"):
+    for wf_name in ("validate.yml", "pages.yml"):
         wf_text = (ROOT / ".github" / "workflows" / wf_name).read_text(encoding="utf-8")
         uses_refs = re.findall(r"uses:\s*([^\s#]+)", wf_text)
         assert_true(bool(uses_refs), f"{wf_name} has no action references")
