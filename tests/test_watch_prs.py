@@ -1929,6 +1929,55 @@ wait
                     mocked_agent.assert_called_once()
                 self.assertNotIn("force_review_prs", watch_prs.load_meta(meta_path))
 
+    def test_queued_pr_removed_after_reaching_max_retry_attempts(self) -> None:
+        meta_path = self.cfg.data_dir / "meta.json"
+        lock_path = self.cfg.data_dir / "review.lock"
+        paused_cfg = watch_prs.Config(
+            **{**self.cfg.__dict__, "reviewer_paused": True, "max_retry_attempts": 2}
+        )
+        pr = {
+            "number": 77,
+            "state": "OPEN",
+            "isDraft": False,
+            "headRefOid": "7777777777777777777777777777777777777777",
+            "title": "Always failing dispatch",
+            "author": {"login": "bob"},
+            "baseRefName": "main",
+            "headRefName": "feat/77",
+            "url": "https://github.com/acme/ios-app/pull/77",
+            "isCrossRepository": False,
+        }
+        watch_prs.save_meta(meta_path, {"force_review_prs": ["acme/ios-app#77"]})
+
+        # Attempt 1 fails -> remains queued.
+        with mock.patch.object(watch_prs, "fetch_pr_status", return_value=pr), mock.patch.object(
+            watch_prs, "invoke_sidecar_agent", return_value=1
+        ) as mocked_agent, mock.patch.object(watch_prs, "dispatch", return_value={"macos": True}) as mocked_notify:
+            self.assertEqual(watch_prs.poll_once(paused_cfg, mode="sidecar", dry_run=False), 0)
+            mocked_agent.assert_called_once()
+            mocked_notify.assert_called_once()
+        self.assertEqual(watch_prs.load_meta(meta_path).get("force_review_prs"), ["acme/ios-app#77"])
+        watch_prs.release_lock(lock_path, force=True)
+
+        # Attempt 2 hits max_retry_attempts -> gave_up=True and removed from force_review_prs.
+        with mock.patch.object(watch_prs, "fetch_pr_status", return_value=pr), mock.patch.object(
+            watch_prs, "invoke_sidecar_agent", return_value=1
+        ) as mocked_agent, mock.patch.object(watch_prs, "dispatch", return_value={"macos": True}) as mocked_notify:
+            self.assertEqual(watch_prs.poll_once(paused_cfg, mode="sidecar", dry_run=False), 0)
+            mocked_agent.assert_called_once()
+            mocked_notify.assert_called_once()
+        self.assertNotIn("force_review_prs", watch_prs.load_meta(meta_path))
+        self.assertTrue(self._state()["acme/ios-app#77"]["gave_up"])
+        watch_prs.release_lock(lock_path, force=True)
+
+        # Subsequent poll (still paused) must not retry or notify again.
+        with mock.patch.object(watch_prs, "fetch_pr_status", return_value=pr), mock.patch.object(
+            watch_prs, "invoke_sidecar_agent", return_value=1
+        ) as mocked_agent, mock.patch.object(watch_prs, "dispatch", return_value={"macos": True}) as mocked_notify:
+            self.assertEqual(watch_prs.poll_once(paused_cfg, mode="sidecar", dry_run=False), 0)
+            mocked_agent.assert_not_called()
+            mocked_notify.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

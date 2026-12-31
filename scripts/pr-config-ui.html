@@ -272,12 +272,35 @@
     .pr-card.clean { border-left: 3px solid var(--good); }
     .pr-card.issues, .pr-card.blocked { border-left: 3px solid var(--warn); }
     .pr-card.failed { border-left: 3px solid var(--bad); }
+    .pr-card.unreviewed { border-left: 3px solid rgba(148, 163, 184, 0.45); }
+    .pr-card.requested { border-left: 3px solid var(--accent); }
     .pr-top {
       display: flex;
       justify-content: space-between;
       align-items: center;
       gap: 10px;
       flex-wrap: wrap;
+    }
+    .pr-title {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text);
+      line-height: 1.3;
+      overflow-wrap: anywhere;
+    }
+    .badge.requested { color: var(--accent); border-color: rgba(99, 168, 255, 0.4); background: var(--accent-bg); }
+    .badge.yours { color: var(--muted); border-color: var(--border); background: rgba(148, 163, 184, 0.1); }
+    .badge.unreviewed { color: var(--muted); border-color: var(--border); }
+    .badge.draft { color: var(--muted); border-style: dashed; }
+    .scan-errors {
+      font-size: 11px;
+      color: var(--warn);
+      background: rgba(251, 191, 36, 0.08);
+      border: 1px solid rgba(251, 191, 36, 0.28);
+      border-radius: 7px;
+      padding: 6px 9px;
+      margin-bottom: 10px;
+      overflow-wrap: anywhere;
     }
     .pr-id-wrap { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .pr-dot {
@@ -291,6 +314,7 @@
     .pr-dot.pending { background: var(--accent); animation: live-pulse 2s infinite; }
     .pr-dot.issues, .pr-dot.blocked { background: var(--warn); }
     .pr-dot.failed { background: var(--bad); }
+    .pr-dot.requested { background: var(--accent); }
     .pr-dot.MERGED { background: #a78bfa; }
     .pr-link { color: var(--text); font-weight: 650; text-decoration: none; }
     .pr-link:hover { color: var(--accent); text-decoration: underline; }
@@ -404,14 +428,24 @@
   </div>
 
   <div class="card">
-    <div class="row" style="justify-content:space-between; align-items:center; margin-bottom:10px;">
-      <div class="section-title" style="margin:0;">PR Dashboard</div>
-      <span class="muted" id="dashboardCountLabel" style="font-size:11px;"></span>
+    <div class="row" style="justify-content:space-between; align-items:center; margin-bottom:10px; flex-wrap:wrap; gap:8px;">
+      <div class="row" style="align-items:center; gap:8px;">
+        <div class="section-title" style="margin:0;">PR Dashboard</div>
+        <span class="muted" id="scanStatusLabel" style="font-size:11px;"></span>
+      </div>
+      <div class="row" style="align-items:center; gap:8px;">
+        <span class="muted" id="dashboardCountLabel" style="font-size:11px;"></span>
+        <button type="button" class="btn small" id="scanOpenPrsBtn" title="Query GitHub for all open PRs across WATCHED_REPOS">Scan Open PRs</button>
+      </div>
     </div>
     <div class="kpi-grid" id="kpiGrid">
       <button type="button" class="kpi" data-filter="open">
         <div class="kpi-num" id="kpi-open">0</div>
-        <div class="kpi-label">Open Tracked</div>
+        <div class="kpi-label">Open PRs</div>
+      </button>
+      <button type="button" class="kpi" data-filter="requested">
+        <div class="kpi-num accent" id="kpi-requested">0</div>
+        <div class="kpi-label">Requested</div>
       </button>
       <button type="button" class="kpi" data-filter="pending">
         <div class="kpi-num accent" id="kpi-pending">0</div>
@@ -434,6 +468,7 @@
       <div class="filter-pills" id="filterPills">
         <button type="button" class="pill-btn active" data-filter="all">All</button>
         <button type="button" class="pill-btn" data-filter="open">Open</button>
+        <button type="button" class="pill-btn" data-filter="requested">Requested</button>
         <button type="button" class="pill-btn" data-filter="pending">In Progress</button>
         <button type="button" class="pill-btn" data-filter="clean">Clean</button>
         <button type="button" class="pill-btn" data-filter="attention">Attention</button>
@@ -442,9 +477,10 @@
       <select id="repoFilter" aria-label="Filter by repository" style="width:auto; min-width:130px; padding:4px 8px; font-size:11px;">
         <option value="">All repos</option>
       </select>
-      <input type="text" id="prSearch" placeholder="Search PR # or repo…" style="flex:1; min-width:140px; padding:5px 8px; font-size:11px;">
+      <input type="text" id="prSearch" placeholder="Search PR #, title, author, or repo…" style="flex:1; min-width:150px; padding:5px 8px; font-size:11px;">
     </div>
-    <div id="stateWrap" class="muted">No tracked PRs yet.</div>
+    <div id="scanErrorsWrap" class="scan-errors" hidden></div>
+    <div id="stateWrap" class="muted">No PRs loaded yet. Click Scan Open PRs to fetch open PRs from GitHub.</div>
   </div>
 
   <div class="card">
@@ -575,6 +611,14 @@
       let installing = false;
       let shownInstalled = "";
       let allTrackedPrs = [];
+      let allOpenPrs = [];
+      let allDashboardPrs = [];
+      let openPrsScannedAt = 0;
+      let openPrsErrors = [];
+      let openPrsTruncated = [];
+      let lastScanError = "";
+      let isScanningOpenPrs = false;
+      let hasAutoScanned = false;
       let activeFilter = "all";
       let activeRepo = "";
       let searchQuery = "";
@@ -763,6 +807,63 @@
         return Math.floor(diff / 86400) + "d ago";
       }
 
+      function mergeDashboardPrs(openPrs, trackedPrs) {
+        const openList = Array.isArray(openPrs) ? openPrs : [];
+        const trackedList = Array.isArray(trackedPrs) ? trackedPrs : [];
+        const seen = new Set();
+        const merged = [];
+        openList.forEach((item) => {
+          const key = String(item.pr_key || "").toLowerCase();
+          if (!key || seen.has(key)) return;
+          seen.add(key);
+          merged.push(item);
+        });
+        trackedList.forEach((item) => {
+          const key = String(item.pr_key || "").toLowerCase();
+          if (!key || seen.has(key)) return;
+          seen.add(key);
+          merged.push(Object.assign({}, item, { tracked: true }));
+        });
+        return merged;
+      }
+
+      function renderScanErrors(errors, truncatedRepos, fatalErr) {
+        const el = document.getElementById("scanErrorsWrap");
+        if (!el) return;
+        const notes = [];
+        if (fatalErr) {
+          notes.push("Scan failed: " + fatalErr);
+        }
+        const trunc = Array.isArray(truncatedRepos) ? truncatedRepos : [];
+        if (trunc.length > 0) {
+          notes.push("Limit reached (100 open PRs) for " + trunc.slice(0, 3).join(", ") + (trunc.length > 3 ? " …" : "") + " — older PRs may not be shown.");
+        }
+        const list = Array.isArray(errors) ? errors : [];
+        if (list.length > 0) {
+          const summary = list.slice(0, 3).map((e) => (e.repo || "repo") + ": " + (e.error || "error")).join(" · ");
+          notes.push("Scan warning (" + list.length + " repo" + (list.length === 1 ? "" : "s") + "): " + summary + (list.length > 3 ? " …" : ""));
+        }
+        if (notes.length === 0) {
+          el.hidden = true;
+          el.textContent = "";
+          return;
+        }
+        el.hidden = false;
+        el.textContent = notes.join(" | ");
+      }
+
+      function updateScanStatusLabel() {
+        const el = document.getElementById("scanStatusLabel");
+        if (!el) return;
+        if (isScanningOpenPrs) {
+          el.textContent = "Scanning GitHub…";
+        } else if (openPrsScannedAt > 0) {
+          el.textContent = "Scanned " + formatRelativeTime(openPrsScannedAt);
+        } else {
+          el.textContent = "Not scanned yet";
+        }
+      }
+
       function updateLastUpdatedLabel() {
         const el = document.getElementById("lastUpdated");
         if (el && lastRefreshedAt) {
@@ -770,6 +871,7 @@
           const base = diff <= 4 ? "Updated just now" : "Updated " + formatRelativeTime(Math.floor(lastRefreshedAt / 1000));
           el.textContent = lastRefreshDirtyNote ? base + " · edits kept" : base;
         }
+        updateScanStatusLabel();
         document.querySelectorAll("#stateWrap [data-ts]").forEach((node) => {
           const ts = Number(node.getAttribute("data-ts"));
           if (ts > 0) node.textContent = "updated " + formatRelativeTime(ts);
@@ -798,11 +900,11 @@
         document.querySelectorAll("#kpiGrid .kpi").forEach((card) => {
           card.classList.toggle("selected", card.getAttribute("data-filter") === activeFilter);
         });
-        renderTracked(allTrackedPrs);
+        renderTracked(allDashboardPrs);
       }
 
       function updateDashboardSummary(summary, items) {
-        const fallback = { total: items.length, open: 0, pending: 0, clean: 0, attention: 0, queued: 0, repos: [] };
+        const fallback = { total: items.length, open: 0, requested: 0, pending: 0, clean: 0, attention: 0, queued: 0, repos: [] };
         if (!summary) {
           const repos = new Set();
           items.forEach((item) => {
@@ -812,6 +914,7 @@
             if (item.queued || (item.pr_key && queuedPrKeys.has(item.pr_key.toLowerCase()))) fallback.queued += 1;
             if (prState === "OPEN") {
               fallback.open += 1;
+              if (item.requested_me) fallback.requested += 1;
               if (st === "pending") fallback.pending += 1;
               else if (st === "clean") fallback.clean += 1;
               else if (["issues", "blocked", "failed"].includes(st)) fallback.attention += 1;
@@ -821,6 +924,8 @@
         }
         const s = summary || fallback;
         document.getElementById("kpi-open").textContent = String(s.open || 0);
+        const reqEl = document.getElementById("kpi-requested");
+        if (reqEl) reqEl.textContent = String(s.requested || 0);
         document.getElementById("kpi-pending").textContent = String(s.pending || 0);
         document.getElementById("kpi-clean").textContent = String(s.clean || 0);
         document.getElementById("kpi-attention").textContent = String(s.attention || 0);
@@ -856,6 +961,7 @@
           return false;
         }
         if (activeFilter === "open" && prState !== "OPEN") return false;
+        if (activeFilter === "requested" && !(prState === "OPEN" && item.requested_me)) return false;
         if (activeFilter === "pending" && !(prState === "OPEN" && st === "pending")) return false;
         if (activeFilter === "clean" && !(prState === "OPEN" && st === "clean")) return false;
         if (activeFilter === "attention" && !(prState === "OPEN" && ["issues", "blocked", "failed"].includes(st))) return false;
@@ -863,7 +969,7 @@
         if (activeFilter === "closed_merged" && !["CLOSED", "MERGED"].includes(prState)) return false;
 
         if (searchQuery) {
-          const haystack = [item.pr_key, item.repo, item.head_sha, item.status, item.pr_state, item.error]
+          const haystack = [item.pr_key, item.repo, item.title, item.author, item.head_sha, item.status, item.pr_state, item.error]
             .filter(Boolean)
             .join(" ")
             .toLowerCase();
@@ -886,8 +992,8 @@
         const countLabel = document.getElementById("dashboardCountLabel");
         if (countLabel) {
           countLabel.textContent = source.length === 0
-            ? "0 tracked"
-            : (filtered.length === source.length ? source.length + " tracked" : filtered.length + " of " + source.length + " shown");
+            ? (openPrsScannedAt > 0 ? "0 PRs" : "0 tracked")
+            : (filtered.length === source.length ? source.length + " PR" + (source.length === 1 ? "" : "s") : filtered.length + " of " + source.length + " shown");
         }
 
         const sigPayload = {
@@ -895,13 +1001,24 @@
           activeRepo,
           searchQuery,
           total: source.length,
+          scannedAt: openPrsScannedAt,
           openLinks: supportsOpenLinks,
           items: filtered.map((item) => ({
             k: item.pr_key || "",
+            ti: item.title || "",
+            au: item.author || "",
             u: item.url || "",
             s: item.head_sha || "",
             st: item.status || "",
             ps: item.pr_state || "OPEN",
+            dr: Boolean(item.is_draft),
+            rm: Boolean(item.requested_me),
+            ab: Boolean(item.authored_by_me),
+            hr: Boolean(item.has_reviewers),
+            sr: Boolean(item.stale_review),
+            lr: item.last_reviewed_sha || "",
+            ls: item.last_review_status || "",
+            tr: item.tracked !== false,
             a: Number(item.attempts || 0),
             t: Number(item.updated_at || 0),
             e: item.error || "",
@@ -922,7 +1039,9 @@
         wrap.textContent = "";
         if (source.length === 0) {
           wrap.className = "muted";
-          wrap.textContent = "All quiet — no tracked PRs yet. Automatic polling only tracks open PRs where you are a requested reviewer (review-requested:@me).";
+          wrap.textContent = openPrsScannedAt > 0
+            ? "All quiet — no open or tracked PRs found across your watched repos. Automatic polling only tracks open PRs where you are a requested reviewer (review-requested:@me)."
+            : "All quiet — click Scan Open PRs to fetch open PRs from GitHub. Automatic polling only tracks open PRs where you are a requested reviewer (review-requested:@me).";
           return;
         }
         if (filtered.length === 0) {
@@ -934,9 +1053,16 @@
         filtered.forEach((item) => {
           const prKey = item.pr_key || "";
           const prState = String(item.pr_state || "OPEN").toUpperCase();
-          const statusVal = String(item.status || prState || "unknown");
-          const visualKey = item.status ? statusVal.toLowerCase() : prState;
+          const isStale = Boolean(item.stale_review);
+          const hasReviewStatus = Boolean(item.status) && !isStale;
+          const statusVal = isStale
+            ? "new commits since review"
+            : String(item.status || (prState === "OPEN" ? "not reviewed" : prState));
+          const visualKey = hasReviewStatus
+            ? statusVal.toLowerCase()
+            : (prState !== "OPEN" ? prState : (item.requested_me ? "requested" : "unreviewed"));
           const isQueued = Boolean(item.queued || (prKey && queuedPrKeys.has(prKey.toLowerCase())));
+          const isTracked = item.tracked !== false;
 
           const card = document.createElement("div");
           card.className = "pr-card " + visualKey;
@@ -974,8 +1100,8 @@
           }
 
           const badge = document.createElement("span");
-          badge.className = "badge " + visualKey;
-          badge.textContent = item.status ? item.status : prState;
+          badge.className = "badge " + (isStale ? "unreviewed" : visualKey);
+          badge.textContent = statusVal;
           idWrap.appendChild(badge);
 
           if (item.status && prState !== "OPEN") {
@@ -983,6 +1109,33 @@
             lifeBadge.className = "badge " + prState;
             lifeBadge.textContent = prState;
             idWrap.appendChild(lifeBadge);
+          }
+          if (item.is_draft) {
+            const dBadge = document.createElement("span");
+            dBadge.className = "badge draft";
+            dBadge.textContent = "draft";
+            idWrap.appendChild(dBadge);
+          }
+          if (prState === "OPEN" && item.requested_me) {
+            const rBadge = document.createElement("span");
+            rBadge.className = "badge requested";
+            rBadge.textContent = "review requested";
+            idWrap.appendChild(rBadge);
+          } else if (prState === "OPEN" && item.authored_by_me) {
+            const yBadge = document.createElement("span");
+            yBadge.className = "badge yours";
+            yBadge.textContent = "your PR";
+            idWrap.appendChild(yBadge);
+          } else if (prState === "OPEN" && item.has_reviewers) {
+            const aBadge = document.createElement("span");
+            aBadge.className = "badge yours";
+            aBadge.textContent = "reviewer assigned";
+            idWrap.appendChild(aBadge);
+          } else if (prState === "OPEN" && !hasReviewStatus && !isStale && item.title) {
+            const nBadge = document.createElement("span");
+            nBadge.className = "badge unreviewed";
+            nBadge.textContent = "no reviewer";
+            idWrap.appendChild(nBadge);
           }
           if (isQueued) {
             const qBadge = document.createElement("span");
@@ -1006,23 +1159,45 @@
           reviewBtn.textContent = "Review now";
           reviewBtn.setAttribute("data-focus-key", prKey + ":review");
           reviewBtn.addEventListener("click", () => reviewPrNow(prKey));
-          const btn = document.createElement("button");
-          btn.type = "button";
-          btn.className = "btn small";
-          btn.textContent = "Reset";
-          btn.setAttribute("data-focus-key", prKey + ":reset");
-          btn.addEventListener("click", () => resetPr(prKey));
-          actions.append(reviewBtn, btn);
+          actions.appendChild(reviewBtn);
+          if (isTracked) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "btn small";
+            btn.textContent = "Reset";
+            btn.setAttribute("data-focus-key", prKey + ":reset");
+            btn.addEventListener("click", () => resetPr(prKey));
+            actions.appendChild(btn);
+          }
 
           top.append(idWrap, actions);
           card.appendChild(top);
 
+          if (item.title) {
+            const titleEl = document.createElement("div");
+            titleEl.className = "pr-title";
+            titleEl.textContent = item.title;
+            card.appendChild(titleEl);
+          }
+
           const meta = document.createElement("div");
           meta.className = "pr-meta";
+          if (item.author) {
+            const authEl = document.createElement("span");
+            authEl.textContent = "by @" + item.author;
+            meta.appendChild(authEl);
+          }
           const shaEl = document.createElement("span");
           shaEl.className = "mono";
           shaEl.textContent = "commit " + ((item.head_sha || "").slice(0, 7) || "—");
           meta.appendChild(shaEl);
+
+          if (isStale && item.last_reviewed_sha) {
+            const prevEl = document.createElement("span");
+            prevEl.className = "mono";
+            prevEl.textContent = "last review: " + (item.last_review_status || "reviewed") + " @ " + String(item.last_reviewed_sha).slice(0, 7);
+            meta.appendChild(prevEl);
+          }
 
           if (item.updated_at) {
             const tsEl = document.createElement("span");
@@ -1096,6 +1271,11 @@
         const src = snap.sources || {};
         queuedPrKeys = new Set((snap.queued_prs || []).map((k) => String(k).toLowerCase()));
         allTrackedPrs = Array.isArray(snap.tracked_prs) ? snap.tracked_prs : [];
+        allOpenPrs = Array.isArray(snap.open_prs) ? snap.open_prs : [];
+        openPrsScannedAt = Number(snap.open_prs_scanned_at || 0);
+        openPrsErrors = Array.isArray(snap.open_prs_errors) ? snap.open_prs_errors : [];
+        openPrsTruncated = Array.isArray(snap.open_prs_truncated) ? snap.open_prs_truncated : [];
+        allDashboardPrs = mergeDashboardPrs(allOpenPrs, allTrackedPrs);
 
         if (!preserveForm) {
           setModeUI(s.REVIEW_MODE || "draft");
@@ -1129,11 +1309,50 @@
         }
 
         renderScheduleStatus(snap);
-        updateDashboardSummary(snap.dashboard_summary, allTrackedPrs);
-        renderTracked(allTrackedPrs);
+        updateDashboardSummary(snap.dashboard_summary, allDashboardPrs);
+        renderScanErrors(openPrsErrors, openPrsTruncated, lastScanError);
+        renderTracked(allDashboardPrs);
         lastRefreshedAt = Date.now();
         updateLastUpdatedLabel();
         notifySize();
+
+        if (!hasAutoScanned && initialized && s.WATCHED_REPOS) {
+          const ageSec = openPrsScannedAt > 0 ? Math.floor(Date.now() / 1000) - openPrsScannedAt : Infinity;
+          if (openPrsScannedAt === 0 || ageSec > 300) {
+            hasAutoScanned = true;
+            scanOpenPrs(true);
+          } else {
+            hasAutoScanned = true;
+          }
+        }
+      }
+
+      async function scanOpenPrs(silent) {
+        if (isScanningOpenPrs) return;
+        isScanningOpenPrs = true;
+        const btn = document.getElementById("scanOpenPrsBtn");
+        if (btn) btn.disabled = true;
+        updateScanStatusLabel();
+        if (!silent) setStatus("Scanning open PRs across watched repos…", "info");
+        try {
+          const out = await callTool("scan_open_prs", {});
+          lastScanError = "";
+          const keepForm = isFormDirty() || isEditingForm();
+          renderSnapshot(out.structured, { preserveForm: keepForm });
+          if (!silent) {
+            const info = out.structured && out.structured.scan_open_prs;
+            const count = info ? Number(info.count || 0) : allOpenPrs.length;
+            setStatus("Found " + count + " open PR" + (count === 1 ? "" : "s") + " across watched repos.", "ok");
+          }
+        } catch (err) {
+          lastScanError = err.message || String(err);
+          renderScanErrors(openPrsErrors, openPrsTruncated, lastScanError);
+          if (!silent) setStatus(lastScanError, "err");
+        } finally {
+          isScanningOpenPrs = false;
+          if (btn) btn.disabled = false;
+          updateScanStatusLabel();
+        }
       }
 
       async function callTool(name, args) {
@@ -1150,7 +1369,7 @@
         isRefreshing = true;
         setStatus("Loading settings…", "info");
         try {
-          const out = await callTool("get_settings", {});
+          const out = await callTool("get_dashboard_snapshot", {});
           lastRefreshDirtyNote = false;
           renderSnapshot(out.structured, { preserveForm: false });
           setStatus("Ready.", "ok");
@@ -1165,7 +1384,7 @@
         if (!initialized || isRefreshing || installing || isSaving || document.hidden) return;
         isRefreshing = true;
         try {
-          const out = await callTool("get_settings", {});
+          const out = await callTool("get_dashboard_snapshot", {});
           const keepForm = isFormDirty() || isEditingForm();
           lastRefreshDirtyNote = Boolean(keepForm && isFormDirty());
           renderSnapshot(out.structured, { preserveForm: keepForm });
@@ -1535,6 +1754,7 @@
       document.getElementById("saveScheduleBtn").addEventListener("click", saveSchedule);
       document.getElementById("saveBtn").addEventListener("click", save);
       document.getElementById("refreshBtn").addEventListener("click", refreshAll);
+      document.getElementById("scanOpenPrsBtn").addEventListener("click", () => scanOpenPrs(false));
       document.getElementById("updateBtn").addEventListener("click", () => installRelease("", false));
       document.getElementById("installBtn").addEventListener("click", () => {
         installRelease(document.getElementById("releaseSelect").value, false);
@@ -1559,11 +1779,11 @@
       });
       document.getElementById("repoFilter").addEventListener("change", (event) => {
         activeRepo = event.target.value || "";
-        renderTracked(allTrackedPrs);
+        renderTracked(allDashboardPrs);
       });
       document.getElementById("prSearch").addEventListener("input", (event) => {
         searchQuery = String(event.target.value || "").trim().toLowerCase();
-        renderTracked(allTrackedPrs);
+        renderTracked(allDashboardPrs);
       });
       document.getElementById("autoRefreshToggle").addEventListener("change", (event) => {
         autoRefreshEnabled = Boolean(event.target.checked);
@@ -1625,12 +1845,18 @@
         supportsOpenLinks = Boolean(result && result.hostCapabilities && result.hostCapabilities.openLinks);
         applyTheme(result && result.hostContext);
         post({ jsonrpc: "2.0", method: "ui/notifications/initialized", params: {} });
-        if (allTrackedPrs.length > 0) {
-          renderTracked(allTrackedPrs);
+        if (allDashboardPrs.length > 0) {
+          renderTracked(allDashboardPrs);
         }
         notifySize();
         setTimeout(async () => {
           if (!gotToolResult && initialized) await refresh();
+          else if (initialized) await silentRefresh();
+          if (!hasAutoScanned && initialized && document.getElementById("WATCHED_REPOS").value.trim()) {
+            const ageSec = openPrsScannedAt > 0 ? Math.floor(Date.now() / 1000) - openPrsScannedAt : Infinity;
+            hasAutoScanned = true;
+            if (openPrsScannedAt === 0 || ageSec > 300) scanOpenPrs(true);
+          }
           restartAutoRefreshTimer();
           loadReleases();
         }, 120);
