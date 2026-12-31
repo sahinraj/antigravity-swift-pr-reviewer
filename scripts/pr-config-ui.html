@@ -742,7 +742,7 @@
         const runNowBtn = document.getElementById("runNowBtn");
         if (runNowBtn) {
           runNowBtn.title = snap.run_now_available === "queued"
-            ? "Queues a one-time run for the next hourly sidecar poll (bypasses pause and schedule once)"
+            ? "Queues a one-time run for the next hourly poll (bypasses pause and schedule once)"
             : "Starts a review check immediately (" + snap.run_now_available + " mode)";
         }
 

@@ -600,8 +600,8 @@ class PrConfigTests(unittest.TestCase):
                 state_dir=self.state_dir,
             )
             self.assertTrue(res_queued["queued"])
-            self.assertIn("next hourly sidecar poll", res_queued["message"])
-            self.assertIn("outside the sidecar process", res_queued["message"])
+            self.assertIn("next hourly poll", res_queued["message"])
+            self.assertIn("outside the watcher process", res_queued["message"])
             snap = self._snapshot()
             self.assertIn("Pending manual run: queued for next hourly poll", pr_config.format_snapshot_text(snap))
 

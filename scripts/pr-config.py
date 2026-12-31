@@ -717,13 +717,13 @@ def trigger_run_now(
 
     if clean_key:
         msg = (
-            f"Reset {clean_key} and queued it for the next hourly sidecar poll (bypasses pause and schedule once). "
-            "The settings panel runs outside the sidecar process, so Antigravity's scheduler picks it up automatically."
+            f"Reset {clean_key} and queued it for the next hourly poll (bypasses pause and schedule once). "
+            "The settings panel runs outside the watcher process, so the scheduler picks it up automatically."
         )
     else:
         msg = (
-            "Queued a one-time run for the next hourly sidecar poll (bypasses pause and schedule once). "
-            "The settings panel runs outside the sidecar process, so Antigravity's scheduler picks it up automatically."
+            "Queued a one-time run for the next hourly poll (bypasses pause and schedule once). "
+            "The settings panel runs outside the watcher process, so the scheduler picks it up automatically."
         )
     return {
         "started": False,
