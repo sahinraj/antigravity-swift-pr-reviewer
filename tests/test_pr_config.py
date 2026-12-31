@@ -612,6 +612,117 @@ class PrConfigTests(unittest.TestCase):
         self.assertIn("review-requested:@me", html)
         self.assertIn("runNowBtn.title", html)
 
+    def test_scan_open_prs_cache_merge_and_mcp_tool(self) -> None:
+        self.config_env.write_text(
+            'WATCHED_REPOS="acme/ios-app,acme/gone"\nGITHUB_USERNAME="alice"\n',
+            encoding="utf-8",
+        )
+        # Seed local state.json for #10 (clean) and #99 (merged, not in open PR list).
+        (self.state_dir / "state.json").write_text(
+            json.dumps(
+                {
+                    "acme/ios-app#10": {"head_sha": "aaa1111", "status": "clean", "pr_state": "OPEN", "attempts": 1, "updated_at": 500},
+                    "acme/ios-app#99": {"head_sha": "zzz9999", "status": "clean", "pr_state": "MERGED", "attempts": 1, "updated_at": 200},
+                }
+            ),
+            encoding="utf-8",
+        )
+        pr_config.watch_prs.save_meta(self.state_dir / "meta.json", {"force_review_prs": ["acme/ios-app#11"]})
+
+        fake_open = [
+            {
+                "number": 10,
+                "title": "Fix crash on launch\n\tnow",
+                "author": {"login": "bob"},
+                "url": "https://github.com/acme/ios-app/pull/10",
+                "headRefOid": "aaa1111",
+                "isDraft": False,
+                "reviewRequests": [{"login": "Alice"}],
+                "updatedAt": "2026-12-30T10:00:00Z",
+                "isCrossRepository": False,
+            },
+            {
+                "number": 11,
+                "title": "My own draft PR",
+                "author": {"login": "alice"},
+                "url": "https://github.com/acme/ios-app/pull/11",
+                "headRefOid": "bbb2222",
+                "isDraft": True,
+                "reviewRequests": [],
+                "updatedAt": "2026-12-30T12:00:00Z",
+                "isCrossRepository": False,
+            },
+        ]
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> mock.Mock:
+            repo_arg = cmd[cmd.index("--repo") + 1]
+            if repo_arg.endswith("/acme/gone"):
+                return mock.Mock(returncode=1, stdout="", stderr="not found")
+            return mock.Mock(returncode=0, stdout=json.dumps(fake_open), stderr="")
+
+        with mock.patch.object(pr_config.shutil, "which", return_value="/usr/bin/gh"), mock.patch.object(
+            pr_config.subprocess, "run", side_effect=fake_run
+        ):
+            res = pr_config.scan_open_prs(
+                config_env_path=self.config_env,
+                agy_config_path=self.agy_config,
+                state_dir=self.state_dir,
+            )
+
+        self.assertEqual(len(res["prs"]), 2)
+        self.assertEqual(len(res["errors"]), 1)
+        self.assertEqual(res["errors"][0]["repo"], "acme/gone")
+        cache_path = self.state_dir / "open-prs-cache.json"
+        self.assertTrue(cache_path.is_file())
+        self.assertEqual(cache_path.stat().st_mode & 0o777, 0o600)
+
+        # Snapshot reads cache without calling gh and merges fresh state.json + queued flags.
+        with mock.patch.object(pr_config.subprocess, "run") as no_gh:
+            snap = self._snapshot()
+            no_gh.assert_not_called()
+
+        summary = snap["dashboard_summary"]
+        self.assertEqual(summary["open"], 2)
+        self.assertEqual(summary["requested"], 1)
+        self.assertEqual(summary["clean"], 1)
+        self.assertEqual(summary["queued"], 1)
+        self.assertEqual(summary["closed_merged"], 1)
+        self.assertEqual(summary["total"], 3)
+
+        by_key = {p["pr_key"]: p for p in snap["open_prs"]}
+        self.assertEqual(by_key["acme/ios-app#10"]["title"], "Fix crash on launch now")
+        self.assertTrue(by_key["acme/ios-app#10"]["requested_me"])
+        self.assertEqual(by_key["acme/ios-app#10"]["status"], "clean")
+        self.assertTrue(by_key["acme/ios-app#10"]["tracked"])
+        self.assertTrue(by_key["acme/ios-app#11"]["authored_by_me"])
+        self.assertTrue(by_key["acme/ios-app#11"]["is_draft"])
+        self.assertTrue(by_key["acme/ios-app#11"]["queued"])
+        self.assertFalse(by_key["acme/ios-app#11"]["tracked"])
+
+        # Removing a repo from WATCHED_REPOS hides its cached open PRs immediately.
+        self.config_env.write_text('WATCHED_REPOS="acme/other"\n', encoding="utf-8")
+        self.assertEqual(self._snapshot()["open_prs"], [])
+
+        # MCP server registers scan_open_prs as app-only.
+        tool = next(t for t in pr_mcp.TOOLS if t["name"] == "scan_open_prs")
+        self.assertEqual(tool["_meta"]["ui"]["visibility"], ["app"])
+        with mock.patch.object(pr_mcp.pr_config, "scan_open_prs", return_value=res), mock.patch.object(
+            pr_mcp.pr_config, "get_snapshot", return_value=snap
+        ):
+            out = pr_mcp.handle_tool_call("scan_open_prs", {})
+        self.assertFalse(out["isError"])
+        self.assertEqual(out["structuredContent"]["scan_open_prs"]["count"], 2)
+
+        html = pr_mcp.UI_HTML_PATH.read_text(encoding="utf-8")
+        for token in (
+            'id="scanOpenPrsBtn"',
+            'callTool("scan_open_prs"',
+            'data-filter="requested"',
+            'id="scanErrorsWrap"',
+            "mergeDashboardPrs(",
+        ):
+            self.assertIn(token, html)
+
 
 if __name__ == "__main__":
     unittest.main()

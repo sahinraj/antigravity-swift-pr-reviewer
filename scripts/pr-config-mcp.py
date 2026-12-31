@@ -137,6 +137,12 @@ TOOLS: list[dict[str, Any]] = [
         "_meta": _APP_ONLY_META,
     },
     {
+        "name": "scan_open_prs",
+        "description": "Scan GitHub via gh for all open PRs across WATCHED_REPOS and cache them for the dashboard.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "_meta": _APP_ONLY_META,
+    },
+    {
         "name": "run_now",
         "description": "Start (or queue) an immediate poll of watched repos, bypassing pause or schedule once.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
@@ -242,6 +248,21 @@ def handle_tool_call(name: str, arguments: dict[str, Any] | None) -> dict[str, A
             snap["reset_pr"] = {"pr_key": pr_key, "reset": was_reset}
             label = f"Reset {pr_key}. The next run reviews it again." if was_reset else f"{pr_key} was not in state.json."
             return _tool_result(f"{label}\n\n{pr_config.format_snapshot_text(snap)}", snap, is_error=not was_reset)
+
+        if name == "scan_open_prs":
+            res = pr_config.scan_open_prs()
+            snap = pr_config.get_snapshot()
+            snap["scan_open_prs"] = {
+                "count": len(res.get("prs") or []),
+                "errors": res.get("errors") or [],
+                "scanned_at": res.get("scanned_at", 0),
+            }
+            count = len(res.get("prs") or [])
+            err_count = len(res.get("errors") or [])
+            headline = f"Found {count} open PR(s) across watched repos."
+            if err_count:
+                headline += f" ({err_count} repo error(s).)"
+            return _tool_result(f"{headline}\n\n{pr_config.format_snapshot_text(snap)}", snap)
 
         if name == "run_now":
             res = pr_config.trigger_run_now()
