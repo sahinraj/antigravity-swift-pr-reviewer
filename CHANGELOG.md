@@ -4,6 +4,15 @@ All notable changes to **Swift PR Auto-Reviewer** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.1] - 2026-12-30
+
+### Improved
+- **Dashboard status & queued Run Now clarity:** Separated schedule status parts with ` · `, surfaced queued PR counts, added a tooltip on **Run Now**, clarified queued **Run Now** / **Review now** messaging for both App sidecar and headless `launchd` setups, and noted `review-requested:@me` in the empty PR Dashboard state.
+- **Shared `agentapi` lookup:** Added `find_agentapi()` checking `PATH` and executable `ANTIGRAVITY_AGENTAPI_EXE` (normalized to an absolute path).
+
+### Fixed
+- **Failed manual sidecar dispatch recovery:** When `agentapi` exits non-zero during an `--only-pr` or `--ignore-schedule` run (and retries remain), `watch_prs.py` now queues the PR in `meta.json` so the next hourly poll retries it even while paused or outside the active schedule.
+
 ## [1.3.0] - 2026-12-29
 
 ### Added
