@@ -23,8 +23,9 @@ from pathlib import Path
 from typing import Any
 
 OPEN_PRS_CACHE_FILENAME = "open-prs-cache.json"
-OPEN_PRS_LIMIT_PER_REPO = 30
+OPEN_PRS_LIMIT_PER_REPO = 100
 OPEN_PRS_SCAN_WORKERS = 6
+EXTRA_PATH = ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin")
 
 WATCHER_DIR = Path(__file__).resolve().parents[1] / "sidecars" / "pr-watcher"
 if str(WATCHER_DIR) not in sys.path:
@@ -274,6 +275,7 @@ def get_snapshot(
     config_env_path: Path | None = None,
     agy_config_path: Path | None = None,
     state_dir: Path | None = None,
+    include_remote_text: bool = True,
 ) -> dict[str, Any]:
     """Return masked settings, their sources, and tracked PR state entries."""
     env_path = config_env_path if config_env_path is not None else notify.CONFIG_ENV_PATH
@@ -308,20 +310,44 @@ def get_snapshot(
         queued_prs=queued_prs,
     )
     watched_list = [r.strip() for r in settings.get("WATCHED_REPOS", "").split(",") if r.strip()]
+    watched_set = {r.lower() for r in watched_list}
     open_cache = _load_open_prs_cache(resolved_state_dir)
     cache_host = str(open_cache.get("host") or "").lower()
     active_host = str(settings.get("GITHUB_HOST", "github.com") or "github.com").lower()
-    open_prs_scanned_at = watch_prs._safe_int(open_cache.get("scanned_at"), 0) if cache_host == active_host else 0
-    raw_open_prs = open_cache.get("prs") if (cache_host == active_host and isinstance(open_cache.get("prs"), list)) else []
+    same_host = cache_host == active_host
+    open_prs_scanned_at = watch_prs._safe_int(open_cache.get("scanned_at"), 0) if same_host else 0
+    raw_open_prs = open_cache.get("prs") if (same_host and isinstance(open_cache.get("prs"), list)) else []
     raw_open_errors = (
-        open_cache.get("errors") if (cache_host == active_host and isinstance(open_cache.get("errors"), list)) else []
+        open_cache.get("errors") if (same_host and isinstance(open_cache.get("errors"), list)) else []
     )
+    raw_truncated = (
+        open_cache.get("truncated_repos")
+        if (same_host and isinstance(open_cache.get("truncated_repos"), list))
+        else []
+    )
+    open_prs_truncated = [
+        str(r) for r in raw_truncated if isinstance(r, str) and (not watched_set or r.lower() in watched_set)
+    ]
+    if include_remote_text:
+        open_errors_out = [
+            {"repo": str(e.get("repo", "")), "error": str(e.get("error", ""))}
+            for e in raw_open_errors
+            if isinstance(e, dict)
+        ]
+    else:
+        open_errors_out = [
+            {"repo": str(e.get("repo", ""))}
+            for e in raw_open_errors
+            if isinstance(e, dict) and e.get("repo")
+        ]
     enriched_open_prs = _enrich_open_prs(
         raw_open_prs,
         state_entries,
         watched_repos=watched_list,
         queued_prs=queued_prs,
         github_host=settings.get("GITHUB_HOST", "github.com"),
+        scanned_at=open_prs_scanned_at,
+        include_remote_text=include_remote_text,
     )
     unified_entries = _merge_dashboard_entries(enriched_open_prs, state_entries)
     dashboard_summary = build_dashboard_summary(unified_entries, watched_repos=watched_list)
@@ -347,7 +373,8 @@ def get_snapshot(
         "tracked_prs": state_entries,
         "open_prs": enriched_open_prs,
         "open_prs_scanned_at": open_prs_scanned_at,
-        "open_prs_errors": raw_open_errors,
+        "open_prs_errors": open_errors_out,
+        "open_prs_truncated": open_prs_truncated,
         "dashboard_summary": dashboard_summary,
         "schedule_status": schedule_status,
         "manual_run_queued": manual_run_queued,
@@ -420,16 +447,29 @@ def _save_open_prs_cache(state_dir: Path, payload: dict[str, Any]) -> None:
         raise
 
 
+def _gh_env(github_host: str = "") -> dict[str, str]:
+    env = dict(os.environ)
+    dirs = [d for d in env.get("PATH", "").split(os.pathsep) if d]
+    dirs += [d for d in (*EXTRA_PATH, str(Path.home() / ".local" / "bin")) if d not in dirs]
+    env["PATH"] = os.pathsep.join(dirs)
+    if github_host and github_host != "github.com":
+        env["GH_HOST"] = github_host
+    return env
+
+
+def _find_gh(env: dict[str, str] | None = None) -> str | None:
+    search_path = env.get("PATH") if isinstance(env, dict) else _gh_env().get("PATH")
+    return shutil.which("gh", path=search_path)
+
+
 def _resolve_current_gh_user(github_host: str, configured_username: str, timeout_seconds: int) -> str:
     clean_cfg = configured_username.strip().lstrip("@")
     if clean_cfg and not notify._is_unset_sentinel("GITHUB_USERNAME", clean_cfg):
         return clean_cfg
-    gh = shutil.which("gh")
+    env = _gh_env(github_host)
+    gh = _find_gh(env)
     if not gh:
         return ""
-    env = os.environ.copy()
-    if github_host and github_host != "github.com":
-        env["GH_HOST"] = github_host
     try:
         proc = subprocess.run(
             [gh, "api", "user", "--jq", ".login"],
@@ -450,6 +490,53 @@ def _resolve_current_gh_user(github_host: str, configured_username: str, timeout
     return ""
 
 
+def _fetch_requested_pr_numbers(
+    gh: str,
+    clean_host: str,
+    clean_repo: str,
+    env: dict[str, str],
+    timeout_seconds: int,
+) -> set[int]:
+    cmd = [
+        gh,
+        "pr",
+        "list",
+        "--repo",
+        f"{clean_host}/{clean_repo}",
+        "--state",
+        "open",
+        "--search",
+        "review-requested:@me",
+        "--limit",
+        str(OPEN_PRS_LIMIT_PER_REPO),
+        "--json",
+        "number",
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=min(max(timeout_seconds, 5), 30),
+        )
+        if proc.returncode != 0:
+            return set()
+        raw = json.loads(proc.stdout or "[]")
+        if not isinstance(raw, list):
+            return set()
+        return {
+            watch_prs._safe_int(entry.get("number"), 0)
+            for entry in raw
+            if isinstance(entry, dict) and watch_prs._safe_int(entry.get("number"), 0) > 0
+        }
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return set()
+
+
 def _fetch_repo_open_prs(
     gh: str,
     github_host: str,
@@ -457,12 +544,11 @@ def _fetch_repo_open_prs(
     *,
     current_user: str,
     timeout_seconds: int,
-) -> tuple[str, list[dict[str, Any]], str]:
+    scan_ts: int = 0,
+) -> tuple[str, list[dict[str, Any]], str, bool]:
     clean_host = validators.validate_github_host(github_host or "github.com")
     clean_repo = validators.validate_repo(repo)
-    env = os.environ.copy()
-    if clean_host != "github.com":
-        env["GH_HOST"] = clean_host
+    env = _gh_env(clean_host)
     cmd = [
         gh,
         "pr",
@@ -488,20 +574,39 @@ def _fetch_repo_open_prs(
             timeout=min(max(timeout_seconds, 5), 30),
         )
     except subprocess.TimeoutExpired:
-        return clean_repo, [], f"Timed out listing open PRs for {clean_repo}."
+        return clean_repo, [], f"Timed out listing open PRs for {clean_repo}.", False
     except OSError as exc:
-        return clean_repo, [], f"Could not run gh for {clean_repo}: {exc}"
+        return clean_repo, [], f"Could not run gh for {clean_repo}: {exc}", False
     if proc.returncode != 0:
         err_text = _clean_display_text(proc.stderr or f"gh exited {proc.returncode}", limit=200)
-        return clean_repo, [], err_text
+        return clean_repo, [], err_text, False
     try:
         raw_list = json.loads(proc.stdout or "[]")
     except (json.JSONDecodeError, ValueError):
-        return clean_repo, [], f"Invalid JSON returned for {clean_repo}."
+        return clean_repo, [], f"Invalid JSON returned for {clean_repo}.", False
     if not isinstance(raw_list, list):
-        return clean_repo, [], f"Unexpected response format for {clean_repo}."
+        return clean_repo, [], f"Unexpected response format for {clean_repo}.", False
 
+    truncated = len(raw_list) >= OPEN_PRS_LIMIT_PER_REPO
     user_lower = current_user.lower()
+    needs_team_lookup = False
+    for pr in raw_list:
+        if not isinstance(pr, dict):
+            continue
+        rr_raw = pr.get("reviewRequests") if isinstance(pr.get("reviewRequests"), list) else []
+        for req in rr_raw:
+            if not isinstance(req, dict):
+                continue
+            if not req.get("login") and (req.get("name") or req.get("slug")):
+                needs_team_lookup = True
+                break
+        if needs_team_lookup:
+            break
+    team_requested_nums: set[int] = set()
+    if raw_list and (needs_team_lookup or not user_lower):
+        team_requested_nums = _fetch_requested_pr_numbers(gh, clean_host, clean_repo, env, timeout_seconds)
+
+    effective_ts = scan_ts or int(time.time())
     items: list[dict[str, Any]] = []
     for pr in raw_list:
         if not isinstance(pr, dict):
@@ -513,14 +618,14 @@ def _fetch_repo_open_prs(
         author = _clean_display_text(author_obj.get("login", "") if isinstance(author_obj, dict) else "", limit=80)
         rr_raw = pr.get("reviewRequests") if isinstance(pr.get("reviewRequests"), list) else []
         review_requests: list[str] = []
-        requested_me = False
+        requested_me = number in team_requested_nums
         for req in rr_raw:
             if not isinstance(req, dict):
                 continue
-            login = _clean_display_text(req.get("login") or req.get("name") or "", limit=80)
-            if login:
-                review_requests.append(login)
-                if user_lower and login.lower() == user_lower:
+            label = _clean_display_text(req.get("login") or req.get("slug") or req.get("name") or "", limit=80)
+            if label:
+                review_requests.append(label)
+                if user_lower and label.lower() == user_lower:
                     requested_me = True
         items.append(
             {
@@ -534,13 +639,15 @@ def _fetch_repo_open_prs(
                 "is_draft": bool(pr.get("isDraft", False)),
                 "is_cross_repo": bool(pr.get("isCrossRepository", False)),
                 "review_requests": review_requests,
+                "has_reviewers": bool(review_requests),
                 "requested_me": requested_me,
                 "authored_by_me": bool(user_lower and author.lower() == user_lower),
                 "updated_at": _parse_iso_epoch(pr.get("updatedAt", "")),
+                "scanned_at": effective_ts,
                 "pr_state": "OPEN",
             }
         )
-    return clean_repo, items, ""
+    return clean_repo, items, "", truncated
 
 
 def scan_open_prs(
@@ -550,9 +657,9 @@ def scan_open_prs(
     state_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Query GitHub via gh for all open PRs across WATCHED_REPOS and cache the result."""
-    gh = shutil.which("gh")
+    gh = _find_gh()
     if not gh:
-        raise RuntimeError("gh CLI not found on PATH. Install GitHub CLI and run `gh auth login`.")
+        raise RuntimeError("gh CLI not found on PATH (checked Homebrew paths too). Install GitHub CLI and run `gh auth login`.")
 
     env_path = config_env_path if config_env_path is not None else notify.CONFIG_ENV_PATH
     agy_path = agy_config_path if agy_config_path is not None else notify.AGY_CONFIG_PATH
@@ -570,13 +677,15 @@ def scan_open_prs(
         notify.CONFIG_ENV_PATH = orig_env
         notify.AGY_CONFIG_PATH = orig_agy
 
+    now_ts = int(time.time())
     if not watched:
         payload: dict[str, Any] = {
-            "scanned_at": int(time.time()),
+            "scanned_at": now_ts,
             "host": github_host,
             "current_user": "",
             "prs": [],
             "errors": [],
+            "truncated_repos": [],
         }
         _save_open_prs_cache(resolved_dir, payload)
         return payload
@@ -589,9 +698,29 @@ def scan_open_prs(
             seen.add(repo.lower())
             deduped.append(repo)
 
+    prev_cache = _load_open_prs_cache(resolved_dir)
+    prev_by_repo: dict[str, list[dict[str, Any]]] = {}
+    prev_truncated: set[str] = set()
+    if str(prev_cache.get("host") or "").lower() == github_host.lower():
+        prev_scanned_at = watch_prs._safe_int(prev_cache.get("scanned_at"), 0)
+        if isinstance(prev_cache.get("prs"), list):
+            for entry in prev_cache["prs"]:
+                if not isinstance(entry, dict):
+                    continue
+                rname = str(entry.get("repo") or "").lower()
+                if not rname:
+                    continue
+                preserved = dict(entry)
+                if not watch_prs._safe_int(preserved.get("scanned_at"), 0) and prev_scanned_at:
+                    preserved["scanned_at"] = prev_scanned_at
+                prev_by_repo.setdefault(rname, []).append(preserved)
+        if isinstance(prev_cache.get("truncated_repos"), list):
+            prev_truncated = {str(r).lower() for r in prev_cache["truncated_repos"] if isinstance(r, str)}
+
     current_user = _resolve_current_gh_user(github_host, configured_username, gh_timeout)
     all_prs: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
+    truncated_repos: list[str] = []
     max_workers = min(OPEN_PRS_SCAN_WORKERS, max(1, len(deduped)))
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
         futures = [
@@ -602,24 +731,32 @@ def scan_open_prs(
                 repo,
                 current_user=current_user,
                 timeout_seconds=gh_timeout,
+                scan_ts=now_ts,
             )
             for repo in deduped
         ]
         for fut in concurrent.futures.as_completed(futures):
-            repo_name, repo_prs, err = fut.result()
+            repo_name, repo_prs, err, is_truncated = fut.result()
             if err:
                 errors.append({"repo": repo_name, "error": err})
+                all_prs.extend(prev_by_repo.get(repo_name.lower(), []))
+                if repo_name.lower() in prev_truncated:
+                    truncated_repos.append(repo_name)
             else:
                 all_prs.extend(repo_prs)
+                if is_truncated:
+                    truncated_repos.append(repo_name)
 
     all_prs.sort(key=lambda item: (-watch_prs._safe_int(item.get("updated_at"), 0), str(item.get("pr_key", ""))))
     errors.sort(key=lambda item: item["repo"].lower())
+    truncated_repos.sort(key=str.lower)
     payload = {
-        "scanned_at": int(time.time()),
+        "scanned_at": now_ts,
         "host": github_host,
         "current_user": current_user,
         "prs": all_prs,
         "errors": errors,
+        "truncated_repos": truncated_repos,
     }
     _save_open_prs_cache(resolved_dir, payload)
     return payload
@@ -632,6 +769,8 @@ def _enrich_open_prs(
     watched_repos: list[str],
     queued_prs: list[str],
     github_host: str,
+    scanned_at: int = 0,
+    include_remote_text: bool = True,
 ) -> list[dict[str, Any]]:
     watched_set = {r.lower() for r in watched_repos if r}
     queued_set = {q.lower() for q in queued_prs}
@@ -648,34 +787,75 @@ def _enrich_open_prs(
             continue
         pr_key = f"{repo}#{number}"
         st_item = state_by_key.get(pr_key.lower())
+        item_scanned_at = watch_prs._safe_int(raw.get("scanned_at"), 0) or scanned_at
+
+        # Prefer a newer CLOSED/MERGED lifecycle state from state.json over an older scan.
+        if st_item is not None:
+            st_lifecycle = str(st_item.get("pr_state") or "OPEN").upper()
+            if st_lifecycle in ("CLOSED", "MERGED"):
+                closed_ts = max(
+                    watch_prs._safe_int(st_item.get("closed_at"), 0),
+                    watch_prs._safe_int(st_item.get("updated_at"), 0),
+                )
+                if closed_ts >= item_scanned_at and closed_ts > 0:
+                    continue
+
         rr_raw = raw.get("review_requests")
         review_requests = [str(r) for r in rr_raw if isinstance(r, str)] if isinstance(rr_raw, list) else []
-        enriched.append(
-            {
-                "pr_key": pr_key,
-                "repo": repo,
-                "number": number,
-                "title": _clean_display_text(raw.get("title", ""), limit=200),
-                "url": _safe_pr_url(github_host, repo, number),
-                "author": _clean_display_text(raw.get("author", ""), limit=80),
-                "head_sha": _clean_display_text(raw.get("head_sha", ""), limit=64),
-                "is_draft": bool(raw.get("is_draft", False)),
-                "is_cross_repo": bool(raw.get("is_cross_repo", False)),
-                "review_requests": review_requests,
-                "requested_me": bool(raw.get("requested_me", False)),
-                "authored_by_me": bool(raw.get("authored_by_me", False)),
-                "pr_state": "OPEN",
-                "status": str(st_item.get("status", "")) if st_item else "",
-                "attempts": watch_prs._safe_int(st_item.get("attempts"), 0) if st_item else 0,
-                "updated_at": watch_prs._safe_int(raw.get("updated_at"), 0)
-                or (watch_prs._safe_int(st_item.get("updated_at"), 0) if st_item else 0),
-                "state_updated_at": watch_prs._safe_int(st_item.get("updated_at"), 0) if st_item else 0,
-                "error": str(st_item.get("error", ""))[:240] if st_item else "",
-                "gave_up": bool(st_item.get("gave_up", False)) if st_item else False,
-                "queued": pr_key.lower() in queued_set,
-                "tracked": st_item is not None,
-            }
-        )
+        has_reviewers = bool(raw.get("has_reviewers", bool(review_requests)))
+        raw_sha = _clean_display_text(raw.get("head_sha", ""), limit=64)
+
+        status = ""
+        stale_review = False
+        last_reviewed_sha = ""
+        last_review_status = ""
+        attempts = 0
+        error_text = ""
+        gave_up = False
+        state_updated_at = 0
+        if st_item is not None:
+            st_status = str(st_item.get("status", ""))
+            st_sha = _clean_display_text(st_item.get("head_sha", ""), limit=64)
+            state_updated_at = watch_prs._safe_int(st_item.get("updated_at"), 0)
+            if st_status and raw_sha and st_sha and raw_sha.lower() != st_sha.lower():
+                stale_review = True
+                last_reviewed_sha = st_sha
+                last_review_status = st_status
+            else:
+                status = st_status
+                attempts = watch_prs._safe_int(st_item.get("attempts"), 0)
+                error_text = str(st_item.get("error", ""))[:240]
+                gave_up = bool(st_item.get("gave_up", False))
+
+        entry: dict[str, Any] = {
+            "pr_key": pr_key,
+            "repo": repo,
+            "number": number,
+            "url": _safe_pr_url(github_host, repo, number),
+            "head_sha": raw_sha,
+            "is_draft": bool(raw.get("is_draft", False)),
+            "is_cross_repo": bool(raw.get("is_cross_repo", False)),
+            "has_reviewers": has_reviewers,
+            "requested_me": bool(raw.get("requested_me", False)),
+            "authored_by_me": bool(raw.get("authored_by_me", False)),
+            "pr_state": "OPEN",
+            "status": status,
+            "stale_review": stale_review,
+            "last_reviewed_sha": last_reviewed_sha,
+            "last_review_status": last_review_status,
+            "attempts": attempts,
+            "updated_at": watch_prs._safe_int(raw.get("updated_at"), 0) or state_updated_at,
+            "state_updated_at": state_updated_at,
+            "error": error_text,
+            "gave_up": gave_up,
+            "queued": pr_key.lower() in queued_set,
+            "tracked": st_item is not None,
+        }
+        if include_remote_text:
+            entry["title"] = _clean_display_text(raw.get("title", ""), limit=200)
+            entry["author"] = _clean_display_text(raw.get("author", ""), limit=80)
+            entry["review_requests"] = review_requests
+        enriched.append(entry)
     enriched.sort(key=lambda item: (-watch_prs._safe_int(item.get("updated_at"), 0), item["pr_key"]))
     return enriched
 
@@ -1141,9 +1321,19 @@ def format_snapshot_text(snap: dict[str, Any]) -> str:
         lines.append("")
         lines.append(f"Open PRs on GitHub ({len(open_prs)}):")
         for item in open_prs[:15]:
-            tag = "review requested" if item.get("requested_me") else ("your PR" if item.get("authored_by_me") else "no reviewer")
-            status_label = item.get("status") or "not reviewed"
-            lines.append(f"- {item['pr_key']} [{status_label}, {tag}] {item.get('title', '')}")
+            if item.get("requested_me"):
+                tag = "review requested"
+            elif item.get("authored_by_me"):
+                tag = "your PR"
+            elif item.get("has_reviewers"):
+                tag = "reviewer assigned"
+            else:
+                tag = "no reviewer"
+            if item.get("stale_review"):
+                status_label = "new commits since review"
+            else:
+                status_label = item.get("status") or "not reviewed"
+            lines.append(f"- {item['pr_key']} [{status_label}, {tag}]")
     return "\n".join(lines)
 
 

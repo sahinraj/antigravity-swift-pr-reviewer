@@ -91,6 +91,12 @@ TOOLS: list[dict[str, Any]] = [
         "_meta": _APP_AND_MODEL_META,
     },
     {
+        "name": "get_dashboard_snapshot",
+        "description": "Read effective settings and dashboard PR entries for the interactive panel.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "_meta": _APP_ONLY_META,
+    },
+    {
         "name": "update_settings",
         "description": "Validate and save one or more live setting overrides to config.env (mode 600).",
         "inputSchema": {
@@ -213,6 +219,10 @@ def handle_tool_call(name: str, arguments: dict[str, Any] | None) -> dict[str, A
     args = arguments if isinstance(arguments, dict) else {}
     try:
         if name in ("open_settings", "get_settings"):
+            snap = pr_config.get_snapshot(include_remote_text=False)
+            return _tool_result(pr_config.format_snapshot_text(snap), snap)
+
+        if name == "get_dashboard_snapshot":
             snap = pr_config.get_snapshot()
             return _tool_result(pr_config.format_snapshot_text(snap), snap)
 

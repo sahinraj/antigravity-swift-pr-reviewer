@@ -717,11 +717,178 @@ class PrConfigTests(unittest.TestCase):
         for token in (
             'id="scanOpenPrsBtn"',
             'callTool("scan_open_prs"',
+            'callTool("get_dashboard_snapshot"',
             'data-filter="requested"',
             'id="scanErrorsWrap"',
             "mergeDashboardPrs(",
+            "new commits since review",
+            "reviewer assigned",
+            "Limit reached (100 open PRs)",
+            "lastScanError",
         ):
             self.assertIn(token, html)
+
+    def test_open_prs_review_fixes_and_model_redaction(self) -> None:
+        self.assertEqual(pr_config.OPEN_PRS_LIMIT_PER_REPO, 100)
+        self.config_env.write_text(
+            'WATCHED_REPOS="acme/ios-app,acme/team-repo"\nGITHUB_USERNAME="alice"\n',
+            encoding="utf-8",
+        )
+        secret_title = "SENTINEL_TITLE_XYZ"
+        secret_author = "sentinel-author-xyz"
+        secret_err = "SENTINEL_ERR_XYZ"
+
+        # 1. Stale review (clean at 1111111, newer commit 2222222), team request, other reviewer, and 100-PR limit.
+        full_100 = [
+            {
+                "number": 100 + i,
+                "title": f"{secret_title} {i}" if i == 0 else f"PR {i}",
+                "author": {"login": secret_author if i == 0 else "bob"},
+                "url": f"https://github.com/acme/ios-app/pull/{100 + i}",
+                "headRefOid": "2222222" if i == 0 else f"sha{i:04d}",
+                "isDraft": False,
+                "reviewRequests": [{"login": "carol"}] if i == 0 else [],
+                "updatedAt": "2026-12-30T10:00:00Z",
+                "isCrossRepository": False,
+            }
+            for i in range(100)
+        ]
+        team_pr = [
+            {
+                "number": 55,
+                "title": "Team review PR",
+                "author": {"login": "dave"},
+                "url": "https://github.com/acme/team-repo/pull/55",
+                "headRefOid": "5555555",
+                "isDraft": False,
+                "reviewRequests": [{"name": "ios-core", "slug": "acme/ios-core"}],
+                "updatedAt": "2026-12-30T11:00:00Z",
+                "isCrossRepository": False,
+            }
+        ]
+
+        def fake_scan(cmd: list[str], **_kwargs: object) -> mock.Mock:
+            repo_arg = cmd[cmd.index("--repo") + 1]
+            if "--search" in cmd:
+                if repo_arg.endswith("/acme/team-repo"):
+                    return mock.Mock(returncode=0, stdout=json.dumps([{"number": 55}]), stderr="")
+                return mock.Mock(returncode=0, stdout="[]", stderr="")
+            if repo_arg.endswith("/acme/ios-app"):
+                return mock.Mock(returncode=0, stdout=json.dumps(full_100), stderr="")
+            return mock.Mock(returncode=0, stdout=json.dumps(team_pr), stderr="")
+
+        with mock.patch.object(pr_config, "_find_gh", return_value="/opt/homebrew/bin/gh"), mock.patch.object(
+            pr_config.subprocess, "run", side_effect=fake_scan
+        ):
+            res = pr_config.scan_open_prs(
+                config_env_path=self.config_env,
+                agy_config_path=self.agy_config,
+                state_dir=self.state_dir,
+            )
+
+        # Truncation flag set for acme/ios-app; team request counted as requested_me.
+        self.assertEqual(res["truncated_repos"], ["acme/ios-app"])
+        scan_by_key = {p["pr_key"]: p for p in res["prs"]}
+        self.assertTrue(scan_by_key["acme/ios-app#100"]["has_reviewers"])
+        self.assertFalse(scan_by_key["acme/ios-app#100"]["requested_me"])
+        self.assertTrue(scan_by_key["acme/team-repo#55"]["requested_me"])
+
+        # Seed clean review for #100 at older commit 1111111 and MERGED state newer than scan for #101.
+        newer_ts = res["scanned_at"] + 10
+        (self.state_dir / "state.json").write_text(
+            json.dumps(
+                {
+                    "acme/ios-app#100": {
+                        "head_sha": "1111111",
+                        "status": "clean",
+                        "pr_state": "OPEN",
+                        "attempts": 1,
+                        "updated_at": res["scanned_at"] - 10,
+                    },
+                    "acme/ios-app#101": {
+                        "head_sha": "sha0001",
+                        "status": "clean",
+                        "pr_state": "MERGED",
+                        "attempts": 1,
+                        "updated_at": newer_ts,
+                        "closed_at": newer_ts,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # Verify stale review and merged precedence in full snapshot.
+        full_snap = self._snapshot()
+        self.assertEqual(full_snap["open_prs_truncated"], ["acme/ios-app"])
+        open_by_key = {p["pr_key"]: p for p in full_snap["open_prs"]}
+        self.assertNotIn("acme/ios-app#101", open_by_key)
+        pr100 = open_by_key["acme/ios-app#100"]
+        self.assertTrue(pr100["stale_review"])
+        self.assertEqual(pr100["status"], "")
+        self.assertEqual(pr100["last_reviewed_sha"], "1111111")
+        self.assertEqual(pr100["last_review_status"], "clean")
+        self.assertEqual(full_snap["dashboard_summary"]["clean"], 0)
+        self.assertEqual(full_snap["dashboard_summary"]["requested"], 1)
+        self.assertEqual(full_snap["dashboard_summary"]["closed_merged"], 1)
+
+        # 5. Offline/failing scan keeps previous entries for the failed repo and records error.
+        def fake_offline(_cmd: list[str], **_kwargs: object) -> mock.Mock:
+            return mock.Mock(returncode=1, stdout="", stderr=secret_err)
+
+        with mock.patch.object(pr_config, "_find_gh", return_value="/opt/homebrew/bin/gh"), mock.patch.object(
+            pr_config.subprocess, "run", side_effect=fake_offline
+        ):
+            res_offline = pr_config.scan_open_prs(
+                config_env_path=self.config_env,
+                agy_config_path=self.agy_config,
+                state_dir=self.state_dir,
+            )
+        self.assertEqual(len(res_offline["errors"]), 2)
+        self.assertTrue(any(p["pr_key"] == "acme/team-repo#55" for p in res_offline["prs"]))
+        self.assertIn("acme/ios-app", res_offline["truncated_repos"])
+
+        # 6. _gh_env includes Homebrew directories even when PATH is minimal.
+        with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}, clear=True):
+            env = pr_config._gh_env("ghe.corp.com")
+            self.assertIn("/opt/homebrew/bin", env["PATH"])
+            self.assertIn("/usr/local/bin", env["PATH"])
+            self.assertEqual(env["GH_HOST"], "ghe.corp.com")
+
+        # Item 2: Neither titles, authors, nor remote errors appear in format_snapshot_text(), get_settings, or open_settings.
+        text = pr_config.format_snapshot_text(self._snapshot())
+        self.assertNotIn(secret_title, text)
+        self.assertNotIn(secret_author, text)
+        self.assertNotIn(secret_err, text)
+        self.assertIn("acme/ios-app#100 [new commits since review, reviewer assigned]", text)
+
+        with mock.patch.object(pr_mcp.pr_config, "notify", pr_config.notify), mock.patch.dict(
+            os.environ, {}, clear=False
+        ):
+            orig_get = pr_mcp.pr_config.get_snapshot
+
+            def bound_get(include_remote_text: bool = True) -> dict[str, object]:
+                return orig_get(
+                    config_env_path=self.config_env,
+                    agy_config_path=self.agy_config,
+                    state_dir=self.state_dir,
+                    include_remote_text=include_remote_text,
+                )
+
+            with mock.patch.object(pr_mcp.pr_config, "get_snapshot", side_effect=bound_get):
+                for tool_name in ("get_settings", "open_settings"):
+                    out = pr_mcp.handle_tool_call(tool_name, {})
+                    raw_out = json.dumps(out)
+                    self.assertNotIn(secret_title, raw_out)
+                    self.assertNotIn(secret_author, raw_out)
+                    self.assertNotIn(secret_err, raw_out)
+
+                dash_tool = next(t for t in pr_mcp.TOOLS if t["name"] == "get_dashboard_snapshot")
+                self.assertEqual(dash_tool["_meta"]["ui"]["visibility"], ["app"])
+                dash_out = pr_mcp.handle_tool_call("get_dashboard_snapshot", {})
+                dash_json = json.dumps(dash_out["structuredContent"])
+                self.assertIn(secret_title, dash_json)
+                self.assertIn(secret_author, dash_json)
 
 
 if __name__ == "__main__":

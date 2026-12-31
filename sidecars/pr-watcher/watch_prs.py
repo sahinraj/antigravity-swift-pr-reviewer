@@ -1742,7 +1742,9 @@ def poll_once(
                             reason += f" Giving up after {attempts} attempts."
                         print(f"[watch_prs] Failed to dispatch {pr_key} ({reason})", file=sys.stderr)
                         _record_failure(state_path, pr_key, head_sha, attempts, reason, gave_up=gave_up)
-                        if not gave_up and (clean_only_pr or ignore_schedule):
+                        if gave_up and pr_key.lower() in queued_lookup:
+                            consumed_prs.append(queued_lookup[pr_key.lower()])
+                        elif not gave_up and (clean_only_pr or ignore_schedule):
                             _enqueue_manual_trigger(meta_path, pr_key)
                             print(f"[watch_prs] Queued {pr_key} for the next hourly poll.", file=sys.stderr)
                         _notify_failure(cfg, repo, pr, reason)
