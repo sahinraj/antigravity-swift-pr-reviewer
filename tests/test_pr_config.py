@@ -570,6 +570,27 @@ class PrConfigTests(unittest.TestCase):
             snap_live = self._snapshot()
             self.assertEqual(snap_live["run_now_available"], "sidecar")
 
+        # Relative ANTIGRAVITY_AGENTAPI_EXE must resolve to an absolute runnable path even when '.' is not on PATH.
+        rel_dir = self.base / "rel_bin"
+        rel_dir.mkdir()
+        rel_exe = rel_dir / "agentapi"
+        marker = self.base / "rel_invoked.txt"
+        rel_exe.write_text(f'#!/bin/sh\nprintf "%s" "$1:$2" > "{marker}"\n', encoding="utf-8")
+        rel_exe.chmod(0o755)
+        prev_cwd = os.getcwd()
+        try:
+            os.chdir(rel_dir)
+            with mock.patch.dict(
+                os.environ,
+                {"ANTIGRAVITY_AGENTAPI_EXE": "./agentapi", "PATH": "/usr/bin:/bin"},
+                clear=True,
+            ):
+                self.assertEqual(pr_config.watch_prs.find_agentapi(), os.path.join(os.getcwd(), "agentapi"))
+                self.assertEqual(pr_config.watch_prs.invoke_sidecar_agent("hello"), 0)
+        finally:
+            os.chdir(prev_cwd)
+        self.assertEqual(marker.read_text(encoding="utf-8"), "new-conversation:hello")
+
         with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
             pr_config.watch_prs.shutil, "which", return_value=None
         ):

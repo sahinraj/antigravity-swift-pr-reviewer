@@ -993,9 +993,10 @@ def find_agentapi() -> str | None:
         return found
     env_exe = os.environ.get("ANTIGRAVITY_AGENTAPI_EXE", "").strip()
     if env_exe:
-        exe_path = Path(env_exe)
+        abs_exe = os.path.abspath(env_exe)
+        exe_path = Path(abs_exe)
         if exe_path.is_file() and os.access(exe_path, os.X_OK):
-            return str(exe_path)
+            return abs_exe
     return None
 
 
