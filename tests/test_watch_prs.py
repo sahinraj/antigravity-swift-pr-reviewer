@@ -1978,6 +1978,117 @@ wait
             mocked_agent.assert_not_called()
             mocked_notify.assert_not_called()
 
+    def test_build_review_prompt_requires_inline_comments(self) -> None:
+        sha = "abc123def456abc123def456abc123def456abcd"
+        pr = {
+            "number": 88,
+            "state": "OPEN",
+            "isDraft": False,
+            "headRefOid": sha,
+            "title": "Inline comments prompt check",
+            "author": {"login": "alice"},
+            "baseRefName": "main",
+            "headRefName": "feat/88",
+            "url": "https://github.com/acme/ios-app/pull/88",
+            "isCrossRepository": False,
+        }
+        prompt = watch_prs.build_review_prompt("acme/ios-app", pr, self.cfg)
+        self.assertIn(f'"commit_id": "{sha}"', prompt)
+        self.assertIn('"comments":', prompt)
+        self.assertIn('"side": "RIGHT"', prompt)
+        self.assertIn("start_line", prompt)
+        self.assertIn("```suggestion", prompt)
+        self.assertIn("HTTP 422", prompt)
+
+    def test_sidecar_tick_hourly_idle_and_fast_manual_triggers(self) -> None:
+        meta_path = self.cfg.data_dir / "meta.json"
+        lock_path = self.cfg.data_dir / "review.lock"
+        base_now = 1_800_000_000.0
+        pr = {
+            "number": 55,
+            "state": "OPEN",
+            "isDraft": False,
+            "headRefOid": "5555555555555555555555555555555555555555",
+            "title": "Fast trigger PR",
+            "author": {"login": "bob"},
+            "baseRefName": "main",
+            "headRefName": "feat/55",
+            "url": "https://github.com/acme/ios-app/pull/55",
+            "isCrossRepository": False,
+        }
+
+        # 1. Idle tick (< 1h since last scheduled poll) performs zero GitHub calls.
+        watch_prs.save_meta(meta_path, {"last_scheduled_poll_at": int(base_now - 600)})
+        with mock.patch.object(watch_prs, "fetch_review_requests") as mocked_all, mock.patch.object(
+            watch_prs, "fetch_pr_status"
+        ) as mocked_one:
+            self.assertEqual(watch_prs.run_sidecar_tick(self.cfg, now=base_now), 0)
+            mocked_all.assert_not_called()
+            mocked_one.assert_not_called()
+
+        # 2. Queued Review now runs ONLY that PR right away without scanning all repos or resetting hourly timer.
+        watch_prs._enqueue_manual_trigger(meta_path, "acme/ios-app#55")
+        with mock.patch.object(watch_prs, "fetch_review_requests") as mocked_all, mock.patch.object(
+            watch_prs, "fetch_pr_status", return_value=pr
+        ) as mocked_one, mock.patch.object(
+            watch_prs, "invoke_sidecar_agent", return_value=0
+        ) as mocked_agent, mock.patch.object(watch_prs, "dispatch", return_value={"macos": True}):
+            self.assertEqual(watch_prs.run_sidecar_tick(self.cfg, now=base_now), 0)
+            mocked_all.assert_not_called()
+            mocked_one.assert_called_once()
+            mocked_agent.assert_called_once()
+        meta_after = watch_prs.load_meta(meta_path)
+        self.assertNotIn("force_review_prs", meta_after)
+        self.assertEqual(meta_after.get("last_scheduled_poll_at"), int(base_now - 600))
+        watch_prs.release_lock(lock_path, force=True)
+        watch_prs.mark_reviewed(self.cfg.data_dir, "acme/ios-app#55", pr["headRefOid"], "clean")
+
+        # 3. Failed queued dispatch sets retry backoff; next tick skips; fresh Review now clears backoff.
+        watch_prs._enqueue_manual_trigger(meta_path, "acme/ios-app#55")
+        with mock.patch.object(watch_prs, "fetch_pr_status", return_value=pr), mock.patch.object(
+            watch_prs, "invoke_sidecar_agent", return_value=1
+        ) as mocked_agent, mock.patch.object(watch_prs, "dispatch", return_value={"macos": True}):
+            self.assertEqual(watch_prs.run_sidecar_tick(self.cfg, now=base_now + 60), 0)
+            mocked_agent.assert_called_once()
+        meta_backoff = watch_prs.load_meta(meta_path)
+        self.assertGreater(meta_backoff.get("manual_trigger_backoff_until", 0), base_now + 60)
+        watch_prs.release_lock(lock_path, force=True)
+
+        with mock.patch.object(watch_prs, "fetch_pr_status") as mocked_one:
+            self.assertEqual(watch_prs.run_sidecar_tick(self.cfg, now=base_now + 120), 0)
+            mocked_one.assert_not_called()
+
+        watch_prs._enqueue_manual_trigger(meta_path, "acme/ios-app#55")
+        self.assertNotIn("manual_trigger_backoff_until", watch_prs.load_meta(meta_path))
+
+        # 4. manual_run_requested_at (< 1h) runs full scan right away and updates last_scheduled_poll_at.
+        watch_prs.save_meta(
+            meta_path,
+            {"last_scheduled_poll_at": int(base_now - 600), "manual_run_requested_at": int(base_now)},
+        )
+        with mock.patch.object(watch_prs, "fetch_review_requests", return_value=[]) as mocked_all, mock.patch.object(
+            watch_prs, "fetch_pr_status", return_value=None
+        ), mock.patch.object(watch_prs, "dispatch", return_value={"macos": True}):
+            self.assertEqual(watch_prs.run_sidecar_tick(self.cfg, now=base_now + 180), 0)
+            mocked_all.assert_called_once()
+        meta_manual = watch_prs.load_meta(meta_path)
+        self.assertNotIn("manual_run_requested_at", meta_manual)
+        self.assertEqual(meta_manual.get("last_scheduled_poll_at"), int(base_now + 180))
+
+        # 5. >= 1h elapsed: skipped silently when paused, runs when active.
+        paused_cfg = watch_prs.Config(**{**self.cfg.__dict__, "reviewer_paused": True})
+        due_now = base_now + 180 + watch_prs.SCHEDULED_POLL_INTERVAL_SECONDS
+        with mock.patch.object(watch_prs, "fetch_review_requests") as mocked_all:
+            self.assertEqual(watch_prs.run_sidecar_tick(paused_cfg, now=due_now), 0)
+            mocked_all.assert_not_called()
+
+        with mock.patch.object(watch_prs, "fetch_review_requests", return_value=[]) as mocked_all, mock.patch.object(
+            watch_prs, "fetch_pr_status", return_value=None
+        ):
+            self.assertEqual(watch_prs.run_sidecar_tick(self.cfg, now=due_now), 0)
+            mocked_all.assert_called_once()
+        self.assertEqual(watch_prs.load_meta(meta_path).get("last_scheduled_poll_at"), int(due_now))
+
 
 if __name__ == "__main__":
     unittest.main()

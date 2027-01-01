@@ -84,15 +84,26 @@ Always include a **Coverage** line in the top-level review body stating exact co
 If any file could not be inspected (e.g., binary asset, unreadable/huge generated file), list it explicitly and state why.
 
 ## Step 6: Publish According to `REVIEW_MODE`
-Use the bundled `GITHUB_SCRIPT` (`scripts/pr-github.py`) with literal paths — it reads `REVIEW_MODE` from settings itself, restricts payload files to `<CACHE_ROOT>`, and allows only pending drafts or `COMMENT` reviews:
+Use the bundled `GITHUB_SCRIPT` (`scripts/pr-github.py`) with literal paths — it reads `REVIEW_MODE` from settings itself, restricts payload files to `<CACHE_ROOT>`, and allows only pending drafts or `COMMENT` reviews.
 
-- **`dry-run`**: Save the full Markdown review to `<CACHE_ROOT>/reviews/<REPO_SLUG>-pr-<PR_NUMBER>.md`. Do **not** call GitHub write commands.
+**Post line-specific findings inline by default (for both `draft` and `comment`):**
+- Always set `"commit_id": "<HEAD_SHA>"` in the payload JSON.
+- Put **every** finding tied to a changed line inside `"comments": [...]` — do **not** dump changed-line findings into the top-level `"body"`.
+  - Added or context line: `{"path": "Sources/Foo.swift", "line": 42, "side": "RIGHT", "body": "**[issue]** ..."}`
+  - Multi-line span (same hunk, `start_line < line`): add `"start_line": 38, "start_side": "RIGHT"`
+  - Deleted line: use `"side": "LEFT"` with the line number from the base file
+  - Drop-in fix: include a GitHub ```` ```suggestion ```` block inside the inline comment `body`
+  - Never pass both `position` and `line` on the same comment.
+- Reserve the top-level `"body"` for the brief executive summary, `Coverage: Reviewed X/Y changed files (...)`, build/test/submodule results, cross-file or non-diff-line observations (and minor notes beyond the inline cap), plus optional `cc @<GITHUB_USERNAME>` and `COMMENT_FOOTER`.
+- **Line-anchor fallback:** If `pr-github.py` fails with HTTP 422 because a line is outside the diff hunk, move **only that rejected finding** into the top-level `"body"` (with exact `file:line`) and retry once, keeping all valid inline comments attached to their lines.
+
+- **`dry-run`**: Save the full Markdown review (and optionally the structured `.payload.json` preview) to `<CACHE_ROOT>/reviews/<REPO_SLUG>-pr-<PR_NUMBER>.md`. Do **not** call GitHub write commands.
 - **`draft`**: First inspect existing reviews and inline comments:
   ```bash
   python3 /abs/path/to/plugins/swift-pr-reviewer/scripts/pr-github.py read-reviews <GITHUB_HOST> <REPO> <PR_NUMBER>
   python3 /abs/path/to/plugins/swift-pr-reviewer/scripts/pr-github.py read-review-comments <GITHUB_HOST> <REPO> <PR_NUMBER> <REVIEW_ID>
   ```
-  Write the review payload JSON (`{"body": "...", "comments": [...]}` — omit `event`) to `<CACHE_ROOT>/reviews/<REPO_SLUG>-pr-<PR_NUMBER>.payload.json` (plus a readable `.md` copy).
+  Write the review payload JSON (`{"commit_id": "<HEAD_SHA>", "body": "...", "comments": [{"path": "...", "line": 42, "side": "RIGHT", "body": "..."}]}` — omit `event`) to `<CACHE_ROOT>/reviews/<REPO_SLUG>-pr-<PR_NUMBER>.payload.json` (plus a readable `.md` copy).
   - If you already have a `PENDING` review authored by you, call:
     ```bash
     python3 /abs/path/to/plugins/swift-pr-reviewer/scripts/pr-github.py draft-replace <GITHUB_HOST> <REPO> <PR_NUMBER> <REVIEW_ID> --payload-file <CACHE_ROOT>/reviews/<REPO_SLUG>-pr-<PR_NUMBER>.payload.json
@@ -102,7 +113,7 @@ Use the bundled `GITHUB_SCRIPT` (`scripts/pr-github.py`) with literal paths — 
     ```bash
     python3 /abs/path/to/plugins/swift-pr-reviewer/scripts/pr-github.py draft-create <GITHUB_HOST> <REPO> <PR_NUMBER> --payload-file <CACHE_ROOT>/reviews/<REPO_SLUG>-pr-<PR_NUMBER>.payload.json
     ```
-- **`comment`**: Write the review payload JSON (`{"event": "COMMENT", "body": "...", "comments": [...]}`) to `<CACHE_ROOT>/reviews/<REPO_SLUG>-pr-<PR_NUMBER>.payload.json` and run:
+- **`comment`**: Write the review payload JSON (`{"event": "COMMENT", "commit_id": "<HEAD_SHA>", "body": "...", "comments": [{"path": "...", "line": 42, "side": "RIGHT", "body": "..."}]}`) to `<CACHE_ROOT>/reviews/<REPO_SLUG>-pr-<PR_NUMBER>.payload.json` and run:
   ```bash
   python3 /abs/path/to/plugins/swift-pr-reviewer/scripts/pr-github.py comment <GITHUB_HOST> <REPO> <PR_NUMBER> --payload-file <CACHE_ROOT>/reviews/<REPO_SLUG>-pr-<PR_NUMBER>.payload.json
   ```

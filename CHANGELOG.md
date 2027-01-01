@@ -9,6 +9,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 - **Git's explicit bare repository setting:** `scripts/pr-worktree.sh` stopped with "cannot use bare repository" on machines where git has `safe.bareRepository=explicit`. It now names its mirror with `--git-dir`, so preparing, diffing and cleaning up a PR work with that setting on.
 
+## [1.5.0] - 2027-01-01
+
+### Added
+- **Default inline code comments:** Updated `swift-pr-review` skill, `comment-style-guide.md`, `rules/AGENTS.md`, `agents/swift-pr-reviewer.md`, and the `watch_prs.py` review prompt to set `commit_id` to the PR `HEAD` SHA and post every finding tied to a changed diff line inside `comments[]` (`path`, `line`, `side: "RIGHT"`, optional `start_line`/`start_side`, `"side": "LEFT"` for deleted lines, and GitHub ```` ```suggestion ```` blocks for drop-in fixes). Top-level `body` is reserved for the summary, `Coverage:` line, build/test results, and non-diff-line notes, moving only rejected findings to `body` on HTTP 422 line-anchor errors.
+- **Fast `Review now` / `Run Now` pickup in App mode:** Switched `sidecar.json` to run `watch_prs.py --mode sidecar --sidecar-tick` every minute with zero LLM tokens and zero GitHub calls when idle. Queued **Review now** PRs start within ~1 minute via targeted `only_queued` checks (without scanning every repo), **Run Now** runs a full scan within ~1 minute, failed queued dispatches apply a 10-minute backoff (cleared on a fresh click), and scheduled full scans remain hourly.
+
+### Improved
+- **Clearer queued status copy:** Updated `trigger_run_now()`, `format_snapshot_text()`, `pr-config-ui.html`, and `README.md` to reflect ~1-minute pickup in the Antigravity App and hourly pickup in headless `launchd` mode.
+
 ## [1.4.0] - 2026-12-30
 
 ### Added

@@ -600,15 +600,16 @@ class PrConfigTests(unittest.TestCase):
                 state_dir=self.state_dir,
             )
             self.assertTrue(res_queued["queued"])
+            self.assertIn("~1 minute", res_queued["message"])
             self.assertIn("next hourly poll", res_queued["message"])
             self.assertIn("outside the watcher process", res_queued["message"])
             snap = self._snapshot()
-            self.assertIn("Pending manual run: queued for next hourly poll", pr_config.format_snapshot_text(snap))
+            self.assertIn("Pending manual run: queued (~1 min in App, hourly in headless)", pr_config.format_snapshot_text(snap))
 
         html = pr_mcp.UI_HTML_PATH.read_text(encoding="utf-8")
         self.assertIn('parts.join(" · ")', html)
-        self.assertIn("Manual run queued (runs on next hourly poll)", html)
-        self.assertIn("PRs queued for next poll", html)
+        self.assertIn("Manual run queued (~1 min in App, hourly in headless)", html)
+        self.assertIn("PRs queued (~1 min in App)", html)
         self.assertIn("review-requested:@me", html)
         self.assertIn("runNowBtn.title", html)
 
