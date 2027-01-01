@@ -1251,13 +1251,15 @@ def trigger_run_now(
 
     if clean_key:
         msg = (
-            f"Reset {clean_key} and queued it for the next hourly poll (bypasses pause and schedule once). "
-            "The settings panel runs outside the watcher process, so the scheduler picks it up automatically."
+            f"Reset {clean_key} and queued it for the watcher (bypasses pause and schedule once). "
+            "The settings panel runs outside the watcher process — in the Antigravity App it starts "
+            "within ~1 minute; in headless launchd mode it runs on the next hourly poll."
         )
     else:
         msg = (
-            "Queued a one-time run for the next hourly poll (bypasses pause and schedule once). "
-            "The settings panel runs outside the watcher process, so the scheduler picks it up automatically."
+            "Queued a one-time run for the watcher (bypasses pause and schedule once). "
+            "The settings panel runs outside the watcher process — in the Antigravity App it starts "
+            "within ~1 minute; in headless launchd mode it runs on the next hourly poll."
         )
     return {
         "started": False,
@@ -1297,7 +1299,7 @@ def format_snapshot_text(snap: dict[str, Any]) -> str:
         for warning in sched.get("warnings") or []:
             lines.append(f"Warning: {warning}")
     if snap.get("manual_run_queued"):
-        lines.append("Pending manual run: queued for next hourly poll")
+        lines.append("Pending manual run: queued (~1 min in App, hourly in headless)")
     queued_prs = snap.get("queued_prs") or []
     if queued_prs:
         lines.append(f"Queued PR re-reviews: {', '.join(queued_prs)}")

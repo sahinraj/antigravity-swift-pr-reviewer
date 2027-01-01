@@ -775,18 +775,18 @@
         const parts = [];
         if (st.message) parts.push(st.message);
         if (snap.manual_run_queued) {
-          parts.push("Manual run queued (runs on next hourly poll)");
+          parts.push("Manual run queued (~1 min in App, hourly in headless)");
         }
         const queuedCount = Array.isArray(snap.queued_prs) ? snap.queued_prs.length : 0;
         if (queuedCount > 0) {
-          parts.push(queuedCount + (queuedCount === 1 ? " PR queued for next poll" : " PRs queued for next poll"));
+          parts.push(queuedCount + (queuedCount === 1 ? " PR queued (~1 min in App)" : " PRs queued (~1 min in App)"));
         }
         document.getElementById("scheduleSummary").textContent = parts.join(" · ");
 
         const runNowBtn = document.getElementById("runNowBtn");
         if (runNowBtn) {
           runNowBtn.title = snap.run_now_available === "queued"
-            ? "Queues a one-time run for the next hourly poll (bypasses pause and schedule once)"
+            ? "Queues a one-time run (~1 min in App, or next hourly poll in headless; bypasses pause and schedule once)"
             : "Starts a review check immediately (" + snap.run_now_available + " mode)";
         }
 
