@@ -517,7 +517,7 @@ class InstallerTests(unittest.TestCase):
             check=True,
         )
         mirror_base = subprocess.check_output(
-            ["git", "-C", str(bare_dir), "rev-parse", "refs/remotes/origin/main"], text=True
+            ["git", "--git-dir", str(bare_dir), "rev-parse", "refs/remotes/origin/main"], text=True
         ).strip()
         self.assertEqual(mirror_base, upstream_head)
 
@@ -826,7 +826,7 @@ fi""",
         bare_dir = state_dir / "bare" / "acme__app.git"
         bare_dir.parent.mkdir(parents=True)
         subprocess.run(["git", "clone", "--bare", str(upstream), str(bare_dir)], check=True, capture_output=True)
-        subprocess.run(["git", "-C", str(bare_dir), "update-ref", "refs/remotes/origin/main", base_sha], check=True)
+        subprocess.run(["git", "--git-dir", str(bare_dir), "update-ref", "refs/remotes/origin/main", base_sha], check=True)
 
         wt_env = {
             **self._env(),
