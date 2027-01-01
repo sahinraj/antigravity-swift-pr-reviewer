@@ -60,6 +60,8 @@ DEFAULT_POLL_ERROR_COOLDOWN_SECONDS = 6 * 3600
 CLOSED_RECHECK_WINDOW_SECONDS = 7 * 86400
 REVIEW_REQUEST_LIMIT = 100  # gh defaults to 30
 SIGNAL_POLL_SECONDS = 0.2
+SCHEDULED_POLL_INTERVAL_SECONDS = 3600
+MANUAL_TRIGGER_RETRY_BACKOFF_SECONDS = 600
 UNATTENDED_ENV = "SWIFT_PR_REVIEWER_UNATTENDED"
 
 WEEKDAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
@@ -979,7 +981,7 @@ Execution settings:
 Required steps (use literal paths, no `$(...)`, and never place PR titles/branch names/authors/URLs into commands):
 {heartbeat_line}1. Prepare isolated worktree: `"{worktree_script}" prepare "{clean_host}" "{clean_repo}" "{clean_number}"` (if `gh pr diff` returns HTTP 406 or looks truncated, run `"{worktree_script}" diff "{clean_host}" "{clean_repo}" "{clean_number}"` to write a local diff file)
 {build_step}
-3. Publish according to `REVIEW_MODE` using `python3 "{github_script}"` (`read-reviews`, `read-review-comments`, `draft-create`, `draft-replace`, or `comment`) with payload JSON saved inside `{cfg.cache_root}/reviews/`.
+3. Publish according to `REVIEW_MODE` using `python3 "{github_script}"` (`read-reviews`, `read-review-comments`, `draft-create`, `draft-replace`, or `comment`) with payload JSON saved inside `{cfg.cache_root}/reviews/`. Always set `"commit_id": "{clean_sha}"` and put **every** finding tied to a changed diff line inside `"comments": [{{"path": "...", "line": <int>, "side": "RIGHT", "body": "..."}}]` (use `start_line`/`start_side` for multi-line spans, `"side": "LEFT"` only for deleted lines, and GitHub ```` ```suggestion ```` blocks for drop-in fixes). Reserve the top-level `"body"` for the summary, `Coverage:` line, build/test results, and non-diff-line notes; move only a rejected finding to `"body"` (with exact `file:line`) if GitHub returns HTTP 422 for its line anchor.
 4. Notify the user (script looks up title/URL itself): `python3 "{notify_script}" --host "{clean_host}" --repo "{clean_repo}" --pr "{clean_number}" --status <clean|issues|blocked> --summary "<short plain summary>"`
 5. Clean up the temporary git worktree and per-PR DerivedData: `"{worktree_script}" cleanup "{clean_repo}" "{clean_number}"`
 6. Record completion (REQUIRED — without this call, headless mode treats the run as failed): `python3 "{watcher_script}" --mark-reviewed "{clean_repo}#{clean_number}" --sha "{clean_sha}" --status <clean|issues|blocked> --data-dir "{cfg.data_dir}"{lock_flag}`
@@ -1392,6 +1394,7 @@ def _enqueue_manual_trigger(meta_path: Path, pr_key: str = "") -> None:
             meta["force_review_prs"] = items
         else:
             meta["manual_run_requested_at"] = int(time.time())
+        meta.pop("manual_trigger_backoff_until", None)
         save_meta(meta_path, meta)
 
 
@@ -1471,6 +1474,7 @@ def poll_once(
     dry_run: bool,
     ignore_schedule: bool = False,
     only_pr: str = "",
+    only_queued: bool = False,
 ) -> int:
     if not cfg.watched_repos:
         print("[watch_prs] No WATCHED_REPOS configured. Set WATCHED_REPOS to comma-separated owner/repo values.")
@@ -1505,7 +1509,9 @@ def poll_once(
         for warning in sched.get("warnings") or []:
             print(f"[watch_prs] Warning: {warning}", file=sys.stderr)
         queued_targets = list(queued_prs)
-        if ignore_schedule or manual_run_requested or sched["allowed"]:
+        if only_queued and queued_prs:
+            explicit_targets = list(queued_prs)
+        elif ignore_schedule or manual_run_requested or sched["allowed"]:
             clear_manual_run_after = manual_run_requested
         elif queued_prs:
             explicit_targets = list(queued_prs)
@@ -1746,7 +1752,7 @@ def poll_once(
                             consumed_prs.append(queued_lookup[pr_key.lower()])
                         elif not gave_up and (clean_only_pr or ignore_schedule):
                             _enqueue_manual_trigger(meta_path, pr_key)
-                            print(f"[watch_prs] Queued {pr_key} for the next hourly poll.", file=sys.stderr)
+                            print(f"[watch_prs] Queued {pr_key} for the next watcher cycle.", file=sys.stderr)
                         _notify_failure(cfg, repo, pr, reason)
                 else:
                     if lock_owner:
@@ -1824,6 +1830,90 @@ def poll_once(
             release_lock(lock_path, owner=lock_owner)
 
 
+def _is_lock_held(lock_path: Path, ttl_seconds: int, *, now: float | None = None) -> bool:
+    if not lock_path.is_file():
+        return False
+    info = _read_lock_info(lock_path)
+    if not info:
+        return False
+    current = time.time() if now is None else now
+    acquired_at = _safe_float(info.get("acquired_at"), 0.0)
+    ttl = max(ttl_seconds, _safe_int(info.get("ttl"), 0))
+    return acquired_at > 0 and (current - acquired_at) < ttl
+
+
+def run_sidecar_tick(cfg: Config, *, now: float | None = None) -> int:
+    """Run every minute in sidecar mode: fire queued triggers right away, full polls hourly.
+
+    Idle ticks only read local JSON files (zero GitHub API calls and zero LLM tokens).
+    """
+    if not cfg.watched_repos:
+        return 0
+
+    current = time.time() if now is None else now
+    meta_path = cfg.data_dir / "meta.json"
+    meta = load_meta(meta_path)
+    manual_run_requested, queued_prs = _read_manual_triggers(meta_path)
+    has_manual = manual_run_requested or bool(queued_prs)
+
+    last_scheduled = _safe_float(meta.get("last_scheduled_poll_at"), 0.0)
+    due_for_scheduled = (
+        last_scheduled <= 0
+        or last_scheduled > (current + 60)
+        or (current - last_scheduled) >= SCHEDULED_POLL_INTERVAL_SECONDS
+    )
+    backoff_until = _safe_float(meta.get("manual_trigger_backoff_until"), 0.0)
+    in_backoff = backoff_until > current and backoff_until <= (current + 86400)
+
+    if not due_for_scheduled and (not has_manual or in_backoff):
+        return 0
+
+    sched = evaluate_schedule(
+        paused=cfg.reviewer_paused,
+        days_raw=cfg.schedule_days,
+        start_raw=cfg.schedule_start,
+        end_raw=cfg.schedule_end,
+        tz_name=cfg.schedule_timezone,
+    )
+    # Scheduled full scans honor pause and schedule windows; queued PRs still bypass them once.
+    run_scheduled = due_for_scheduled and bool(sched["allowed"])
+    run_manual = has_manual and not in_backoff
+
+    if not run_scheduled and not run_manual:
+        return 0
+
+    lock_path = cfg.data_dir / "review.lock"
+    if _is_lock_held(lock_path, cfg.lock_ttl_seconds, now=current):
+        return 0
+
+    only_queued = bool(queued_prs) and not manual_run_requested and not run_scheduled
+    rc = poll_once(cfg, mode="sidecar", dry_run=False, only_queued=only_queued)
+
+    finish_time = time.time() if now is None else now
+    after_manual_run, after_queued_prs = _read_manual_triggers(meta_path)
+    with _lock_guard(meta_path):
+        updated = load_meta(meta_path)
+        changed = False
+        if not only_queued and (run_scheduled or (manual_run_requested and not after_manual_run)):
+            updated["last_scheduled_poll_at"] = int(finish_time)
+            changed = True
+        if run_manual:
+            still_pending = (manual_run_requested and after_manual_run) or (
+                bool(queued_prs)
+                and bool(after_queued_prs)
+                and not _is_lock_held(lock_path, cfg.lock_ttl_seconds, now=finish_time)
+            )
+            if still_pending:
+                updated["manual_trigger_backoff_until"] = int(finish_time + MANUAL_TRIGGER_RETRY_BACKOFF_SECONDS)
+                changed = True
+            elif "manual_trigger_backoff_until" in updated:
+                updated.pop("manual_trigger_backoff_until", None)
+                changed = True
+        if changed:
+            save_meta(meta_path, updated)
+    return rc
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Zero-token GitHub PR watcher for Swift PR Auto-Reviewer.")
     parser.add_argument("--mode", choices=["sidecar", "headless"], default="sidecar")
@@ -1831,6 +1921,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--data-dir", default="", help="Override state/lock directory")
     parser.add_argument("--dry-run", action="store_true", help="List PRs that would be reviewed without launching")
     parser.add_argument("--ignore-schedule", action="store_true", help="Run once even if paused or outside schedule")
+    parser.add_argument(
+        "--sidecar-tick",
+        action="store_true",
+        help="Fast zero-token sidecar check: runs queued triggers right away and full polls hourly",
+    )
     parser.add_argument("--only-pr", default="", help="Check and review a single owner/repo#PR immediately")
     parser.add_argument("--mark-reviewed", default="", help="Mark owner/repo#PR as reviewed")
     parser.add_argument("--heartbeat", default="", help="Refresh pending state and lock for owner/repo#PR")
@@ -1866,6 +1961,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(f"[watch_prs] Marked {args.mark_reviewed} @ {args.sha[:7]} as {args.status}")
         return 0
+    if args.sidecar_tick:
+        return run_sidecar_tick(cfg)
     if args.mode == "headless":
         # Unwind normally on SIGTERM while polling so review.lock is released.
         signal.signal(signal.SIGTERM, _exit_on_signal)

@@ -1,14 +1,15 @@
 {
   "display_name": "Swift PR Auto-Reviewer",
-  "description": "Hourly zero-token poll of watched GitHub/GHES repositories for PRs where you are a requested reviewer. Spawns an isolated Principal-level iOS review only when a new PR or commit arrives.",
+  "description": "Zero-token GitHub/GHES PR watcher (hourly scans, ~1-minute pickup for Run Now and Review now). Spawns an isolated Principal-level iOS review only when a new PR, commit, or manual request arrives.",
   "builtin": "schedule",
   "restart_policy": "always",
   "args": [
-    "CRON_TZ=America/Los_Angeles 0 * * * *",
+    "CRON_TZ=America/Los_Angeles * * * * *",
     "python3",
     "watch_prs.py",
     "--mode",
-    "sidecar"
+    "sidecar",
+    "--sidecar-tick"
   ],
   "arguments": [
     {

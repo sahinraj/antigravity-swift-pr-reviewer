@@ -19,6 +19,28 @@ Use consistent, scannable prefixes so authors know immediately what blocks merge
 3. **Concrete fix**: Provide a short Swift snippet or GitHub ```` ```suggestion ```` block when straightforward.
 4. **Tone check**: Replace commands ("Change this to…") with collaborative framing ("Could we…", "One risk here is…", "Consider…").
 
+## Where Findings Go (Inline First)
+- Anchor every finding tied to a changed diff line inside `comments[]` with `commit_id` set to the PR `HEAD` SHA, plus `path`, `line`, and `side` (`"RIGHT"` for added/context lines, `"LEFT"` for deleted lines; add `start_line`/`start_side` for multi-line spans in the same hunk).
+- Use GitHub ```` ```suggestion ```` blocks inside the inline comment `body` whenever there is a drop-in single- or multi-line fix.
+- Keep the top-level review `body` focused on the summary, `Coverage:` line, build/test/submodule results, and cross-file or non-diff-line notes. Only move a finding from `comments[]` into `body` if GitHub rejects its line anchor (HTTP 422).
+
+```json
+{
+  "event": "COMMENT",
+  "commit_id": "<HEAD_SHA>",
+  "body": "Summary + Coverage + build/test results...",
+  "comments": [
+    {
+      "path": "Sources/Profile/ProfileStore.swift",
+      "line": 42,
+      "side": "RIGHT",
+      "body": "**[issue]** Mutating `cachedUser` after `await` without actor isolation can race.\n\n```suggestion\n@MainActor\nfunc fetchProfile() async throws {\n```"
+    }
+  ]
+}
+```
+*(Omit `"event"` when creating or replacing a `draft` review.)*
+
 ## Example Comments
 
 ### Good (Concurrency)
