@@ -96,9 +96,10 @@ PY
 }
 
 # Run git on the bare mirror. Closing fd 9 keeps background helpers (gc, credential cache) from
-# holding the repo lock after this script exits.
+# holding the repo lock after this script exits. The mirror is named with --git-dir because git
+# refuses to find a bare repo through -C when safe.bareRepository=explicit.
 mirror_git() {
-  "${GIT_SAFE[@]}" -C "$BARE_DIR" "$@" 9>&-
+  "${GIT_SAFE[@]}" --git-dir="$BARE_DIR" "$@" 9>&-
 }
 
 CLONE_TMP=""

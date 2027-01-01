@@ -4,6 +4,11 @@ All notable changes to **Swift PR Auto-Reviewer** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **Git's explicit bare repository setting:** `scripts/pr-worktree.sh` stopped with "cannot use bare repository" on machines where git has `safe.bareRepository=explicit`. It now names its mirror with `--git-dir`, so preparing, diffing and cleaning up a PR work with that setting on.
+
 ## [1.4.0] - 2026-12-30
 
 ### Added
