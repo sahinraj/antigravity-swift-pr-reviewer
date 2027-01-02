@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 - **Git's explicit bare repository setting:** `scripts/pr-worktree.sh` stopped with "cannot use bare repository" on machines where git has `safe.bareRepository=explicit`. It now names its mirror with `--git-dir`, so preparing, diffing and cleaning up a PR work with that setting on.
+- **Leftover `launchd` agent:** Running `install.sh` without `--headless` kept an agent that an older version had left in `~/Library/LaunchAgents`, so headless reviews could still start at login with the App's repos. Every install now unloads and removes that agent when `WATCHED_REPOS` isn't set in `config.env`.
 
 ## [1.5.0] - 2027-01-01
 

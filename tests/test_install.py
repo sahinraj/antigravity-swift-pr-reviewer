@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import plistlib
 import stat
 import subprocess
 import tempfile
@@ -385,6 +386,63 @@ class InstallerTests(unittest.TestCase):
                     check=True,
                 )
                 self.assertEqual("launchctl load" in self.fake_log.read_text(encoding="utf-8"), should_load)
+
+    def test_plain_install_removes_leftover_launchd_agent_without_repos(self) -> None:
+        # Older versions left the agent in LaunchAgents even when launchd was skipped. Any reinstall must clear it (#19).
+        plist_dest = self.home / "Library" / "LaunchAgents" / "com.sahinraj.swift-pr-reviewer.plist"
+        plist_dest.parent.mkdir(parents=True)
+        config_env = self.home / ".config" / "swift-pr-reviewer" / "config.env"
+        config_env.parent.mkdir(parents=True)
+        cases = (
+            ("no config.env", None, False),
+            ("commented out", '# WATCHED_REPOS="org/ios-app"\n', False),
+            ("placeholders", 'WATCHED_REPOS="owner/repo-one,owner/repo-two"\n', False),
+            ("real repos", 'WATCHED_REPOS="org/ios-app"\n', True),
+        )
+        for name, content, keeps_agent in cases:
+            with self.subTest(name):
+                plist_dest.write_text("<plist/>", encoding="utf-8")
+                config_env.unlink(missing_ok=True)
+                if content is not None:
+                    config_env.write_text(content, encoding="utf-8")
+                self.fake_log.write_text("", encoding="utf-8")
+                proc = subprocess.run(
+                    ["bash", str(REPO_ROOT / "install.sh")],
+                    env=self._env(),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                log = self.fake_log.read_text(encoding="utf-8")
+                self.assertEqual(plist_dest.exists(), keeps_agent)
+                self.assertEqual(f"launchctl unload {plist_dest}" not in log, keeps_agent)
+                self.assertNotIn("launchctl load", log)
+
+    def test_printed_launchd_load_step_installs_and_loads_the_staged_agent(self) -> None:
+        proc = subprocess.run(
+            ["bash", str(REPO_ROOT / "install.sh"), "--headless"],
+            env=self._env(),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        agents_dir = self.home / "Library" / "LaunchAgents"
+        self.assertFalse(agents_dir.exists())
+
+        steps = [line.strip() for line in proc.stdout.splitlines() if "launchctl load" in line]
+        self.assertEqual(len(steps), 1, proc.stdout)
+        subprocess.run(["bash", "-c", steps[0]], env=self._env(), check=True)
+
+        plist_dest = agents_dir / "com.sahinraj.swift-pr-reviewer.plist"
+        with open(plist_dest, "rb") as handle:
+            agent = plistlib.load(handle)
+        self.assertEqual(
+            agent["ProgramArguments"][-1],
+            str(self.home / ".gemini" / "config" / "plugins" / "swift-pr-reviewer" / "scripts" / "run-headless.sh"),
+        )
+        self.assertIn(f"launchctl load {plist_dest}", self.fake_log.read_text(encoding="utf-8"))
 
     def test_pr_worktree_prepare_stdout_is_only_path(self) -> None:
         upstream = Path(self.tmp.name) / "upstream"
