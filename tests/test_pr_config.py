@@ -31,6 +31,11 @@ class PrConfigTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.base = Path(self.tmp.name)
+        # notify resolves these paths on import, so changing HOME in a test does not hide the machine's own settings.
+        for name in ("CONFIG_ENV_PATH", "AGY_CONFIG_PATH"):
+            patcher = mock.patch.object(pr_config.notify, name, self.base / "no-saved-settings" / name)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.config_env = self.base / "config.env"
         self.agy_config = self.base / "config.json"
         self.state_dir = self.base / "state"
