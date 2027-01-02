@@ -517,7 +517,7 @@ class InstallerTests(unittest.TestCase):
             check=True,
         )
         mirror_base = subprocess.check_output(
-            ["git", "-C", str(bare_dir), "rev-parse", "refs/remotes/origin/main"], text=True
+            ["git", "--git-dir", str(bare_dir), "rev-parse", "refs/remotes/origin/main"], text=True
         ).strip()
         self.assertEqual(mirror_base, upstream_head)
 
@@ -644,6 +644,45 @@ fi""",
         for path in paths:
             subprocess.run(["git", "-C", path, "status"], check=True, capture_output=True)
         self.assertEqual(self.fake_log.read_text(encoding="utf-8").count("clone"), 1)
+
+    def test_pr_worktree_works_when_bare_repos_must_be_explicit(self) -> None:
+        env, bare_root, _ = self._worktree_fixture('git clone --bare "$UPSTREAM" "$4"')
+        upstream = env["UPSTREAM"]
+        (Path(upstream) / "feature.txt").write_text("from the pull request\n", encoding="utf-8")
+        for args in (
+            ["checkout", "-b", "feature"],
+            ["add", "feature.txt"],
+            ["commit", "-m", "feature"],
+            ["update-ref", "refs/pull/1/head", "HEAD"],
+            ["checkout", "main"],
+        ):
+            subprocess.run(["git", "-C", upstream, *args], env=env, check=True, capture_output=True)
+
+        # The script runs with the test HOME, so the setting has to be there and not in the real one.
+        (self.home / ".gitconfig").write_text("[safe]\n\tbareRepository = explicit\n", encoding="utf-8")
+        script = str(REPO_ROOT / "scripts" / "pr-worktree.sh")
+
+        def run_script(*args: str) -> str:
+            proc = subprocess.run(["bash", script, *args], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            return proc.stdout.strip()
+
+        for step in ("new mirror", "existing mirror"):
+            with self.subTest(step=step):
+                worktree = Path(run_script("prepare", "github.com", "acme/app", "1"))
+                self.assertTrue((worktree / "feature.txt").is_file())
+        self.assertEqual(self.fake_log.read_text(encoding="utf-8").count("clone"), 1)
+
+        diff_path = Path(run_script("diff", "github.com", "acme/app", "1"))
+        self.assertIn("+from the pull request", diff_path.read_text(encoding="utf-8"))
+
+        # Cleanup ignores git errors, so check that git forgot the worktree and not only that the folder is gone.
+        run_script("cleanup", "acme/app", "1")
+        self.assertFalse(worktree.exists())
+        listed = subprocess.check_output(
+            ["git", f"--git-dir={bare_root / 'acme__app.git'}", "worktree", "list", "--porcelain"], env=env, text=True
+        )
+        self.assertEqual(listed.count("worktree "), 1, listed)
 
     def test_pr_worktree_cleanup_prunes_only_matching_result_bundles(self) -> None:
         env, _, cache_root = self._worktree_fixture("exit 1")
@@ -826,7 +865,7 @@ fi""",
         bare_dir = state_dir / "bare" / "acme__app.git"
         bare_dir.parent.mkdir(parents=True)
         subprocess.run(["git", "clone", "--bare", str(upstream), str(bare_dir)], check=True, capture_output=True)
-        subprocess.run(["git", "-C", str(bare_dir), "update-ref", "refs/remotes/origin/main", base_sha], check=True)
+        subprocess.run(["git", "--git-dir", str(bare_dir), "update-ref", "refs/remotes/origin/main", base_sha], check=True)
 
         wt_env = {
             **self._env(),
