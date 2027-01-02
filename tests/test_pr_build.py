@@ -25,6 +25,11 @@ OTHER_SHA = "fedcba9876543210fedcba9876543210fedcba98"
 class PrBuildTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
+        # notify resolves these paths on import, so point them away from the machine's own settings.
+        for name in ("CONFIG_ENV_PATH", "AGY_CONFIG_PATH"):
+            patcher = mock.patch.object(pr_build.notify, name, Path(self.tmp.name) / "no-saved-settings" / name)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.cache_root = Path(self.tmp.name) / "cache"
         self.worktree = self.cache_root / "worktrees" / "acme__app-pr-42"
         self.worktree.mkdir(parents=True)
