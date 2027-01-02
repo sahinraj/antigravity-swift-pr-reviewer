@@ -266,6 +266,35 @@ if changed:
 PY
 fi
 
+# launchd may run only when config.env names real repos (ignore empty or placeholders).
+CONFIGURED_REPOS=""
+if [ -f "$CONFIG_ENV" ]; then
+  CONFIGURED_REPOS="$(
+    python3 -I - "$REPO_ROOT/sidecars/pr-watcher" "$CONFIG_ENV" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import notify
+
+value = notify._parse_env_file(Path(sys.argv[2])).get("WATCHED_REPOS", "")
+repos = [r.strip() for r in value.split(",") if r.strip()]
+if repos and not notify.is_placeholder_repos(value):
+    print(",".join(repos))
+PY
+  )"
+fi
+
+# Older versions left an agent in ~/Library/LaunchAgents without repos. It starts at login and falls back
+# to the App's repos, so remove it on every install, not only with --headless (#19).
+if [ -z "$CONFIGURED_REPOS" ] && [ -f "$PLIST_DEST" ]; then
+  launchctl unload "$PLIST_DEST" 2>/dev/null || true
+  rm -f "$PLIST_DEST"
+  echo "  Unloaded and removed existing launchd agent: $PLIST_DEST (WATCHED_REPOS is not set in $CONFIG_ENV)."
+  if [ "$HEADLESS" = false ]; then
+    echo "  To run headless reviews, set WATCHED_REPOS there and run ./install.sh --headless."
+  fi
+fi
+
 LAUNCHD_LOADED=false
 if [ "$HEADLESS" = true ]; then
   echo "==> Staging headless macOS launchd fallback"
@@ -295,20 +324,6 @@ EOF
   # Render outside ~/Library/LaunchAgents so macOS cannot auto-load an unconfigured agent at login (#19).
   sed "s|__HOME__|${HOME}|g" "$PLIST_TEMPLATE" > "$PLIST_STAGE"
 
-  # Only install and load launchd if WATCHED_REPOS is actually configured (ignore empty or placeholders).
-  CONFIGURED_REPOS="$(
-    python3 -I - "$REPO_ROOT/sidecars/pr-watcher" "$CONFIG_ENV" <<'PY'
-import sys
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-import notify
-
-value = notify._parse_env_file(Path(sys.argv[2])).get("WATCHED_REPOS", "")
-repos = [r.strip() for r in value.split(",") if r.strip()]
-if repos and not notify.is_placeholder_repos(value):
-    print(",".join(repos))
-PY
-  )"
   if [ -n "$CONFIGURED_REPOS" ]; then
     mkdir -p "$(dirname "$PLIST_DEST")"
     cp "$PLIST_STAGE" "$PLIST_DEST"
@@ -317,11 +332,6 @@ PY
     LAUNCHD_LOADED=true
     echo "  Loaded launchd agent: $PLIST_DEST"
   else
-    if [ -f "$PLIST_DEST" ]; then
-      launchctl unload "$PLIST_DEST" 2>/dev/null || true
-      rm -f "$PLIST_DEST"
-      echo "  Unloaded and removed existing launchd agent: $PLIST_DEST (WATCHED_REPOS is not configured)."
-    fi
     echo "  Staged launchd plist at $PLIST_STAGE — NOT installed in ~/Library/LaunchAgents until WATCHED_REPOS is set."
   fi
 fi
